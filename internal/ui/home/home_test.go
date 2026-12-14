@@ -1,6 +1,9 @@
 package home_test
 
 import (
+	"bytes"
+	"image"
+	"image/png"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +13,8 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/home"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -28,6 +33,51 @@ func newTestAppState(t *testing.T) *state.AppState {
 	}
 	t.Cleanup(func() { _ = app.Close() })
 	return app
+}
+
+func assertRetinaPNG(t *testing.T, tt *ui.Tester, wantW, wantH int) {
+	t.Helper()
+	img := tt.Image()
+	if img == nil {
+		t.Fatal("tt.Image() returned nil")
+	}
+	if img.Bounds().Dx() != wantW || img.Bounds().Dy() != wantH {
+		t.Fatalf("rendered bounds = %dx%d, want %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), wantW, wantH)
+	}
+	assertImageNotUniform(t, img)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	if buf.Len() < 1024 {
+		t.Fatalf("encoded PNG suspiciously tiny (%d bytes)", buf.Len())
+	}
+}
+
+func assertImageNotUniform(t *testing.T, img image.Image) {
+	t.Helper()
+	b := img.Bounds()
+	first := img.At(b.Min.X, b.Min.Y)
+	stepX := max(1, b.Dx()/64)
+	stepY := max(1, b.Dy()/64)
+	for y := b.Min.Y; y < b.Max.Y; y += stepY {
+		for x := b.Min.X; x < b.Max.X; x += stepX {
+			if img.At(x, y) != first {
+				return
+			}
+		}
+	}
+	t.Fatal("rendered image is a single uniform color (blank frame)")
+}
+
+func assertNoReactiveBugs(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("static effects: %v", static)
+	}
 }
 
 func TestHelpersFormattingAndFlags(t *testing.T) {
@@ -60,6 +110,12 @@ func TestHelpersFormattingAndFlags(t *testing.T) {
 	if got := home.FormatRate(2048); got != "2.0 KB/s" {
 		t.Fatalf("FormatRate = %q, want 2.0 KB/s", got)
 	}
+	if got := home.FormatCompactCount(1_250_000); got != "1.2M" {
+		t.Fatalf("FormatCompactCount(1.25M) = %q", got)
+	}
+	if got := home.FormatCompactCount(2500); got != "2.5K" {
+		t.Fatalf("FormatCompactCount(2500) = %q", got)
+	}
 
 	fs := domain.FileSystemInfo{
 		Mounts: []domain.FileSystemMount{
@@ -81,6 +137,10 @@ func TestHelpersFormattingAndFlags(t *testing.T) {
 	rx, tx, rxTot, txTot := home.AggregateNetwork(netInfo)
 	if rx != 1000 || tx != 2000 || rxTot != 10 || txTot != 20 {
 		t.Fatalf("AggregateNetwork excluded loopback failed: got %d %d %d %d", rx, tx, rxTot, txTot)
+	}
+	phys, virt := home.SplitInterfaces(netInfo)
+	if len(phys) != 1 || phys[0].Device != "eth0" || len(virt) != 1 || virt[0].Device != "lo" {
+		t.Fatalf("SplitInterfaces = phys:%v virt:%v", phys, virt)
 	}
 }
 
@@ -113,40 +173,69 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 			MachineID: m1.ID.String(),
 			Scope:     domain.MonitorScopeFull,
 			Processor: domain.ProcessorInfo{Summary: domain.CorePercentInfo{SumUsed: 37, SumUser: 25, SumSystem: 10, SumIOWait: 2}},
-			Memory:    domain.MemoryInfo{MemTotal: 16 * 1024 * 1024, PhyUsed: 8 * 1024 * 1024},
+			Memory:    domain.MemoryInfo{MemTotal: 16 * 1024 * 1024, PhyUsed: 8 * 1024 * 1024, MemCached: 2 * 1024 * 1024},
 			FileSystem: domain.FileSystemInfo{
-				Mounts: []domain.FileSystemMount{{MountPoint: "/", Size: "100G", Used: "45G", Percent: 45}},
+				Mounts: []domain.FileSystemMount{{MountPoint: "/", Size: "100G", Used: "45G", Free: "55G", Percent: 45}},
+			},
+			Network: domain.NetworkInfo{
+				Interfaces: []domain.NetworkInterface{{Device: "eth0", RxBytesPerSec: 2048, TxBytesPerSec: 1024}},
 			},
 			System: domain.SystemInfo{ReleaseName: "Ubuntu 24.04 LTS", UptimeSec: 10 * 86400},
 		},
 	})
 
-	// Desktop 1280x800 test.
-	tt := ui.NewTester(func() { home.Page(app) }, 1280, 800)
+	// Desktop 1280x800 test with Tamio Light theme at 2x Retina.
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			home.Page(app)
+		})
+	}, 1280, 800)
 	defer tt.Close()
+	tt.SetScale(2)
 	tt.Frame()
 
+	// Verify 52pt toolbar is a draggable window region and Home has NO giant "Fleet Overview" page title.
+	if !tt.DragRegionAt(ui.Point{X: 400, Y: 26}) {
+		t.Fatal("expected draggable 52pt toolbar region on Home")
+	}
+
 	texts := tt.Texts()
-	for _, want := range []string{"Fleet Overview", "2 servers · 1 live", "🇯🇵 JP Tokyo 01", "🇸🇬 SG Edge 02", "Ubuntu 24.04 · up 10d 0h", "37%", "50%", "45%"} {
+	if slices.Contains(texts, "Fleet Overview") {
+		t.Fatalf("Tamio Home must not render a giant 'Fleet Overview' page title: %v", texts)
+	}
+	for _, want := range []string{"All", "Edge", "Production", "Live 1/2", "New Server", "🇯🇵", "JP TOKYO 01", "🇸🇬", "SG EDGE 02", "Ubuntu 24.04 · up 10d 0h", "37%", "50%", "45%", "CPU", "MEM", "DISK", "2.0 KB/s", "1.0 KB/s"} {
 		if !slices.Contains(texts, want) {
 			t.Fatalf("desktop home missing %q in %v", want, texts)
 		}
 	}
 
-	// Filter to "Edge" group -> hides JP Tokyo 01, keeps SG Edge 02.
+	// Retina 2x PNG sanity check on Light desktop Home.
+	assertRetinaPNG(t, tt, 2560, 1600)
+
+	// Clicking "+ New Server" opens global server editor modal.
+	if err := tt.Click("New Server"); err != nil {
+		t.Fatalf("Click(New Server): %v", err)
+	}
+	tt.Frame()
+	if app.EditorTarget.Peek() == nil {
+		t.Fatal("expected EditorTarget to open after clicking New Server")
+	}
+	app.CloseServerEditor()
+
+	// Filter to "Edge" group -> hides JP TOKYO 01, keeps SG EDGE 02.
 	if err := tt.Click("Edge"); err != nil {
 		t.Fatalf("Click(Edge): %v", err)
 	}
 	tt.Frame()
 	texts = tt.Texts()
-	if !slices.Contains(texts, "🇸🇬 SG Edge 02") {
-		t.Fatalf("expected SG Edge 02 under Edge filter, got %v", texts)
+	if !slices.Contains(texts, "SG EDGE 02") {
+		t.Fatalf("expected SG EDGE 02 under Edge filter, got %v", texts)
 	}
-	if slices.Contains(texts, "🇯🇵 JP Tokyo 01") {
-		t.Fatalf("JP Tokyo 01 should be filtered out under Edge group: %v", texts)
+	if slices.Contains(texts, "JP TOKYO 01") {
+		t.Fatalf("JP TOKYO 01 should be filtered out under Edge group: %v", texts)
 	}
 
-	// Quick actions on the single visible card (SG Edge 02): Terminal and SFTP.
+	// Quick Lucide icon actions on the single visible card (SG EDGE 02): Terminal, SFTP, Inspect.
 	if err := tt.Click("Terminal"); err != nil {
 		t.Fatalf("Click(Terminal): %v", err)
 	}
@@ -171,27 +260,37 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 		t.Fatalf("SFTPRequests = %+v, want machine %s", sftpReqs, m2.ID)
 	}
 
+	if err := tt.Click("Inspect"); err != nil {
+		t.Fatalf("Click(Inspect): %v", err)
+	}
+	tt.Frame()
+	if sel := app.SelectedMachineID.Peek(); sel == nil || *sel != m2.ID {
+		t.Fatalf("SelectedMachineID = %v, want %s after Click(Inspect)", sel, m2.ID)
+	}
+	app.SelectMachine(nil)
+
 	// Reset to All.
 	if err := tt.Click("All"); err != nil {
 		t.Fatalf("Click(All): %v", err)
 	}
 	tt.Frame()
-	if !slices.Contains(tt.Texts(), "🇯🇵 JP Tokyo 01") {
-		t.Fatal("expected JP Tokyo 01 back after clicking All")
+	if !slices.Contains(tt.Texts(), "JP TOKYO 01") {
+		t.Fatal("expected JP TOKYO 01 back after clicking All")
 	}
 
-	if untracked := tt.Untracked(); len(untracked) > 0 {
-		t.Fatalf("desktop home untracked signal reads: %v", untracked)
-	}
-	if static := tt.StaticEffects(); len(static) > 0 {
-		t.Fatalf("desktop home static effects: %v", static)
-	}
+	assertNoReactiveBugs(t, tt)
 
 	// Mobile 390x844 test: selecting a server replaces fleet grid with stacked Inspector + Back button.
 	app.SelectMachine(nil)
-	ttMob := ui.NewTester(func() { home.Page(app) }, 390, 844)
+	ttMob := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			home.Page(app)
+		})
+	}, 390, 844)
 	defer ttMob.Close()
+	ttMob.SetScale(2)
 	ttMob.Frame()
+	assertRetinaPNG(t, ttMob, 780, 1688)
 
 	id1 := m1.ID
 	app.SelectMachine(&id1)
@@ -207,12 +306,10 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 	if app.SelectedMachineID.Peek() != nil {
 		t.Fatal("expected SelectedMachineID cleared after clicking Back on mobile")
 	}
-	if untracked := ttMob.Untracked(); len(untracked) > 0 {
-		t.Fatalf("mobile home untracked signal reads: %v", untracked)
-	}
+	assertNoReactiveBugs(t, ttMob)
 }
 
-func TestHomeInspectorAllFourTabs(t *testing.T) {
+func TestHomeInspectorAllFourTabsAndDarkRetinaPNG(t *testing.T) {
 	app := newTestAppState(t)
 
 	m := domain.Machine{
@@ -231,16 +328,24 @@ func TestHomeInspectorAllFourTabs(t *testing.T) {
 			MachineID: m.ID.String(),
 			Scope:     domain.MonitorScopeFull,
 			CPUCount:  16,
-			Processor: domain.ProcessorInfo{Summary: domain.CorePercentInfo{SumUsed: 64, SumUser: 50, SumSystem: 12, SumIOWait: 2}},
-			Memory:    domain.MemoryInfo{MemTotal: 64 * 1024 * 1024, PhyUsed: 32 * 1024 * 1024, SwapTotal: 8 * 1024 * 1024, SwapUsed: 1 * 1024 * 1024},
+			Processor: domain.ProcessorInfo{
+				Summary: domain.CorePercentInfo{SumUsed: 64, SumUser: 50, SumSystem: 12, SumIOWait: 2},
+			},
+			Memory: domain.MemoryInfo{
+				MemTotal: 64 * 1024 * 1024, PhyUsed: 32 * 1024 * 1024, MemFree: 24 * 1024 * 1024, MemCached: 8 * 1024 * 1024,
+				SwapTotal: 8 * 1024 * 1024, SwapUsed: 1 * 1024 * 1024,
+			},
 			FileSystem: domain.FileSystemInfo{
-				Mounts: []domain.FileSystemMount{{MountPoint: "/", Size: "500G", Used: "210G", Percent: 42}},
+				Mounts: []domain.FileSystemMount{{MountPoint: "/", Size: "500G", Used: "210G", Free: "290G", Percent: 42}},
 			},
 			Network: domain.NetworkInfo{
-				Interfaces: []domain.NetworkInterface{{Device: "ens3", RxBytesPerSec: 4096, TxBytesPerSec: 8192, RxBytesTotal: 1048576, TxBytesTotal: 2097152}},
+				Interfaces: []domain.NetworkInterface{
+					{Device: "ens3", RxBytesPerSec: 4096, TxBytesPerSec: 8192, RxBytesTotal: 1048576, TxBytesTotal: 2097152},
+					{Device: "docker0", RxBytesPerSec: 512, TxBytesPerSec: 256},
+				},
 			},
 			DiskIO: domain.DiskIOInfo{
-				Devices: []domain.DiskIODevice{{Name: "nvme0n1", ReadBytesPerSec: 1024 * 1024, WriteBytesPerSec: 2048 * 1024, ReadOpsPerSec: 120, WriteOpsPerSec: 240}},
+				Devices: []domain.DiskIODevice{{Name: "nvme0n1", ReadBytesPerSec: 1024 * 1024, WriteBytesPerSec: 2048 * 1024, ReadOpsPerSec: 120, WriteOpsPerSec: 240, ReadWaitMs: 0.4, WriteWaitMs: 0.9}},
 			},
 			TCP:       domain.TCPInfo{ActiveOpens: 500, PassiveOpens: 400, AttemptFails: 3, OutSegments: 1000, RetransmittedSegments: 10},
 			Addresses: map[string]string{"ens3": "198.51.100.7"},
@@ -278,17 +383,41 @@ func TestHomeInspectorAllFourTabs(t *testing.T) {
 	idCopy := m.ID
 	app.SelectMachine(&idCopy)
 
-	tt := ui.NewTester(func() { home.Page(app) }, 1280, 800)
+	tt := ui.NewTesterWith(func() {
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			home.Page(app)
+		})
+	}, 1280, 800, ui.TesterOptions{Dark: true})
 	defer tt.Close()
+	tt.SetScale(2)
 	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
 
-	// Tab 1: Overview verifies OS, cores, IPv4, Disk I/O, and NVIDIA GPU.
+	// Tab 1: Overview verifies Tamio boxes (CPU facts + LoadRings, Memory, Network + IPv4 + Virtual disclosure, Mount + Disk I/O, GPU).
 	ovTexts := tt.Texts()
-	for _, want := range []string{"Debian GNU/Linux 12", "gpu-us-01", "16", "ens3 (198.51.100.7)", "Disk nvme0n1", "NVIDIA GPU · CUDA 12.6", "NVIDIA H100"} {
+	for _, want := range []string{
+		"Debian GNU/Linux 12", "gpu-us-01", "16",
+		"SYS", "USER", "IO WAIT", "NICE", "LOAD",
+		"ens3", "198.51.100.7", "VIRTUAL INTERFACES",
+		"nvme0n1", "SPEED", "TOTAL", "IOPS", "WAIT",
+		"NVIDIA GPU · CUDA 12.6", "NVIDIA H100",
+	} {
 		if !slices.Contains(ovTexts, want) {
 			t.Fatalf("Overview tab missing %q in %v", want, ovTexts)
 		}
 	}
+
+	// Expand Virtual Interfaces disclosure and verify docker0 appears.
+	if err := tt.Click("VIRTUAL INTERFACES"); err != nil {
+		t.Fatalf("Click(VIRTUAL INTERFACES): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "docker0") {
+		t.Fatalf("expected virtual interface docker0 after expanding disclosure, got %v", tt.Texts())
+	}
+
+	// Dark 2x Retina PNG sanity check with Inspector open.
+	assertRetinaPNG(t, tt, 2560, 1600)
 
 	// Tab 2: Processes.
 	if err := tt.Click("Processes"); err != nil {
@@ -325,10 +454,95 @@ func TestHomeInspectorAllFourTabs(t *testing.T) {
 		t.Fatal("Activity tab displayed untrimmed >600-rune tail")
 	}
 
-	if untracked := tt.Untracked(); len(untracked) > 0 {
-		t.Fatalf("inspector untracked reads: %v", untracked)
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestMonitorPageDashboardAndToolSwitcher(t *testing.T) {
+	app := newTestAppState(t)
+
+	m := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "DE Frankfurt 01",
+		RemoteAddress: "203.0.113.55",
+		RemotePort:    "22",
 	}
-	if static := tt.StaticEffects(); len(static) > 0 {
-		t.Fatalf("inspector static effects: %v", static)
+	if err := app.SaveMachine(m); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
 	}
+
+	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
+		m.ID: {
+			MachineID: m.ID.String(),
+			Scope:     domain.MonitorScopeFull,
+			CPUCount:  4,
+			Processor: domain.ProcessorInfo{
+				Summary: domain.CorePercentInfo{SumUsed: 52.5, SumUser: 38, SumSystem: 12, SumIOWait: 2.5},
+				Cores: []domain.CorePercentInfo{
+					{Name: "cpu0", SumUsed: 40},
+					{Name: "cpu1", SumUsed: 65},
+					{Name: "cpu2", SumUsed: 50},
+					{Name: "cpu3", SumUsed: 55},
+				},
+			},
+			Memory: domain.MemoryInfo{
+				MemTotal: 32 * 1024 * 1024, PhyUsed: 18 * 1024 * 1024, MemFree: 10 * 1024 * 1024, MemCached: 4 * 1024 * 1024,
+				SwapTotal: 4 * 1024 * 1024, SwapUsed: 512 * 1024,
+			},
+			FileSystem: domain.FileSystemInfo{
+				Mounts: []domain.FileSystemMount{{MountPoint: "/", Size: "200G", Used: "90G", Free: "110G", Percent: 45}},
+			},
+			Network: domain.NetworkInfo{
+				Interfaces: []domain.NetworkInterface{{Device: "eth0", RxBytesPerSec: 125000, TxBytesPerSec: 64000}},
+			},
+			Addresses: map[string]string{"eth0": "203.0.113.55"},
+			System:    domain.SystemInfo{ReleaseName: "Ubuntu 24.04 LTS", Hostname: "fra-01", UptimeSec: 12 * 86400, Load1: 1.42, Load5: 1.18, Load15: 0.94, RunningProcs: 3, TotalProcs: 182},
+		},
+	})
+
+	tt := ui.NewTesterWith(func() {
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			home.MonitorPage(app, m.ID)
+		})
+	}, 1280, 800, ui.TesterOptions{Dark: true})
+	defer tt.Close()
+	tt.SetScale(2)
+	tt.Frame()
+
+	texts := tt.Texts()
+	for _, want := range []string{"Terminal", "Files", "Monitor", "LOAD", "1.42", "PROCESSOR", "52.5", "MEMORY", "RECEIVE", "TRANSMIT", "DISKS", "NETWORK", "fra-01"} {
+		if !slices.Contains(texts, want) {
+			t.Fatalf("MonitorPage missing %q in %v", want, texts)
+		}
+	}
+
+	// Switch Processor Summary -> Cores and Memory RAM -> Swap.
+	if err := tt.Click("Cores"); err != nil {
+		t.Fatalf("Click(Cores): %v", err)
+	}
+	if err := tt.Click("Swap"); err != nil {
+		t.Fatalf("Click(Swap): %v", err)
+	}
+	tt.Frame()
+
+	assertRetinaPNG(t, tt, 2560, 1600)
+
+	// Clicking "Terminal" in the 52pt centered tool switcher calls SwitchServerTool -> RouteTerminal.
+	if err := tt.Click("Terminal"); err != nil {
+		t.Fatalf("Click(Terminal): %v", err)
+	}
+	tt.Frame()
+	if app.ActiveRoute.Peek() != state.RouteTerminal {
+		t.Fatalf("ActiveRoute = %q, want RouteTerminal after tool switcher click", app.ActiveRoute.Peek())
+	}
+
+	// Clicking "Files" switches to RouteFiles.
+	if err := tt.Click("Files"); err != nil {
+		t.Fatalf("Click(Files): %v", err)
+	}
+	tt.Frame()
+	if app.ActiveRoute.Peek() != state.RouteFiles {
+		t.Fatalf("ActiveRoute = %q, want RouteFiles after tool switcher click", app.ActiveRoute.Peek())
+	}
+
+	assertNoReactiveBugs(t, tt)
 }

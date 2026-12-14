@@ -11,6 +11,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/monitor"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -21,56 +22,32 @@ const (
 	tabProcesses  = "processes"
 	tabContainers = "containers"
 	tabActivity   = "activity"
+
+	procSortCPU = "cpu"
+	procSortMem = "mem"
+	procSortCmd = "cmd"
 )
 
 var (
-	inspectorPanelStyle = s.Of(
-		s.Width(440),
-		s.Height(s.Fill),
-		s.Padding(theme.SpaceLG),
-		s.Gap(theme.SpaceMD),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 0, 0, 1),
-		s.BorderColor(s.Palette.Border),
-	)
-	inspectorCompactPanelStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceMD),
-		s.Background(s.Palette.Surface),
-	)
-	inspectorSubCardStyle = s.Of(
-		s.Width(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Border),
-		s.Radius(theme.RadiusMD),
-	)
+	inspectorSlideAnim = ui.Animate(&ui.Transition{
+		Animation: ui.Smooth,
+		Opacity:   true,
+		Pose:      true,
+	})
 	confirmBannerStyle = s.Of(
 		s.Width(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Background(s.Palette.SurfaceHover),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Danger),
-		s.Radius(theme.RadiusMD),
+		s.Padding(theme.S3),
+		s.Gap(theme.S2),
+		s.Background(theme.CDangerFill),
+		s.Radius(theme.RadiusBox),
 	)
-	logBoxStyle = s.Of(
-		s.Width(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceXS),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.BorderStrong),
-		s.Radius(theme.RadiusMD),
-	)
+	procRowHoverStyle = s.Hover(s.Background(theme.CRowHover))
 )
 
 type inspectorState struct {
 	tab               *ui.Signal[string]
+	virtualExpanded   *ui.Signal[bool]
+	procSort          *ui.Signal[string]
 	processes         *ui.Signal[[]domain.ProcessInfo]
 	processesLoading  *ui.Signal[bool]
 	processesErr      *ui.Signal[string]
@@ -87,6 +64,8 @@ type inspectorState struct {
 func newInspectorState() *inspectorState {
 	return &inspectorState{
 		tab:               ui.NewSignal(tabOverview),
+		virtualExpanded:   ui.NewSignal(false),
+		procSort:          ui.NewSignal(procSortCPU),
 		processes:         ui.NewSignalFunc([]domain.ProcessInfo{}, nil),
 		processesLoading:  ui.NewSignal(false),
 		processesErr:      ui.NewSignal(""),
@@ -102,6 +81,7 @@ func newInspectorState() *inspectorState {
 }
 
 func (is *inspectorState) resetTransient() {
+	is.virtualExpanded.Set(false)
 	is.processes.Set([]domain.ProcessInfo{})
 	is.processesErr.Set("")
 	is.confirmKillPID.Set(0)
@@ -112,280 +92,682 @@ func (is *inspectorState) resetTransient() {
 	is.containerLogsName.Set("")
 }
 
-func renderInspector(app *state.AppState, is *inspectorState, machineID uuid.UUID, compact bool) {
-	panelStyle := inspectorPanelStyle
-	if compact {
-		panelStyle = inspectorCompactPanelStyle
+func inspectorDesktopWidth(pageWidth float32) float32 {
+	if pageWidth <= 0 {
+		return theme.InspectorWidth
+	}
+	avail := pageWidth - theme.StatusCardMinWidth - theme.S4*2
+	if avail < 300 {
+		avail = 300
+	}
+	if avail > theme.InspectorWidth {
+		return theme.InspectorWidth
+	}
+	return avail
+}
+
+func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, compact bool) {
+	closeInspector := func() {
+		is.confirmKillPID.Set(0)
+		app.SelectMachine(nil)
 	}
 
-	ui.Column().Style(panelStyle).Children(func() {
-		// Inspector header.
-		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-				ui.Text(func() string {
-					for _, m := range app.Machines.Get() {
-						if m.ID == machineID {
-							return MachineDisplayTitle(m)
-						}
-					}
-					return machineID.String()
-				}).Style(theme.SectionTitleStyle)
-				ui.Text(func() string {
-					for _, m := range app.Machines.Get() {
-						if m.ID == machineID {
-							return fmt.Sprintf("%s@%s:%s", m.LoginUsername(nil), m.RemoteAddress, m.RemotePort)
-						}
-					}
-					return ""
-				}).Style(theme.SubtitleStyle)
-			})
-			ui.Row().Style(s.Gap(theme.SpaceXS), s.Align(s.Center)).Children(func() {
-				theme.Button("Refresh", theme.ButtonSecondary, func() {
-					uiCtx := ui.Current()
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-						defer cancel()
-						if _, err := app.RefreshMetrics(ctx, machineID, domain.MonitorScopeFull); err != nil {
-							uiCtx.Post(func() {
-								app.ShowToast("Metrics refresh failed: "+err.Error(), theme.ToneDanger)
-							})
-							return
-						}
-						uiCtx.Post(func() {
-							app.ShowToast("Metrics updated", theme.ToneOK)
-						})
-					}()
+	refreshMetrics := func() {
+		uiCtx := ui.Current()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if _, err := app.RefreshMetrics(ctx, machineID, domain.MonitorScopeFull); err != nil {
+				uiCtx.Post(func() {
+					app.ShowToast("Metrics refresh failed: "+err.Error(), theme.ToneDanger)
 				})
-				closeLabel := "Close"
-				if compact {
-					closeLabel = "Back"
-				}
-				theme.Button(closeLabel, theme.ButtonGhost, func() {
-					is.confirmKillPID.Set(0)
-					app.SelectMachine(nil)
-				})
-			})
-		})
-
-		// Quick action buttons.
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Align(s.Center)).Children(func() {
-			theme.Button("Open Terminal", theme.ButtonPrimary, func() {
-				app.OpenTerminalForMachine(machineID)
-			})
-			theme.Button("Open SFTP", theme.ButtonSecondary, func() {
-				app.OpenSFTPForMachine(machineID)
-			})
-		})
-
-		// 4-tab switcher: Overview | Processes | Containers | Activity.
-		theme.TabStrip([]theme.TabItem{
-			{ID: tabOverview, Label: "Overview"},
-			{ID: tabProcesses, Label: "Processes"},
-			{ID: tabContainers, Label: "Containers"},
-			{ID: tabActivity, Label: "Activity"},
-		}, is.tab, func(selected string) {
-			if selected == tabProcesses && len(is.processes.Peek()) == 0 && !is.processesLoading.Peek() {
-				refreshProcesses(app, is, machineID)
-			} else if selected == tabContainers && len(is.containers.Peek()) == 0 && !is.containersLoading.Peek() {
-				refreshContainers(app, is, machineID)
+				return
 			}
-		})
+			uiCtx.Post(func() {
+				app.ShowToast("Metrics updated", theme.ToneOK)
+			})
+		}()
+	}
 
-		// Scrollable tab content body.
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.DynamicOn(is.tab.Get, func(tab string) {
-				switch tab {
-				case tabProcesses:
-					renderProcessesTab(app, is, machineID)
-				case tabContainers:
-					renderContainersTab(app, is, machineID)
-				case tabActivity:
-					renderActivityTab(app, machineID)
-				default:
-					renderOverviewTab(app, machineID)
+	findMachine := func() (domain.Machine, bool) {
+		for _, m := range app.Machines.Get() {
+			if m.ID == machineID {
+				return m, true
+			}
+		}
+		return domain.Machine{}, false
+	}
+
+	// Lazily load processes or containers on first visit to those tabs.
+	ui.Effect(func() {
+		tab := is.tab.Get()
+		if tab == tabProcesses && len(is.processes.Peek()) == 0 && !is.processesLoading.Peek() {
+			refreshProcesses(app, is, machineID)
+		} else if tab == tabContainers && len(is.containers.Peek()) == 0 && !is.containersLoading.Peek() {
+			refreshContainers(app, is, machineID)
+		}
+	})
+
+	outerAttrs := []s.Attr{
+		s.Height(s.Fill),
+		s.MinHeight(0),
+		s.Shrink(0),
+	}
+	if compact {
+		outerAttrs = append(outerAttrs, s.Width(s.Fill))
+	} else {
+		outerAttrs = append(outerAttrs,
+			s.Width(func() s.Length {
+				return s.Length(inspectorDesktopWidth(ui.Current().Size().Get().Width))
+			}),
+			s.PaddingRight(theme.S3),
+			s.PaddingBottom(theme.S6),
+			inspectorSlideAnim,
+			s.Enter(s.Opacity(0), s.X(28)),
+			s.Exit(s.Opacity(0), s.X(28)),
+		)
+	}
+
+	innerAttrs := []s.Attr{
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinHeight(0),
+	}
+	if compact {
+		innerAttrs = append(innerAttrs, s.Background(s.Palette.Background))
+	} else {
+		innerAttrs = append(innerAttrs,
+			s.Background(s.Palette.Surface.Alpha(0.60)),
+			s.Radius(theme.RadiusCard),
+			s.Overflow(s.Clip),
+		)
+	}
+
+	ui.Box().Style(outerAttrs...).Children(func() {
+		ui.Column().Style(innerAttrs...).Children(func() {
+			// Header: flag + uppercased server name + action icons + Close/Back.
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.PaddingX(theme.S4),
+				s.PaddingTop(theme.S3),
+				s.Align(s.Center),
+				s.Gap(theme.S2),
+			).Children(func() {
+				if compact {
+					theme.ButtonWith("Back", theme.IconChevronLeft, theme.ButtonGhost, theme.ButtonRegular, closeInspector)
 				}
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					ui.Text(func() string {
+						if m, ok := findMachine(); ok {
+							return CountryFlag(MachineBaseName(m))
+						}
+						return ""
+					}).Style(s.FontSize(15), s.Shrink(0), s.SingleLine(true))
+					ui.Text(func() string {
+						if m, ok := findMachine(); ok {
+							return strings.ToUpper(MachineBaseName(m))
+						}
+						return machineID.String()
+					}).Style(
+						s.FontSize(theme.FontBody),
+						s.FontWeight(s.Bold),
+						s.LetterSpacing(0.3),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+					)
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
+					theme.IconButton(theme.IconActivity, "Open Monitor", theme.ButtonGhost, theme.ButtonSmall, func() {
+						app.OpenMonitorForMachine(machineID)
+					})
+					termBtn := theme.IconButton(theme.IconSquareTerminal, "Open Terminal", theme.ButtonGhost, theme.ButtonSmall, func() {
+						app.OpenTerminalForMachine(machineID)
+					})
+					termBtn.Style(s.TextColor(theme.CAccent))
+					theme.IconButton(theme.IconFolder, "Open SFTP", theme.ButtonGhost, theme.ButtonSmall, func() {
+						app.OpenSFTPForMachine(machineID)
+					})
+					theme.IconButton(theme.IconRefreshCW, "Refresh", theme.ButtonGhost, theme.ButtonSmall, refreshMetrics)
+					if !compact {
+						theme.IconButton(theme.IconX, "Close", theme.ButtonGhost, theme.ButtonSmall, closeInspector)
+					}
+				})
+			})
+
+			// 4-tab Segmented switcher: Overview | Processes | Containers | Activity.
+			ui.Box().Style(
+				s.Width(s.Fill),
+				s.PaddingX(theme.S4),
+				s.PaddingTop(theme.S2),
+				s.PaddingBottom(theme.S3),
+			).Children(func() {
+				theme.Segmented(is.tab, []theme.Option[string]{
+					{Value: tabOverview, Label: "Overview"},
+					{Value: tabProcesses, Label: "Processes"},
+					{Value: tabContainers, Label: "Containers"},
+					{Value: tabActivity, Label: "Activity"},
+				}, compact)
+			})
+
+			// Scrollable tab body.
+			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.PaddingX(theme.S4),
+					s.PaddingBottom(theme.S4),
+					s.Gap(theme.S3),
+				).Children(func() {
+					ui.DynamicOn(is.tab.Get, func(tab string) {
+						switch tab {
+						case tabProcesses:
+							renderProcessesTab(app, is, machineID)
+						case tabContainers:
+							renderContainersTab(app, is, machineID)
+						case tabActivity:
+							renderActivityTab(app, machineID)
+						default:
+							renderOverviewTab(app, is, hist, machineID)
+						}
+					})
+				})
 			})
 		})
 	})
 }
 
-func renderOverviewTab(app *state.AppState, machineID uuid.UUID) {
+func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID) {
 	hasMetrics := ui.NewMemo(func() bool {
 		return app.MetricsByMachine.Get()[machineID] != nil
 	})
 
 	ui.Show(hasMetrics, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceMD)).Children(func() {
-			// System summary card.
-			ui.Column().Style(inspectorSubCardStyle).Children(func() {
-				ui.Text("System").Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-				theme.KeyValueRow("OS", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.ReleaseName != "" {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+			// OS release + hostname + uptime line (11pt secondary + 13pt OSLogo).
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
+				ui.DynamicOn(func() string {
+					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 						return info.System.ReleaseName
 					}
-					return "—"
-				})
-				theme.KeyValueRow("Hostname", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.Hostname != "" {
-						return info.System.Hostname
+					return ""
+				}, func(rel string) {
+					if rel != "" {
+						theme.OSLogo(rel, 13)
 					}
-					return "—"
 				})
-				theme.KeyValueRow("Uptime", func() string {
+				ui.Text(func() string {
 					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return FormatUptime(info.System.UptimeSec)
+						if info.System.ReleaseName != "" {
+							return info.System.ReleaseName
+						}
 					}
-					return "—"
+					return "Linux"
+				}).Style(theme.FHelp)
+				ui.Show(func() bool {
+					info := app.MetricsByMachine.Get()[machineID]
+					return info != nil && info.System.Hostname != ""
+				}, func() {
+					ui.Text("·").Style(theme.FHelp)
+					ui.Text(func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return info.System.Hostname
+						}
+						return ""
+					}).Style(theme.FHelp)
 				})
-				theme.KeyValueRow("CPU Cores", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
-						return fmt.Sprintf("%d", info.CPUCount)
-					}
-					return "—"
-				})
-				theme.KeyValueRow("Load (1/5/15m)", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return fmt.Sprintf("%.2f · %.2f · %.2f", info.System.Load1, info.System.Load5, info.System.Load15)
-					}
-					return "—"
+				ui.Show(func() bool {
+					info := app.MetricsByMachine.Get()[machineID]
+					return info != nil && info.System.UptimeSec > 0
+				}, func() {
+					ui.Text(func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return "· " + FormatUptime(info.System.UptimeSec)
+						}
+						return ""
+					}).Style(theme.FHelp)
 				})
 			})
 
-			// CPU & Memory card.
-			ui.Column().Style(inspectorSubCardStyle).Children(func() {
-				ui.Text("Compute & Memory").Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-				theme.GaugeBar("CPU", func() float64 {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return float64(info.Processor.Summary.SumUsed)
-					}
-					return 0
-				}, func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						c := info.Processor.Summary
-						return fmt.Sprintf("%.1f%% (usr %.0f%% · sys %.0f%% · io %.0f%%)", c.SumUsed, c.SumUser, c.SumSystem, c.SumIOWait)
-					}
-					return "—"
+			// 1. CPU Box (30pt big %, 4 facts Sys/User/IO wait/Nice, HistoryPills, Cores/Idle/Uptime + LoadRings).
+			theme.Box(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(theme.S2)).Children(func() {
+					ui.Row().Style(s.Width(84), s.Shrink(0), s.Align(s.Baseline), s.Gap(2)).Children(func() {
+						ui.Text(func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return fmt.Sprintf("%.0f", info.Processor.Summary.SumUsed)
+							}
+							return "0"
+						}).Style(
+							s.FontSize(30),
+							s.FontWeight(s.Semibold),
+							theme.FTabular,
+							s.TextColor(s.Palette.Text),
+							s.SingleLine(true),
+						)
+						ui.Text("%").Style(s.FontSize(theme.FontCode), s.TextColor(s.Palette.TextMuted))
+					})
+					theme.Fact("Sys", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return fmt.Sprintf("%.0f", info.Processor.Summary.SumSystem)
+						}
+						return "0"
+					}, staticUnit("%"), theme.CDanger)
+					theme.Fact("User", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return fmt.Sprintf("%.0f", info.Processor.Summary.SumUser)
+						}
+						return "0"
+					}, staticUnit("%"), theme.CSuccess)
+					theme.Fact("IO wait", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return fmt.Sprintf("%.0f", info.Processor.Summary.SumIOWait)
+						}
+						return "0"
+					}, staticUnit("%"), theme.CPurple)
+					theme.Fact("Nice", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return fmt.Sprintf("%.0f", info.Processor.Summary.SumNice)
+						}
+						return "0"
+					}, staticUnit("%"), theme.CYellow)
 				})
-				theme.GaugeBar("Memory", func() float64 {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return info.Memory.UsedPercent()
-					}
-					return 0
-				}, func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return fmt.Sprintf("%s / %s (%.0f%%)", FormatKiB(info.Memory.PhyUsed), FormatKiB(info.Memory.MemTotal), info.Memory.UsedPercent())
-					}
-					return "—"
+
+				theme.HistoryPills(func() []float64 {
+					info := app.MetricsByMachine.Get()[machineID]
+					return hist.cpuSeries(machineID, info)
 				})
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.Fact("Cores", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
+							return fmt.Sprintf("%d", info.CPUCount)
+						}
+						return "—"
+					}, nil, s.Color{})
+					theme.Fact("Idle", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							idle := max(0, 100-float64(info.Processor.Summary.SumUsed))
+							return fmt.Sprintf("%.0f", idle)
+						}
+						return "0"
+					}, staticUnit("%"), s.Color{})
+					theme.Fact("Uptime", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return FormatDuration(info.System.UptimeSec)
+						}
+						return "—"
+					}, nil, s.Color{})
+					ui.Column().Style(s.Align(s.End), s.Gap(2), s.Shrink(0)).Children(func() {
+						ui.Text("LOAD").Style(
+							s.FontSize(theme.FontAxis),
+							s.FontWeight(s.Medium),
+							s.LetterSpacing(0.4),
+							s.TextColor(s.Palette.TextMuted),
+						)
+						theme.LoadRings(
+							func() [3]float64 {
+								if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+									return [3]float64{
+										float64(info.System.Load1),
+										float64(info.System.Load5),
+										float64(info.System.Load15),
+									}
+								}
+								return [3]float64{}
+							},
+							func() int {
+								if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
+									return info.CPUCount
+								}
+								return 1
+							},
+						)
+					})
+				})
+			})
+
+			// 2. Memory Box (Free / Used / Cache + RingGauge; Swap + 120pt UsageBar).
+			theme.Box(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					theme.Fact("Free", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							v, _ := FormatKiBParts(info.Memory.MemFree)
+							return v
+						}
+						return "0"
+					}, func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							_, u := FormatKiBParts(info.Memory.MemFree)
+							return u
+						}
+						return "B"
+					}, s.Color{})
+					theme.Fact("Used", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							v, _ := FormatKiBParts(info.Memory.PhyUsed)
+							return v
+						}
+						return "0"
+					}, func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							_, u := FormatKiBParts(info.Memory.PhyUsed)
+							return u
+						}
+						return "B"
+					}, theme.CSuccess)
+					theme.Fact("Cache", func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							v, _ := FormatKiBParts(MemoryCacheKiB(info.Memory))
+							return v
+						}
+						return "0"
+					}, func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							_, u := FormatKiBParts(MemoryCacheKiB(info.Memory))
+							return u
+						}
+						return "B"
+					}, theme.CInkTertiary)
+					theme.RingGauge(
+						func() float64 {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return info.Memory.UsedPercent() / 100
+							}
+							return 0
+						},
+						func() float64 {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return MemoryCacheFraction(info.Memory)
+							}
+							return 0
+						},
+						nil,
+					)
+				})
+
 				hasSwap := ui.NewMemo(func() bool {
 					info := app.MetricsByMachine.Get()[machineID]
 					return info != nil && info.Memory.SwapTotal > 0
 				})
 				ui.Show(hasSwap, func() {
-					theme.GaugeBar("Swap", func() float64 {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Memory.SwapTotal > 0 {
-							return (info.Memory.SwapUsed / info.Memory.SwapTotal) * 100
-						}
-						return 0
-					}, func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							return fmt.Sprintf("%s / %s", FormatKiB(info.Memory.SwapUsed), FormatKiB(info.Memory.SwapTotal))
-						}
-						return "—"
+					theme.Hairline(false)
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+						theme.Fact("Swap", func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								v, _ := FormatKiBParts(info.Memory.SwapUsed)
+								return v
+							}
+							return "0"
+						}, func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								_, u := FormatKiBParts(info.Memory.SwapUsed)
+								return u + " of " + FormatKiB(info.Memory.SwapTotal)
+							}
+							return ""
+						}, s.Color{})
+						ui.Box().Style(s.Width(120), s.Shrink(0)).Children(func() {
+							theme.UsageBar(func() float64 {
+								if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Memory.SwapTotal > 0 {
+									return info.Memory.SwapUsed / info.Memory.SwapTotal
+								}
+								return 0
+							}, theme.CSuccess, true, 6)
+						})
 					})
 				})
 			})
 
-			// Network & TCP card.
-			ui.Column().Style(inspectorSubCardStyle).Children(func() {
-				ui.Text("Network & TCP").Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-				theme.KeyValueRow("Throughput", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						rx, tx, _, _ := AggregateNetwork(info.Network)
-						return fmt.Sprintf("↓ %s  ↑ %s", FormatRate(rx), FormatRate(tx))
-					}
-					return "—"
+			// 3. Network Box (↑/s, ↓/s, totals + ShareRing, Sparkline, TCP row, per-interface rows, Virtual Interfaces disclosure).
+			theme.Box(func() {
+				renderTrafficRow(
+					func() (int64, int64, int64, int64) {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return AggregateNetwork(info.Network)
+						}
+						return 0, 0, 0, 0
+					},
+				)
+
+				// Subtle receive throughput sparkline.
+				theme.Sparkline(func() []float64 {
+					info := app.MetricsByMachine.Get()[machineID]
+					return hist.rxSeries(machineID, info)
+				}, theme.CSeries2, theme.CSeries2Fill)
+
+				// TCP counters row.
+				hasTCP := ui.NewMemo(func() bool {
+					info := app.MetricsByMachine.Get()[machineID]
+					return info != nil && info.TCP.OutSegments > 0
 				})
-				theme.KeyValueRow("Totals", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						_, _, rxTot, txTot := AggregateNetwork(info.Network)
-						return fmt.Sprintf("↓ %s  ↑ %s", FormatBytes(float64(rxTot)), FormatBytes(float64(txTot)))
-					}
-					return "—"
+				ui.Show(hasTCP, func() {
+					theme.Hairline(false)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+						theme.Fact("Retrans", func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return fmt.Sprintf("%.1f", info.TCP.RetransmitPercent())
+							}
+							return "0.0"
+						}, staticUnit("%"), s.Color{})
+						theme.Fact("Active", func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return FormatCompactCount(info.TCP.ActiveOpens)
+							}
+							return "0"
+						}, nil, s.Color{})
+						theme.Fact("Passive", func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return FormatCompactCount(info.TCP.PassiveOpens)
+							}
+							return "0"
+						}, nil, s.Color{})
+						theme.Fact("Fails", func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return FormatCompactCount(info.TCP.AttemptFails)
+							}
+							return "0"
+						}, nil, s.Color{})
+					})
 				})
-				theme.KeyValueRow("TCP", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						t := info.TCP
-						return fmt.Sprintf("active %d · passive %d · fails %d · retrans %.1f%%",
-							t.ActiveOpens, t.PassiveOpens, t.AttemptFails, t.RetransmitPercent())
-					}
-					return "—"
-				})
+
+				// Physical interfaces with IPv4 addresses.
 				ui.For(func() []domain.NetworkInterface {
 					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return info.Network.Interfaces
+						phys, _ := SplitInterfaces(info.Network)
+						return phys
 					}
 					return nil
 				}, func(iface domain.NetworkInterface) string {
 					return iface.Device
 				}, func(iface domain.NetworkInterface) {
-					ip := ""
-					if info := app.MetricsByMachine.Peek()[machineID]; info != nil {
-						ip = info.Addresses[iface.Device]
+					dev := iface
+					theme.Hairline(false)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+							ic := theme.IconNetwork
+							if strings.HasPrefix(strings.ToLower(dev.Device), "w") {
+								ic = theme.IconWifi
+							}
+							theme.Icon(ic, 11, theme.CSuccess)
+							ui.Text(dev.Device).Style(theme.FCode)
+							ui.Spacer()
+							ui.Text(func() string {
+								if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+									return info.Addresses[dev.Device]
+								}
+								return ""
+							}).Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
+						})
+						renderTrafficRow(func() (int64, int64, int64, int64) {
+							return dev.RxBytesPerSec, dev.TxBytesPerSec, dev.RxBytesTotal, dev.TxBytesTotal
+						})
+					})
+				})
+
+				// Virtual interfaces collapsible disclosure.
+				hasVirtual := ui.NewMemo(func() bool {
+					info := app.MetricsByMachine.Get()[machineID]
+					if info == nil {
+						return false
 					}
-					label := iface.Device
-					if ip != "" {
-						label = fmt.Sprintf("%s (%s)", iface.Device, ip)
-					}
-					theme.KeyValueRow(label, fmt.Sprintf("↓ %s · ↑ %s", FormatRate(iface.RxBytesPerSec), FormatRate(iface.TxBytesPerSec)))
+					_, virt := SplitInterfaces(info.Network)
+					return len(virt) > 0
+				})
+				ui.Show(hasVirtual, func() {
+					theme.Hairline(false)
+					ui.ButtonBase().Style(
+						s.Width(s.Fill),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Gap(6),
+						s.Cursor(s.CursorPointer),
+					).OnClick(func() {
+						is.virtualExpanded.Set(!is.virtualExpanded.Peek())
+					}).Children(func() {
+						ui.DynamicOn(is.virtualExpanded.Get, func(open bool) {
+							ic := theme.IconChevronRight
+							if open {
+								ic = theme.IconChevronDown
+							}
+							theme.Icon(ic, 12, s.Palette.TextMuted)
+						})
+						theme.CapsLabel("Virtual Interfaces", s.Palette.TextMuted)
+						ui.Spacer()
+						ui.Text(func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								_, virt := SplitInterfaces(info.Network)
+								return fmt.Sprintf("%d", len(virt))
+							}
+							return "0"
+						}).Style(theme.FHelp, theme.FTabular)
+					})
+					ui.Show(is.virtualExpanded, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							ui.For(func() []domain.NetworkInterface {
+								if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+									_, virt := SplitInterfaces(info.Network)
+									return virt
+								}
+								return nil
+							}, func(iface domain.NetworkInterface) string {
+								return iface.Device
+							}, func(iface domain.NetworkInterface) {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+									ui.Text(iface.Device).Style(theme.FCode)
+									ui.Text(fmt.Sprintf("↑ %s  ↓ %s", FormatRate(iface.TxBytesPerSec), FormatRate(iface.RxBytesPerSec))).
+										Style(theme.FHelp, theme.FTabular)
+								})
+							})
+						})
+					})
 				})
 			})
 
-			// Mounts & Disk I/O card.
-			ui.Column().Style(inspectorSubCardStyle).Children(func() {
-				ui.Text("Storage & Disk I/O").Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-				ui.For(func() []domain.FileSystemMount {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return info.FileSystem.Mounts
-					}
-					return nil
-				}, func(m domain.FileSystemMount) string {
-					return m.MountPoint
-				}, func(m domain.FileSystemMount) {
-					pct := float64(m.Percent)
-					detail := fmt.Sprintf("%s / %s (%.0f%%)", m.Used, m.Size, pct)
-					theme.GaugeBar(m.MountPoint, func() float64 { return pct }, detail)
-				})
-				ui.For(func() []domain.DiskIODevice {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return info.DiskIO.Devices
-					}
-					return nil
-				}, func(dev domain.DiskIODevice) string {
-					return dev.Name
-				}, func(dev domain.DiskIODevice) {
-					theme.KeyValueRow(
-						"Disk "+dev.Name,
-						fmt.Sprintf("R %s (%d IOPS) · W %s (%d IOPS)",
-							FormatRate(dev.ReadBytesPerSec), dev.ReadOpsPerSec,
-							FormatRate(dev.WriteBytesPerSec), dev.WriteOpsPerSec),
-					)
+			// 4. Mount Boxes (one Box per mount: mountPoint 14pt bold mono, FillPill, inline Disk I/O grid).
+			ui.For(func() []domain.FileSystemMount {
+				if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+					return info.FileSystem.Mounts
+				}
+				return nil
+			}, func(m domain.FileSystemMount) string {
+				return m.MountPoint
+			}, func(m domain.FileSystemMount) {
+				mount := m
+				theme.Box(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+						ui.Text(mount.MountPoint).Style(
+							s.FontSize(14),
+							s.FontWeight(s.Bold),
+							s.Font("monospace"),
+							s.TextColor(s.Palette.Text),
+						)
+						ui.Spacer()
+						ui.Column().Style(s.Align(s.End), s.Gap(2)).Children(func() {
+							ui.Text(fmt.Sprintf("%s / %s", mount.Used, mount.Size)).Style(
+								s.FontSize(theme.FontBody),
+								s.FontWeight(s.Bold),
+								theme.FTabular,
+								s.TextColor(s.Palette.Text),
+							)
+							freeText := mount.Free
+							if freeText == "" {
+								freeText = "—"
+							}
+							ui.Text(fmt.Sprintf("%.0f%% used · %s free", mount.Percent, freeText)).Style(
+								s.FontSize(theme.FontAxis),
+								s.TextColor(s.Palette.TextMuted),
+							)
+						})
+						theme.FillPill(func() float64 { return float64(mount.Percent) / 100 })
+					})
+
+					// Inline Disk I/O table on root mount when a single block device is present.
+					ui.Show(func() bool {
+						info := app.MetricsByMachine.Get()[machineID]
+						return mount.MountPoint == "/" && info != nil && len(info.DiskIO.Devices) == 1
+					}, func() {
+						ui.DynamicOn(func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil && len(info.DiskIO.Devices) == 1 {
+								d := info.DiskIO.Devices[0]
+								return fmt.Sprintf("%s:%d:%d", d.Name, d.ReadBytesPerSec, d.WriteBytesPerSec)
+							}
+							return ""
+						}, func(_ string) {
+							info := app.MetricsByMachine.Peek()[machineID]
+							if info == nil || len(info.DiskIO.Devices) != 1 {
+								return
+							}
+							renderDiskIOGrid(info.DiskIO.Devices[0])
+						})
+					})
 				})
 			})
 
-			// NVIDIA GPU card (shown when GPU units are present).
+			// Additional Disk I/O Box when there are multiple block devices (or no "/" mount).
+			hasExtraDiskIO := ui.NewMemo(func() bool {
+				info := app.MetricsByMachine.Get()[machineID]
+				if info == nil || len(info.DiskIO.Devices) == 0 {
+					return false
+				}
+				if len(info.DiskIO.Devices) > 1 {
+					return true
+				}
+				for _, m := range info.FileSystem.Mounts {
+					if m.MountPoint == "/" {
+						return false
+					}
+				}
+				return true
+			})
+			ui.Show(hasExtraDiskIO, func() {
+				theme.Box(func() {
+					theme.CapsLabel("Disk I/O", s.Palette.TextMuted)
+					ui.For(func() []domain.DiskIODevice {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return info.DiskIO.Devices
+						}
+						return nil
+					}, func(d domain.DiskIODevice) string {
+						return d.Name
+					}, func(d domain.DiskIODevice) {
+						renderDiskIOGrid(d)
+					})
+				})
+			})
+
+			// 5. NVIDIA GPU Box (when Graphics units are present).
 			hasGPU := ui.NewMemo(func() bool {
 				info := app.MetricsByMachine.Get()[machineID]
 				return info != nil && info.Graphics != nil && len(info.Graphics.Units) > 0
 			})
 			ui.Show(hasGPU, func() {
-				ui.Column().Style(inspectorSubCardStyle).Children(func() {
-					ui.Text(func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil && info.Graphics.CUDAVersion != "" {
-							return "NVIDIA GPU · CUDA " + info.Graphics.CUDAVersion
-						}
-						return "NVIDIA GPU"
-					}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
+				theme.Box(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text(func() string {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil && info.Graphics.CUDAVersion != "" {
+								return "NVIDIA GPU · CUDA " + info.Graphics.CUDAVersion
+							}
+							return "NVIDIA GPU"
+						}).Style(theme.FCaption)
+					})
 					ui.For(func() []domain.GPUUnit {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil {
 							return info.Graphics.Units
@@ -397,50 +779,216 @@ func renderOverviewTab(app *state.AppState, machineID uuid.UUID) {
 						}
 						return g.Name
 					}, func(g domain.GPUUnit) {
-						util := float64(g.Utilization.GPUUtil)
-						detail := fmt.Sprintf("%.0f%% · VRAM %.0f/%.0f MiB · Fan %s", util, g.Memory.Used, g.Memory.Total, g.FanSpeed)
-						theme.GaugeBar(g.Name, func() float64 { return util }, detail)
+						unit := g
+						gpuPct := float64(unit.Utilization.GPUUtil)
+						vramPct := 0.0
+						if unit.Memory.Total > 0 {
+							vramPct = float64(unit.Memory.Used/unit.Memory.Total) * 100
+						}
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								ui.Text(unit.Name).Style(theme.FBodyStrong)
+								if unit.FanSpeed != "" {
+									ui.Text("Fan "+unit.FanSpeed).Style(theme.FHelp, theme.FTabular)
+								}
+							})
+							renderLabeledUsageBar("GPU", gpuPct/100, fmt.Sprintf("%.0f%%", gpuPct), theme.CAccent)
+							renderLabeledUsageBar("VRAM", vramPct/100, fmt.Sprintf("%.0f/%.0f MiB", unit.Memory.Used, unit.Memory.Total), theme.CSeries2)
+						})
 					})
 				})
 			})
 		})
 	}, func() {
-		theme.EmptyState("No telemetry collected", "Click Refresh to collect live CPU, memory, network, disk, and GPU metrics.", nil)
+		theme.EmptyStateIcon(
+			theme.IconActivity,
+			"No telemetry collected",
+			"Click Refresh to collect live CPU, memory, network, disk, and GPU metrics.",
+			"",
+			nil,
+		)
 	})
 }
 
+func renderTrafficRow(read func() (rxRate, txRate, rxTotal, txTotal int64)) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+		theme.Fact("↑/s", func() string {
+			_, tx, _, _ := read()
+			v, _ := FormatRateParts(tx)
+			return v
+		}, func() string {
+			_, tx, _, _ := read()
+			_, u := FormatRateParts(tx)
+			return u
+		}, s.Color{})
+		theme.Fact("↓/s", func() string {
+			rx, _, _, _ := read()
+			v, _ := FormatRateParts(rx)
+			return v
+		}, func() string {
+			rx, _, _, _ := read()
+			_, u := FormatRateParts(rx)
+			return u
+		}, s.Color{})
+		ui.Column().Style(s.Grow(1), s.Align(s.End), s.Gap(2)).Children(func() {
+			renderTotalPillLine("↑", func() float64 {
+				_, _, _, txTot := read()
+				return float64(txTot)
+			}, theme.COrange)
+			renderTotalPillLine("↓", func() float64 {
+				_, _, rxTot, _ := read()
+				return float64(rxTot)
+			}, theme.CSuccess)
+		})
+		theme.ShareRing(
+			func() float64 {
+				_, _, _, txTot := read()
+				return float64(txTot)
+			},
+			func() float64 {
+				_, _, rxTot, _ := read()
+				return float64(rxTot)
+			},
+		)
+	})
+}
+
+func renderTotalPillLine(arrow string, bytesFn func() float64, barColor s.Color) {
+	ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+		ui.Text(arrow).Style(s.FontSize(theme.FontCaption), s.TextColor(s.Palette.TextMuted))
+		ui.Text(func() string {
+			v, _ := FormatBytesParts(bytesFn())
+			return v
+		}).Style(s.FontSize(theme.FontBody), s.FontWeight(s.Bold), theme.FTabular, s.TextColor(s.Palette.Text))
+		ui.Text(func() string {
+			_, u := FormatBytesParts(bytesFn())
+			return u
+		}).Style(s.FontSize(theme.FontAxis), s.TextColor(s.Palette.TextMuted))
+		ui.Box().Style(s.Size(3, 9), s.Shrink(0), s.Radius(1.5), s.Background(barColor))
+	})
+}
+
+func renderDiskIOGrid(dev domain.DiskIODevice) {
+	theme.Hairline(false)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+			ui.Text(dev.Name).Style(s.FontSize(theme.FontCaption), s.Font("monospace"), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1))
+			ui.Text("SPEED").Style(ioHeaderStyle, s.Width(68))
+			ui.Text("TOTAL").Style(ioHeaderStyle, s.Width(62))
+			ui.Text("IOPS").Style(ioHeaderStyle, s.Width(42))
+			ui.Text("WAIT").Style(ioHeaderStyle, s.Width(52))
+		})
+		renderIORow("R", dev.ReadBytesPerSec, dev.ReadBytesTotal, dev.ReadOpsPerSec, dev.ReadWaitMs)
+		renderIORow("W", dev.WriteBytesPerSec, dev.WriteBytesTotal, dev.WriteOpsPerSec, dev.WriteWaitMs)
+	})
+}
+
+var ioHeaderStyle = s.Of(
+	s.FontSize(theme.FontAxis),
+	s.FontWeight(s.Medium),
+	s.LetterSpacing(0.4),
+	s.TextColor(s.Palette.TextMuted),
+	s.TextAlign(s.End),
+	s.Shrink(0),
+)
+
+func renderIORow(label string, rate, total, ops int64, waitMs float64) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+		ui.Text(label).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+		ui.Text(FormatRate(rate)).Style(s.FontSize(theme.FontCode), theme.FTabular, s.TextColor(s.Palette.Text), s.TextAlign(s.End), s.Width(68), s.Shrink(0))
+		ui.Text(FormatBytes(float64(total))).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), theme.FTabular, s.TextColor(s.Palette.Text), s.TextAlign(s.End), s.Width(62), s.Shrink(0))
+		ui.Text(fmt.Sprintf("%d", ops)).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), theme.FTabular, s.TextColor(s.Palette.Text), s.TextAlign(s.End), s.Width(42), s.Shrink(0))
+		ui.Text(fmt.Sprintf("%.1f ms", waitMs)).Style(s.FontSize(theme.FontCode), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.TextAlign(s.End), s.Width(52), s.Shrink(0))
+	})
+}
+
+func renderLabeledUsageBar(label string, frac float64, detail string, color s.Color) {
+	f := frac
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+		ui.Box().Style(s.Width(42), s.Shrink(0)).Children(func() {
+			theme.CapsLabel(label, s.Palette.TextMuted)
+		})
+		ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+			theme.UsageBar(func() float64 { return f }, color, true, 6)
+		})
+		ui.Text(detail).Style(
+			s.FontSize(theme.FontCaption),
+			s.FontWeight(s.Semibold),
+			theme.FTabular,
+			s.TextColor(s.Palette.Text),
+			s.Shrink(0),
+		)
+	})
+}
+
+func staticUnit(u string) func() string {
+	return func() string { return u }
+}
+
 func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceMD)).Children(func() {
+	sortedProcs := func() []domain.ProcessInfo {
+		list := append([]domain.ProcessInfo(nil), is.processes.Get()...)
+		switch is.procSort.Get() {
+		case procSortMem:
+			slices.SortFunc(list, func(a, b domain.ProcessInfo) int {
+				if a.RSSKiB > b.RSSKiB {
+					return -1
+				}
+				if a.RSSKiB < b.RSSKiB {
+					return 1
+				}
+				return a.PID - b.PID
+			})
+		case procSortCmd:
+			slices.SortFunc(list, func(a, b domain.ProcessInfo) int {
+				return strings.Compare(strings.ToLower(a.Command), strings.ToLower(b.Command))
+			})
+		default:
+			slices.SortFunc(list, func(a, b domain.ProcessInfo) int {
+				if a.CPU > b.CPU {
+					return -1
+				}
+				if a.CPU < b.CPU {
+					return 1
+				}
+				return a.PID - b.PID
+			})
+		}
+		return list
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+		// Top bar: count + Refresh button.
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
 			ui.Text(func() string {
 				if is.processesLoading.Get() {
 					return "Loading processes…"
 				}
 				return fmt.Sprintf("Top Processes (%d)", len(is.processes.Get()))
-			}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-			theme.Button("Refresh Processes", theme.ButtonSecondary, func() {
+			}).Style(theme.FBodyStrong)
+			theme.IconButton(theme.IconRefreshCW, "Refresh Processes", theme.ButtonGhost, theme.ButtonSmall, func() {
 				refreshProcesses(app, is, machineID)
 			})
 		})
 
 		ui.Show(func() bool { return is.processesErr.Get() != "" }, func() {
-			theme.Badge(func() string { return is.processesErr.Get() }, theme.ToneDanger)
+			theme.Tag(is.processesErr.Get, theme.IconTriangleAlert, theme.TagDanger)
 		})
 
-		// Confirmation bar before sending SIGTERM/SIGKILL.
+		// Inline destructive confirmation banner before sending SIGTERM/SIGKILL.
 		ui.Show(func() bool { return is.confirmKillPID.Get() > 0 }, func() {
 			ui.Column().Style(confirmBannerStyle).Children(func() {
 				ui.Text(func() string {
-					return fmt.Sprintf("Confirm sending SIG%s to PID %d?", is.confirmKillSignal.Get(), is.confirmKillPID.Get())
-				}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-				ui.Row().Style(s.Gap(theme.SpaceSM)).Children(func() {
-					theme.Button("Confirm Kill", theme.ButtonDanger, func() {
+					return fmt.Sprintf("Send SIG%s to PID %d?", is.confirmKillSignal.Get(), is.confirmKillPID.Get())
+				}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
+				ui.Row().Style(s.Gap(theme.S2)).Children(func() {
+					theme.SmallButton("Confirm Kill", theme.ButtonDanger, func() {
 						pid := is.confirmKillPID.Peek()
 						sig := is.confirmKillSignal.Peek()
 						is.confirmKillPID.Set(0)
 						executeKillProcess(app, is, machineID, pid, sig)
 					})
-					theme.Button("Cancel", theme.ButtonSecondary, func() {
+					theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
 						is.confirmKillPID.Set(0)
 					})
 				})
@@ -449,119 +997,267 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 
 		hasProcs := ui.NewMemo(func() bool { return len(is.processes.Get()) > 0 })
 		ui.Show(hasProcs, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM)).Children(func() {
-				ui.For(is.processes.Get, func(p domain.ProcessInfo) int {
-					return p.PID
-				}, func(p domain.ProcessInfo) {
-					pid := p.PID
-					ui.Column().Style(inspectorSubCardStyle).Children(func() {
-						ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-							ui.Text(fmt.Sprintf("PID %d · %s", p.PID, p.User)).Style(theme.MonoStyle, s.FontWeight(s.Semibold))
-							ui.Text(fmt.Sprintf("CPU %.1f%% · %s", p.CPU, FormatKiB(float64(p.RSSKiB)))).Style(theme.MutedStyle)
-						})
-						ui.Text(p.Command).Style(theme.MonoStyle)
-						ui.Row().Style(s.Gap(theme.SpaceXS)).Children(func() {
-							theme.Button(fmt.Sprintf("SIGTERM %d", pid), theme.ButtonSecondary, func() {
+			theme.Box(func() {
+				// Sortable header row: PID/Process | CPU% (60) | Mem (64).
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					renderProcHeader("Process", procSortCmd, is.procSort, true)
+					renderProcHeader("CPU%", procSortCPU, is.procSort, false)
+					renderProcHeader("Mem", procSortMem, is.procSort, false)
+				})
+				theme.Hairline(false)
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					ui.For(sortedProcs, func(p domain.ProcessInfo) int {
+						return p.PID
+					}, func(p domain.ProcessInfo) {
+						proc := p
+						row := ui.Row().Style(
+							s.Width(s.Fill),
+							s.MinHeight(28),
+							s.PaddingX(4),
+							s.Radius(theme.RadiusMD),
+							s.Align(s.Center),
+							s.Gap(theme.S2),
+							procRowHoverStyle,
+						).Children(func() {
+							ui.Text(fmt.Sprintf("%d", proc.PID)).Style(
+								s.FontSize(theme.FontCaption),
+								s.Font("monospace"),
+								theme.FTabular,
+								s.TextColor(s.Palette.TextMuted),
+								s.Width(44),
+								s.Shrink(0),
+							)
+							ui.Text(proc.Command).Style(
+								theme.FCode,
+								s.SingleLine(true),
+								s.Grow(1),
+								s.MinWidth(0),
+							).Tooltip(proc.Command)
+							ui.Text(fmt.Sprintf("%.1f", proc.CPU)).Style(
+								s.FontSize(theme.FontCode),
+								theme.FTabular,
+								s.TextColor(s.Palette.Text),
+								s.Width(46),
+								s.TextAlign(s.End),
+								s.Shrink(0),
+							)
+							ui.Text(FormatKiB(float64(proc.RSSKiB))).Style(
+								s.FontSize(theme.FontCode),
+								theme.FTabular,
+								s.TextColor(s.Palette.TextMuted),
+								s.Width(58),
+								s.TextAlign(s.End),
+								s.Shrink(0),
+							)
+							theme.IconButton(theme.IconCircleStop, fmt.Sprintf("SIGTERM %d", proc.PID), theme.ButtonGhost, theme.ButtonSmall, func() {
 								is.confirmKillSignal.Set("TERM")
-								is.confirmKillPID.Set(pid)
+								is.confirmKillPID.Set(proc.PID)
 							})
-							theme.Button(fmt.Sprintf("SIGKILL %d", pid), theme.ButtonDanger, func() {
+						})
+						row.ContextMenu(func(m *ui.Menu) {
+							m.Item("Copy PID").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+								mygo.Clipboard.WriteText(fmt.Sprintf("%d", proc.PID))
+							})
+							m.Separator()
+							m.Item("Kill (SIGTERM)…").Danger().OnClick(func() {
+								is.confirmKillSignal.Set("TERM")
+								is.confirmKillPID.Set(proc.PID)
+							})
+							m.Item("Kill -9 (SIGKILL)…").Danger().OnClick(func() {
 								is.confirmKillSignal.Set("KILL")
-								is.confirmKillPID.Set(pid)
+								is.confirmKillPID.Set(proc.PID)
 							})
 						})
 					})
 				})
 			})
 		}, func() {
-			theme.EmptyState("No process snapshot", "Click Refresh Processes to list active remote processes.", nil)
+			theme.EmptyStateIcon(
+				theme.IconCPU,
+				"No process snapshot",
+				"Click Refresh to inspect active processes on this server.",
+				"Refresh Processes",
+				func() { refreshProcesses(app, is, machineID) },
+			)
 		})
 	})
 }
 
+func renderProcHeader(label, key string, active *ui.Signal[string], grow bool) {
+	attrs := []s.Attr{
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(2),
+		s.Cursor(s.CursorPointer),
+	}
+	if grow {
+		attrs = append(attrs, s.Grow(1), s.MinWidth(0))
+	} else if key == procSortCPU {
+		attrs = append(attrs, s.Width(60), s.Justify(s.End), s.Shrink(0))
+	} else {
+		attrs = append(attrs, s.Width(64), s.Justify(s.End), s.Shrink(0))
+	}
+	ui.ButtonBase().Style(attrs...).OnClick(func() {
+		active.Set(key)
+	}).Children(func() {
+		ui.Text(func() string {
+			if active.Get() == key {
+				if key == procSortCmd {
+					return label + " ↑"
+				}
+				return label + " ↓"
+			}
+			return label
+		}).Style(
+			s.FontSize(theme.FontCaption),
+			s.FontWeight(s.Medium),
+			s.TextColor(func() s.Color {
+				if active.Get() == key {
+					return s.Palette.Text
+				}
+				return s.Palette.TextMuted
+			}),
+		)
+	})
+}
+
 func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceMD)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-			ui.Row().Style(s.Gap(theme.SpaceSM), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Gap(theme.S2), s.Align(s.Center)).Children(func() {
 				ui.Text(func() string {
 					if is.containersLoading.Get() {
 						return "Loading containers…"
 					}
 					return fmt.Sprintf("Containers (%d)", len(is.containers.Get()))
-				}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
+				}).Style(theme.FBodyStrong)
 				ui.Show(func() bool { return is.containerRuntime.Get() != "" }, func() {
-					theme.Badge(is.containerRuntime.Get, theme.ToneAccent)
+					theme.Tag(is.containerRuntime.Get, theme.IconContainer, theme.TagAccent)
 				})
 			})
-			theme.Button("Refresh Containers", theme.ButtonSecondary, func() {
+			theme.IconButton(theme.IconRefreshCW, "Refresh Containers", theme.ButtonGhost, theme.ButtonSmall, func() {
 				refreshContainers(app, is, machineID)
 			})
 		})
 
 		ui.Show(func() bool { return is.containersErr.Get() != "" }, func() {
-			theme.Badge(is.containersErr.Get, theme.ToneWarn)
+			theme.Tag(is.containersErr.Get, theme.IconTriangleAlert, theme.TagWarning)
 		})
 
 		// Inline container logs output when fetched.
 		ui.Show(func() bool { return is.containerLogs.Get() != "" }, func() {
-			ui.Column().Style(logBoxStyle).Children(func() {
+			theme.Box(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-					ui.Text(func() string { return "Logs · " + is.containerLogsName.Get() }).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-					theme.Button("Clear Logs", theme.ButtonGhost, func() {
+					ui.Text(func() string { return "Logs · " + is.containerLogsName.Get() }).Style(theme.FBodyStrong)
+					theme.SmallButton("Clear Logs", theme.ButtonGhost, func() {
 						is.containerLogs.Set("")
 						is.containerLogsName.Set("")
 					})
 				})
-				ui.Text(is.containerLogs.Get).Style(theme.MonoStyle)
+				ui.Text(is.containerLogs.Get).Style(theme.FCode)
 			})
 		})
 
 		hasContainers := ui.NewMemo(func() bool { return len(is.containers.Get()) > 0 })
 		ui.Show(hasContainers, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 				ui.For(is.containers.Get, func(c domain.ContainerInfo) string {
 					return c.ID + ":" + c.State
 				}, func(c domain.ContainerInfo) {
-					cid := c.ID
-					cname := c.Name
-					tone := theme.ToneWarn
-					if c.Running() {
-						tone = theme.ToneOK
-					} else if strings.Contains(strings.ToLower(c.State), "dead") || strings.Contains(strings.ToLower(c.Status), "unhealthy") {
-						tone = theme.ToneDanger
+					ct := c
+					tagStyle := theme.TagWarning
+					if ct.Running() {
+						tagStyle = theme.TagSuccess
+					} else if strings.Contains(strings.ToLower(ct.State), "dead") || strings.Contains(strings.ToLower(ct.Status), "unhealthy") {
+						tagStyle = theme.TagDanger
 					}
-					ui.Column().Style(inspectorSubCardStyle).Children(func() {
-						ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-							ui.Text(c.Name).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-							theme.Badge(c.State, tone)
+					theme.Box(func() {
+						// Container title + state tag + icon action controls (Start/Stop/Restart/Logs).
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+							ui.Text(ct.Name).Style(theme.FBodyStrong, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+							theme.Tag(ct.State, "", tagStyle)
+							ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
+								theme.IconButton(theme.IconPlay, "Start", theme.ButtonGhost, theme.ButtonSmall, func() {
+									runContainerAction(app, is, machineID, "start", ct.ID, ct.Name)
+								})
+								theme.IconButton(theme.IconSquare, "Stop", theme.ButtonGhost, theme.ButtonSmall, func() {
+									runContainerAction(app, is, machineID, "stop", ct.ID, ct.Name)
+								})
+								theme.IconButton(theme.IconRotateCW, "Restart", theme.ButtonGhost, theme.ButtonSmall, func() {
+									runContainerAction(app, is, machineID, "restart", ct.ID, ct.Name)
+								})
+								theme.IconButton(theme.IconFileText, "Logs", theme.ButtonGhost, theme.ButtonSmall, func() {
+									fetchContainerLogs(app, is, machineID, ct.ID, ct.Name)
+								})
+							})
 						})
-						if c.Status != "" || c.Image != "" {
-							ui.Text(strings.TrimSpace(c.Image + " · " + c.Status)).Style(theme.MutedStyle)
+
+						if ct.Image != "" || ct.Status != "" {
+							ui.Text(strings.TrimSpace(strings.Join(nonEmpty(ct.Image, ct.Status), " · "))).Style(theme.FHelp, s.SingleLine(true))
 						}
-						if c.CPU != "" || c.Memory != "" {
-							ui.Text(fmt.Sprintf("CPU %s · MEM %s · Net %s · Block %s", c.CPU, c.Memory, c.NetIO, c.BlockIO)).Style(theme.MonoStyle)
-						}
-						ui.Row().Style(s.Gap(theme.SpaceXS), s.Wrap(true)).Children(func() {
-							theme.Button("Start", theme.ButtonSecondary, func() {
-								runContainerAction(app, is, machineID, "start", cid, cname)
-							})
-							theme.Button("Stop", theme.ButtonSecondary, func() {
-								runContainerAction(app, is, machineID, "stop", cid, cname)
-							})
-							theme.Button("Restart", theme.ButtonSecondary, func() {
-								runContainerAction(app, is, machineID, "restart", cid, cname)
-							})
-							theme.Button("Logs", theme.ButtonGhost, func() {
-								fetchContainerLogs(app, is, machineID, cid, cname)
-							})
+
+						// Tamio-style container telemetry strip: RingGauge + Mem / Block / Net.
+						cpuVal := parsePercentString(ct.CPU)
+						running := ct.Running()
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+							theme.RingGauge(
+								func() float64 { return cpuVal / 100 },
+								nil,
+								func() bool { return !running },
+							)
+							memShort := strings.Split(ct.Memory, " / ")[0]
+							if strings.TrimSpace(memShort) == "" {
+								memShort = "—"
+							}
+							renderContainerCol("Mem", memShort)
+							renderContainerCol("Block I/O", ct.BlockIO)
+							renderContainerCol("Net I/O", ct.NetIO)
 						})
 					})
 				})
 			})
 		}, func() {
-			theme.EmptyState("No containers", "Docker or Podman containers on this host will appear here.", nil)
+			theme.EmptyStateIcon(
+				theme.IconPackage,
+				"No containers",
+				"Docker or Podman containers on this host will appear here.",
+				"Refresh Containers",
+				func() { refreshContainers(app, is, machineID) },
+			)
 		})
 	})
+}
+
+func renderContainerCol(title, val string) {
+	if strings.TrimSpace(val) == "" {
+		val = "—"
+	}
+	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+		ui.Text(strings.ToUpper(title)).Style(
+			s.FontSize(theme.FontAxis),
+			s.FontWeight(s.Medium),
+			s.LetterSpacing(0.4),
+			s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true),
+		)
+		ui.Text(val).Style(
+			s.FontSize(theme.FontCode),
+			s.FontWeight(s.Semibold),
+			theme.FTabular,
+			s.TextColor(s.Palette.Text),
+			s.SingleLine(true),
+		)
+	})
+}
+
+func nonEmpty(parts ...string) []string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func renderActivityTab(app *state.AppState, machineID uuid.UUID) {
@@ -581,41 +1277,47 @@ func renderActivityTab(app *state.AppState, machineID uuid.UUID) {
 
 	hasAct := ui.NewMemo(func() bool { return len(filtered()) > 0 })
 	ui.Show(hasAct, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 			ui.For(filtered, func(a domain.AgentActivity) string {
 				return fmt.Sprintf("%s:%d", a.ID, a.LastChange().UnixNano())
 			}, func(a domain.AgentActivity) {
-				tone := theme.ToneOK
+				tagStyle := theme.TagSuccess
 				lowerOut := strings.ToLower(a.Outcome)
 				if strings.Contains(lowerOut, "declined") || strings.Contains(lowerOut, "fail") || strings.Contains(lowerOut, "error") {
-					tone = theme.ToneDanger
+					tagStyle = theme.TagDanger
 				}
 				title := a.Summary
 				if a.Task != nil && strings.TrimSpace(*a.Task) != "" {
 					title = *a.Task
 				}
-				ui.Column().Style(inspectorSubCardStyle).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-						ui.Text(title).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-						theme.Badge(a.Outcome, tone)
+				theme.Box(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						ui.Text(title).Style(theme.FBodyStrong, s.Grow(1), s.MinWidth(0))
+						theme.Tag(a.Outcome, "", tagStyle)
 					})
-					ui.Text(fmt.Sprintf("%s · %s · %s", a.Client, a.Device, a.LastChange().UTC().Format("2006-01-02 15:04"))).Style(theme.MutedStyle)
+					ui.Text(fmt.Sprintf("%s · %s · %s", a.Client, a.Device, a.LastChange().UTC().Format("2006-01-02 15:04"))).Style(theme.FHelp)
 					if a.Detail != "" {
-						ui.Text(a.Detail).Style(theme.MonoStyle)
+						ui.Text(a.Detail).Style(theme.FCode)
 					}
 					for _, st := range a.Steps {
-						ui.Text(fmt.Sprintf("• %s (%s)", domain.StepLine(st), st.Outcome)).Style(theme.MutedStyle)
+						ui.Text(fmt.Sprintf("• %s (%s)", domain.StepLine(st), st.Outcome)).Style(theme.FHelp)
 					}
 					for _, res := range a.Results {
 						if res.Tail != "" {
-							ui.Text(res.Tail).Style(theme.MonoStyle)
+							ui.Text(res.Tail).Style(theme.FCode)
 						}
 					}
 				})
 			})
 		})
 	}, func() {
-		theme.EmptyState("No agent activity", "Commands and changes performed by MCP agents on this server will appear here.", nil)
+		theme.EmptyStateIcon(
+			theme.IconSparkles,
+			"No agent activity",
+			"Commands and changes performed by MCP agents on this server will appear here.",
+			"",
+			nil,
+		)
 	})
 }
 
