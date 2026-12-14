@@ -64,10 +64,12 @@ func (m *mockPTY) WrittenString() string {
 }
 
 type mockRenderer struct {
-	conn   PTYConn
-	cb     RendererCallbacks
-	label  string
-	closed bool
+	mu       sync.Mutex
+	conn     PTYConn
+	cb       RendererCallbacks
+	label    string
+	fontSize float32
+	closed   bool
 }
 
 func (r *mockRenderer) Render() ui.Element {
@@ -85,8 +87,22 @@ func (r *mockRenderer) Resize(cols, rows int) error {
 	return r.conn.Resize(cols, rows)
 }
 
+func (r *mockRenderer) SetFontSize(size float32) {
+	r.mu.Lock()
+	r.fontSize = size
+	r.mu.Unlock()
+}
+
+func (r *mockRenderer) FontSize() float32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fontSize
+}
+
 func (r *mockRenderer) Close() error {
+	r.mu.Lock()
 	r.closed = true
+	r.mu.Unlock()
 	return r.conn.Close()
 }
 
@@ -106,7 +122,7 @@ func newTestAppState(t *testing.T) (*state.AppState, domain.Machine, domain.Mach
 
 	m1 := domain.Machine{
 		ID:            uuid.New(),
-		Name:          "prod-tokyo",
+		Name:          "JP prod-tokyo",
 		RemoteAddress: "10.0.0.10",
 		RemotePort:    "22",
 		Attachment:    map[string]string{},
@@ -114,7 +130,7 @@ func newTestAppState(t *testing.T) (*state.AppState, domain.Machine, domain.Mach
 	m1.SetUsername("deploy")
 	m2 := domain.Machine{
 		ID:            uuid.New(),
-		Name:          "staging-eu",
+		Name:          "DE staging-eu",
 		RemoteAddress: "10.0.0.20",
 		RemotePort:    "2222",
 		Attachment:    map[string]string{},
@@ -169,7 +185,7 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 			return p, nil, nil
 		}),
 		WithRendererFactory(func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
-			r := &mockRenderer{conn: conn, cb: cb, label: cb.SessionID}
+			r := &mockRenderer{conn: conn, cb: cb, label: cb.SessionID, fontSize: float32(cb.Prefs.TerminalFontSize)}
 			mu.Lock()
 			renderers[cb.SessionID] = r
 			mu.Unlock()
@@ -184,7 +200,7 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			PageWithController(app, ctrl)
 		})
-	}, 1280, 800)
+	}, 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
@@ -205,13 +221,23 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		t.Fatalf("startup snippet written = %q, want %q", got, "uname -a\n")
 	}
 
-	// Open second tab via Quick Connect button.
-	if err := tt.Click("+ Connect"); err != nil {
-		t.Fatalf("Click(+ Connect): %v", err)
+	// Verify centered Terminal | Files | Monitor tool switcher switches server tool.
+	if err := tt.Click("Monitor"); err != nil {
+		t.Fatalf("Click(Monitor): %v", err)
+	}
+	if !waitFrames(tt, func() bool {
+		return app.ActiveRoute.Peek() == state.RouteMonitor
+	}) {
+		t.Fatalf("ActiveRoute = %s, want RouteMonitor", app.ActiveRoute.Peek())
+	}
+
+	// Open second tab via New Terminal (+) button -> Quick Connect panel.
+	if err := tt.Click("New Terminal"); err != nil {
+		t.Fatalf("Click(New Terminal): %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("staging-eu"); err != nil {
-		t.Fatalf("Click(staging-eu): %v", err)
+	if err := tt.Click("DE staging-eu"); err != nil {
+		t.Fatalf("Click(DE staging-eu): %v", err)
 	}
 	if !waitFrames(tt, func() bool {
 		return len(ctrl.Tabs.Peek()) == 2 && ctrl.Tabs.Peek()[1].Status.Peek() == StatusConnected
@@ -219,36 +245,70 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		t.Fatalf("tab 2 did not connect; tabs=%d", len(ctrl.Tabs.Peek()))
 	}
 
-	// Switch back to tab 1 and inject a snippet from the Snippet Drawer.
-	if err := tt.Click("prod-tokyo"); err != nil {
-		t.Fatalf("Click(prod-tokyo tab): %v", err)
+	// Switch back to tab 1 via New Terminal session selector panel.
+	if err := tt.Click("New Terminal"); err != nil {
+		t.Fatalf("Click(New Terminal to switch): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("JP prod-tokyo"); err != nil {
+		t.Fatalf("Click(JP prod-tokyo session): %v", err)
 	}
 	tt.Frame()
 	if ctrl.ActiveTabID.Peek() != tab1.ID {
 		t.Fatalf("ActiveTabID = %q, want %q", ctrl.ActiveTabID.Peek(), tab1.ID)
 	}
 
+	// Test live font size toolbar controls (Larger Text / Smaller Text).
+	baseFont := app.Preferences.Peek().TerminalFontSize
+	if err := tt.Click("Larger Text"); err != nil {
+		t.Fatalf("Click(Larger Text): %v", err)
+	}
+	tt.Frame()
+	if got := app.Preferences.Peek().TerminalFontSize; got != baseFont+1 {
+		t.Fatalf("TerminalFontSize = %d, want %d", got, baseFont+1)
+	}
+	if got := r1.FontSize(); got != float32(baseFont+1) {
+		t.Fatalf("renderer FontSize = %v, want %v", got, float32(baseFont+1))
+	}
+	if err := tt.Click("Smaller Text"); err != nil {
+		t.Fatalf("Click(Smaller Text): %v", err)
+	}
+	tt.Frame()
+	if got := app.Preferences.Peek().TerminalFontSize; got != baseFont {
+		t.Fatalf("TerminalFontSize after Smaller = %d, want %d", got, baseFont)
+	}
+
+	// Open Snippet Drawer and run snippet into active tab.
 	if err := tt.Click("Snippets"); err != nil {
 		t.Fatalf("Click(Snippets): %v", err)
 	}
 	tt.Frame()
-	if !slices.Contains(tt.Texts(), "Check Disk") {
-		t.Fatalf("expected snippet 'Check Disk' in drawer, got %v", tt.Texts())
+	texts := tt.Texts()
+	if !slices.Contains(texts, "Check Disk") || !slices.Contains(texts, "OPS") {
+		t.Fatalf("expected snippet 'Check Disk' and group 'OPS' in drawer, got %v", texts)
 	}
-	if err := tt.Click("Run"); err != nil {
-		t.Fatalf("Click(Run snippet): %v", err)
+	if err := tt.Click("Run Check Disk"); err != nil {
+		t.Fatalf("Click(Run Check Disk): %v", err)
 	}
 	tt.Frame()
 	if !strings.Contains(p1.WrittenString(), "df -h\n") {
 		t.Fatalf("expected snippet 'df -h' written to PTY, got %q", p1.WrittenString())
 	}
 
-	// OSC 7 CWD callback updates footer and Open in SFTP syncs path to AppState.
+	// InsertSnippet types without trailing newline.
+	if err := ctrl.InsertSnippet("ls -la"); err != nil {
+		t.Fatalf("InsertSnippet: %v", err)
+	}
+	if !strings.HasSuffix(p1.WrittenString(), "ls -la") {
+		t.Fatalf("expected trailing 'ls -la' without newline, got %q", p1.WrittenString())
+	}
+
+	// OSC 7 CWD callback updates 24pt status bar pill and Open in SFTP syncs path to AppState.
 	r1.cb.OnDirChange("/var/log/nginx")
 	if !waitFrames(tt, func() bool {
-		return slices.Contains(tt.Texts(), "CWD: /var/log/nginx")
+		return slices.Contains(tt.Texts(), "/var/log/nginx")
 	}) {
-		t.Fatalf("OSC 7 CWD footer did not appear in %v", tt.Texts())
+		t.Fatalf("OSC 7 CWD pill did not appear in %v", tt.Texts())
 	}
 	if err := tt.Click("Open in SFTP"); err != nil {
 		t.Fatalf("Click(Open in SFTP): %v", err)
@@ -259,10 +319,50 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		t.Fatalf("unexpected SFTP sync request: %+v", sftpReqs)
 	}
 
+	// Live telemetry figures render in 24pt status bar when metrics exist for the machine.
+	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
+		m1.ID: {
+			MachineID:   m1.ID.String(),
+			CollectedAt: time.Now().UTC(),
+			Processor:   domain.ProcessorInfo{Summary: domain.CorePercentInfo{SumUsed: 42}},
+			Memory:      domain.MemoryInfo{MemTotal: 1000, PhyUsed: 500},
+			Network: domain.NetworkInfo{Interfaces: []domain.NetworkInterface{
+				{Device: "eth0", RxBytesPerSec: 2048, TxBytesPerSec: 1024},
+			}},
+		},
+	})
+	tt.Frame()
+	texts = tt.Texts()
+	if !slices.Contains(texts, "CPU 42%") || !slices.Contains(texts, "Mem 50%") {
+		t.Fatalf("expected live status bar figures in %v", texts)
+	}
+
+	// Disconnected banner appears on session exit.
+	r1.cb.OnExit(0)
+	if !waitFrames(tt, func() bool {
+		return tab1.Status.Peek() == StatusDisconnected
+	}) {
+		t.Fatalf("tab1 did not enter StatusDisconnected, got %s", tab1.Status.Peek())
+	}
+	foundClosed := false
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "Connection closed") {
+			foundClosed = true
+			break
+		}
+	}
+	if !foundClosed {
+		t.Fatalf("expected 'Connection closed' banner in %v", tt.Texts())
+	}
+
 	// Close tab 1 -> tab 2 becomes active.
 	tab2 := ctrl.Tabs.Peek()[1]
-	if err := tt.Click("Close prod-tokyo"); err != nil {
-		t.Fatalf("Click(Close prod-tokyo): %v", err)
+	if err := tt.Click("New Terminal"); err != nil {
+		t.Fatalf("Click(New Terminal for close): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Close JP prod-tokyo"); err != nil {
+		t.Fatalf("Click(Close JP prod-tokyo): %v", err)
 	}
 	tt.Frame()
 	if len(ctrl.Tabs.Peek()) != 1 || ctrl.ActiveTabID.Peek() != tab2.ID {
@@ -385,6 +485,13 @@ func TestTOFUUnknownAndMismatchPrompts(t *testing.T) {
 	if app.ActiveRoute.Peek() != state.RouteSettings {
 		t.Fatalf("ActiveRoute = %s, want RouteSettings", app.ActiveRoute.Peek())
 	}
+
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("static effects: %v", static)
+	}
 }
 
 func TestMobileExtraKeyBytesAndToolbar(t *testing.T) {
@@ -427,6 +534,7 @@ func TestMobileExtraKeyBytesAndToolbar(t *testing.T) {
 			})
 		})
 	}, 390, 120)
+	defer tt.Close()
 	tt.Frame()
 
 	for _, click := range []string{"ESC", "CTRL", "↑", "Paste"} {
@@ -447,4 +555,25 @@ func TestMobileExtraKeyBytesAndToolbar(t *testing.T) {
 	if errors.Is(tssh.ErrHostKeyMismatch, tssh.ErrHostKeyUnknown) {
 		t.Fatal("sentinel errors must be distinct")
 	}
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("static effects: %v", static)
+	}
+}
+
+func TestSharedAndCloseShared(t *testing.T) {
+	app, _, _ := newTestAppState(t)
+	c1 := Shared(app)
+	c2 := Shared(app)
+	if c1 != c2 {
+		t.Fatal("Shared(app) must return the same memoized Controller")
+	}
+	CloseShared(app)
+	c3 := Shared(app)
+	if c3 == c1 {
+		t.Fatal("Shared(app) after CloseShared must allocate a fresh Controller")
+	}
+	CloseShared(app)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -76,15 +77,6 @@ type Tab struct {
 	ptyConn    PTYConn
 	renderer   TerminalRenderer
 	closed     bool
-}
-
-func (t *Tab) setCancel(fn context.CancelFunc) {
-	t.mu.Lock()
-	if t.cancelDial != nil {
-		t.cancelDial()
-	}
-	t.cancelDial = fn
-	t.mu.Unlock()
 }
 
 func (t *Tab) closeActiveResources() {
@@ -204,17 +196,24 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 
 // BindUIContext wires background-to-UI signal marshaling to the active MyGo UI context.
 func (c *Controller) BindUIContext(ctx *ui.Context) {
-	if c.postFn != nil || ctx == nil {
+	if ctx == nil {
 		return
 	}
-	c.postFn = func(fn func()) {
-		ctx.Post(fn)
+	c.mu.Lock()
+	if c.postFn == nil {
+		c.postFn = func(fn func()) {
+			ctx.Post(fn)
+		}
 	}
+	c.mu.Unlock()
 }
 
 func (c *Controller) post(fn func()) {
-	if c.postFn != nil {
-		c.postFn(fn)
+	c.mu.Lock()
+	p := c.postFn
+	c.mu.Unlock()
+	if p != nil {
+		p(fn)
 		return
 	}
 	fn()
@@ -283,6 +282,11 @@ func (c *Controller) OpenTab(machineID uuid.UUID, snippetCode string) *Tab {
 	c.Tabs.Set(cur)
 	c.ActiveTabID.Set(tab.ID)
 	c.QuickConnect.Set(false)
+
+	if c.app != nil && machineID != uuid.Nil {
+		mid := machineID
+		c.app.SetActiveSessionMachine(&mid)
+	}
 
 	go c.connectTab(tab)
 	return tab
@@ -410,9 +414,13 @@ func (c *Controller) connectTab(tab *Tab) {
 	}
 }
 
-// SelectTab switches the active terminal tab.
+// SelectTab switches the active terminal tab and updates AppState's active session server.
 func (c *Controller) SelectTab(tabID string) {
 	c.ActiveTabID.Set(tabID)
+	if tab := c.FindTab(tabID); tab != nil && c.app != nil && tab.MachineID != uuid.Nil {
+		mid := tab.MachineID
+		c.app.SetActiveSessionMachine(&mid)
+	}
 }
 
 // FindTab returns the tab matching tabID, if open.
@@ -428,6 +436,15 @@ func (c *Controller) FindTab(tabID string) *Tab {
 // ActiveTab returns the currently selected tab, or nil when no tabs are open.
 func (c *Controller) ActiveTab() *Tab {
 	return c.FindTab(c.ActiveTabID.Peek())
+}
+
+// DuplicateActiveTab opens another terminal session on the active tab's server.
+func (c *Controller) DuplicateActiveTab() *Tab {
+	tab := c.ActiveTab()
+	if tab == nil || tab.MachineID == uuid.Nil {
+		return nil
+	}
+	return c.OpenTab(tab.MachineID, "")
 }
 
 // ReconnectTab restarts the SSH connection for tabID.
@@ -466,7 +483,7 @@ func (c *Controller) TrustUnknownAndReconnect(tabID string) error {
 	return nil
 }
 
-// CloseTab closes resources for tabID and removes it from the tab strip.
+// CloseTab closes resources for tabID and removes it from the open session list.
 func (c *Controller) CloseTab(tabID string) {
 	tabs := c.Tabs.Peek()
 	idx := -1
@@ -497,9 +514,9 @@ func (c *Controller) CloseTab(tabID string) {
 		if len(next) == 0 {
 			c.ActiveTabID.Set("")
 		} else if idx < len(next) {
-			c.ActiveTabID.Set(next[idx].ID)
+			c.SelectTab(next[idx].ID)
 		} else {
-			c.ActiveTabID.Set(next[len(next)-1].ID)
+			c.SelectTab(next[len(next)-1].ID)
 		}
 	}
 }
@@ -517,6 +534,63 @@ func (c *Controller) SendSnippet(code string) error {
 		return err
 	}
 	return nil
+}
+
+// InsertSnippet writes snippet code without a trailing newline so the user can edit before running.
+func (c *Controller) InsertSnippet(code string) error {
+	tab := c.ActiveTab()
+	if tab == nil {
+		return fmt.Errorf("terminal: no active tab")
+	}
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return nil
+	}
+	trimmed = strings.ReplaceAll(trimmed, "\r\n", "\r")
+	trimmed = strings.ReplaceAll(trimmed, "\n", "\r")
+	if err := tab.SendBytes([]byte(trimmed)); err != nil {
+		if c.app != nil {
+			c.app.ShowToast(err.Error(), theme.ToneDanger)
+		}
+		return err
+	}
+	return nil
+}
+
+// AdjustFontSize steps the persisted terminal font size within [8, 48] and applies
+// it to any active terminal renderer that implements FontSizeSetter.
+func (c *Controller) AdjustFontSize(delta int) {
+	if c.app == nil || delta == 0 {
+		return
+	}
+	cur := c.app.Preferences.Peek().TerminalFontSize
+	if cur <= 0 {
+		cur = 13
+	}
+	next := cur + delta
+	if next < 8 {
+		next = 8
+	}
+	if next > 48 {
+		next = 48
+	}
+	if next == cur {
+		return
+	}
+	if err := c.app.UpdatePreferences(func(p *domain.Preferences) {
+		p.TerminalFontSize = next
+	}); err != nil {
+		c.app.ShowToast(err.Error(), theme.ToneDanger)
+		return
+	}
+	for _, tab := range c.Tabs.Peek() {
+		tab.mu.Lock()
+		rend := tab.renderer
+		tab.mu.Unlock()
+		if fs, ok := rend.(FontSizeSetter); ok {
+			fs.SetFontSize(float32(next))
+		}
+	}
 }
 
 // OpenSFTPForActiveTab jumps to the Files page rooted at the active tab's OSC 7 directory.

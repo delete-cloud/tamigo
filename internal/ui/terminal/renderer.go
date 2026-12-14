@@ -33,6 +33,12 @@ type TerminalRenderer interface {
 	Close() error
 }
 
+// FontSizeSetter is optionally implemented by renderers that support live font
+// size updates from the Terminal toolbar (A− / A+).
+type FontSizeSetter interface {
+	SetFontSize(size float32)
+}
+
 // RendererFactory creates a TerminalRenderer bound to conn.
 // Defaults to newPlatformRenderer; injectable in headless unit tests.
 type RendererFactory func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error)
