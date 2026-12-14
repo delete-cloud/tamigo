@@ -1,0 +1,442 @@
+package terminal
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/delete-cloud/tamio-go/internal/domain"
+	tssh "github.com/delete-cloud/tamio-go/internal/ssh"
+	"github.com/delete-cloud/tamio-go/internal/store"
+	"github.com/delete-cloud/tamio-go/internal/ui/state"
+	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
+	xssh "golang.org/x/crypto/ssh"
+)
+
+type mockPTY struct {
+	mu      sync.Mutex
+	written bytes.Buffer
+	cols    int
+	rows    int
+	closed  bool
+}
+
+func (m *mockPTY) Read(_ []byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (m *mockPTY) Write(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.written.Write(p)
+}
+
+func (m *mockPTY) Resize(cols, rows int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cols = cols
+	m.rows = rows
+	return nil
+}
+
+func (m *mockPTY) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	return nil
+}
+
+func (m *mockPTY) WrittenString() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.written.String()
+}
+
+type mockRenderer struct {
+	conn   PTYConn
+	cb     RendererCallbacks
+	label  string
+	closed bool
+}
+
+func (r *mockRenderer) Render() ui.Element {
+	return ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.SpaceMD)).Children(func() {
+		ui.Text("MOCK-PTY:" + r.label).Style(theme.MonoStyle)
+	})
+}
+
+func (r *mockRenderer) Write(data []byte) error {
+	_, err := r.conn.Write(data)
+	return err
+}
+
+func (r *mockRenderer) Resize(cols, rows int) error {
+	return r.conn.Resize(cols, rows)
+}
+
+func (r *mockRenderer) Close() error {
+	r.closed = true
+	return r.conn.Close()
+}
+
+func newTestAppState(t *testing.T) (*state.AppState, domain.Machine, domain.Machine) {
+	t.Helper()
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	t.Cleanup(func() { _ = vault.Close() })
+
+	app, err := state.NewAppState(state.Options{Vault: vault})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	m1 := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "prod-tokyo",
+		RemoteAddress: "10.0.0.10",
+		RemotePort:    "22",
+		Attachment:    map[string]string{},
+	}
+	m1.SetUsername("deploy")
+	m2 := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "staging-eu",
+		RemoteAddress: "10.0.0.20",
+		RemotePort:    "2222",
+		Attachment:    map[string]string{},
+	}
+	m2.SetUsername("ops")
+
+	if err := app.SaveMachine(m1); err != nil {
+		t.Fatalf("SaveMachine m1: %v", err)
+	}
+	if err := app.SaveMachine(m2); err != nil {
+		t.Fatalf("SaveMachine m2: %v", err)
+	}
+	if err := app.SaveSnippet(domain.Snippet{
+		ID:    uuid.New(),
+		Name:  "Check Disk",
+		Group: "Ops",
+		Code:  "df -h",
+	}); err != nil {
+		t.Fatalf("SaveSnippet: %v", err)
+	}
+	return app, m1, m2
+}
+
+func waitFrames(tt *ui.Tester, cond func() bool) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	return cond()
+}
+
+func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
+	app, m1, m2 := newTestAppState(t)
+
+	var (
+		mu        sync.Mutex
+		ptys      = make(map[uuid.UUID]*mockPTY)
+		renderers = make(map[string]*mockRenderer)
+	)
+
+	ctrl := NewController(app,
+		WithDialPTY(func(_ context.Context, mid uuid.UUID) (PTYConn, io.Closer, error) {
+			p := &mockPTY{}
+			mu.Lock()
+			ptys[mid] = p
+			mu.Unlock()
+			return p, nil, nil
+		}),
+		WithRendererFactory(func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
+			r := &mockRenderer{conn: conn, cb: cb, label: cb.SessionID}
+			mu.Lock()
+			renderers[cb.SessionID] = r
+			mu.Unlock()
+			return r, nil
+		}),
+	)
+
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			PageWithController(app, ctrl)
+		})
+	}, 1280, 800)
+	tt.Frame()
+
+	// Request a tab with a startup snippet via AppState launch hook.
+	app.OpenTerminalWithSnippet(m1.ID, "uname -a")
+	if !waitFrames(tt, func() bool {
+		return len(ctrl.Tabs.Peek()) == 1 && ctrl.Tabs.Peek()[0].Status.Peek() == StatusConnected
+	}) {
+		t.Fatalf("tab 1 did not connect; tabs=%d", len(ctrl.Tabs.Peek()))
+	}
+
+	tab1 := ctrl.Tabs.Peek()[0]
+	mu.Lock()
+	p1 := ptys[m1.ID]
+	r1 := renderers[tab1.ID]
+	mu.Unlock()
+	if got := p1.WrittenString(); got != "uname -a\n" {
+		t.Fatalf("startup snippet written = %q, want %q", got, "uname -a\n")
+	}
+
+	// Open second tab via Quick Connect button.
+	if err := tt.Click("+ Connect"); err != nil {
+		t.Fatalf("Click(+ Connect): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("staging-eu"); err != nil {
+		t.Fatalf("Click(staging-eu): %v", err)
+	}
+	if !waitFrames(tt, func() bool {
+		return len(ctrl.Tabs.Peek()) == 2 && ctrl.Tabs.Peek()[1].Status.Peek() == StatusConnected
+	}) {
+		t.Fatalf("tab 2 did not connect; tabs=%d", len(ctrl.Tabs.Peek()))
+	}
+
+	// Switch back to tab 1 and inject a snippet from the Snippet Drawer.
+	if err := tt.Click("prod-tokyo"); err != nil {
+		t.Fatalf("Click(prod-tokyo tab): %v", err)
+	}
+	tt.Frame()
+	if ctrl.ActiveTabID.Peek() != tab1.ID {
+		t.Fatalf("ActiveTabID = %q, want %q", ctrl.ActiveTabID.Peek(), tab1.ID)
+	}
+
+	if err := tt.Click("Snippets"); err != nil {
+		t.Fatalf("Click(Snippets): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "Check Disk") {
+		t.Fatalf("expected snippet 'Check Disk' in drawer, got %v", tt.Texts())
+	}
+	if err := tt.Click("Run"); err != nil {
+		t.Fatalf("Click(Run snippet): %v", err)
+	}
+	tt.Frame()
+	if !strings.Contains(p1.WrittenString(), "df -h\n") {
+		t.Fatalf("expected snippet 'df -h' written to PTY, got %q", p1.WrittenString())
+	}
+
+	// OSC 7 CWD callback updates footer and Open in SFTP syncs path to AppState.
+	r1.cb.OnDirChange("/var/log/nginx")
+	if !waitFrames(tt, func() bool {
+		return slices.Contains(tt.Texts(), "CWD: /var/log/nginx")
+	}) {
+		t.Fatalf("OSC 7 CWD footer did not appear in %v", tt.Texts())
+	}
+	if err := tt.Click("Open in SFTP"); err != nil {
+		t.Fatalf("Click(Open in SFTP): %v", err)
+	}
+	tt.Frame()
+	sftpReqs := app.ConsumeSFTPRequests()
+	if len(sftpReqs) != 1 || sftpReqs[0].MachineID != m1.ID || sftpReqs[0].InitialPath != "/var/log/nginx" {
+		t.Fatalf("unexpected SFTP sync request: %+v", sftpReqs)
+	}
+
+	// Close tab 1 -> tab 2 becomes active.
+	tab2 := ctrl.Tabs.Peek()[1]
+	if err := tt.Click("Close prod-tokyo"); err != nil {
+		t.Fatalf("Click(Close prod-tokyo): %v", err)
+	}
+	tt.Frame()
+	if len(ctrl.Tabs.Peek()) != 1 || ctrl.ActiveTabID.Peek() != tab2.ID {
+		t.Fatalf("after closing tab1: tabs=%d active=%q want %q", len(ctrl.Tabs.Peek()), ctrl.ActiveTabID.Peek(), tab2.ID)
+	}
+	_ = m2
+
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("static effects: %v", static)
+	}
+}
+
+func newTestHostKey(t *testing.T) domain.HostKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519: %v", err)
+	}
+	sp, err := xssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	return domain.HostKey{Type: sp.Type(), Key: sp.Marshal()}
+}
+
+func TestTOFUUnknownAndMismatchPrompts(t *testing.T) {
+	app, m1, m2 := newTestAppState(t)
+	savedKey := newTestHostKey(t)
+	offeredKey := newTestHostKey(t)
+
+	unknownAttempts := 0
+	var mu sync.Mutex
+	ctrl := NewController(app,
+		WithDialPTY(func(_ context.Context, mid uuid.UUID) (PTYConn, io.Closer, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if mid == m1.ID {
+				unknownAttempts++
+				if unknownAttempts == 1 {
+					return nil, nil, &tssh.HostKeyError{
+						Host:    m1.RemoteAddress,
+						Port:    22,
+						Offered: offeredKey,
+						Err:     tssh.ErrHostKeyUnknown,
+					}
+				}
+				return &mockPTY{}, nil, nil
+			}
+			return nil, nil, &tssh.HostKeyError{
+				Host:    m2.RemoteAddress,
+				Port:    2222,
+				Saved:   &savedKey,
+				Offered: offeredKey,
+				Err:     tssh.ErrHostKeyMismatch,
+			}
+		}),
+		WithRendererFactory(func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
+			return &mockRenderer{conn: conn, cb: cb, label: cb.SessionID}, nil
+		}),
+	)
+
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			PageWithController(app, ctrl)
+		})
+	}, 1100, 760)
+	tt.Frame()
+
+	// 1. Unknown host key prompt -> Trust & Connect saves key and connects!
+	tab1 := ctrl.OpenTab(m1.ID, "")
+	if !waitFrames(tt, func() bool {
+		return tab1.Status.Peek() == StatusHostKeyPrompt
+	}) {
+		t.Fatal("expected StatusHostKeyPrompt for unknown key")
+	}
+	texts := tt.Texts()
+	if !slices.Contains(texts, "UNKNOWN HOST KEY") || !slices.Contains(texts, offeredKey.Fingerprint()) {
+		t.Fatalf("missing unknown host key UI elements in %v", texts)
+	}
+	if err := tt.Click("Trust & Connect"); err != nil {
+		t.Fatalf("Click(Trust & Connect): %v", err)
+	}
+	if !waitFrames(tt, func() bool {
+		return tab1.Status.Peek() == StatusConnected
+	}) {
+		t.Fatalf("expected tab1 to connect after trusting key, status=%s", tab1.Status.Peek())
+	}
+	if len(app.KnownHosts.Peek()) != 1 {
+		t.Fatalf("expected 1 saved known host after trust, got %d", len(app.KnownHosts.Peek()))
+	}
+
+	// 2. Host key mismatch -> loud MITM refusal, NO Trust & Connect, TrustUnknownAndReconnect MUST fail!
+	tab2 := ctrl.OpenTab(m2.ID, "")
+	if !waitFrames(tt, func() bool {
+		return tab2.Status.Peek() == StatusHostKeyPrompt
+	}) {
+		t.Fatal("expected StatusHostKeyPrompt for mismatch")
+	}
+	texts = tt.Texts()
+	if !slices.Contains(texts, "HOST KEY CHANGED — CONNECTION REFUSED") {
+		t.Fatalf("missing MITM refusal banner in %v", texts)
+	}
+	if slices.Contains(texts, "Trust & Connect") {
+		t.Fatal("mismatch prompt MUST NOT offer Trust & Connect button")
+	}
+	if err := ctrl.TrustUnknownAndReconnect(tab2.ID); err == nil {
+		t.Fatal("TrustUnknownAndReconnect MUST fail on host key mismatch")
+	}
+	if err := tt.Click("Open Settings"); err != nil {
+		t.Fatalf("Click(Open Settings): %v", err)
+	}
+	tt.Frame()
+	if app.ActiveRoute.Peek() != state.RouteSettings {
+		t.Fatalf("ActiveRoute = %s, want RouteSettings", app.ActiveRoute.Peek())
+	}
+}
+
+func TestMobileExtraKeyBytesAndToolbar(t *testing.T) {
+	cases := []struct {
+		name string
+		got  []byte
+		want []byte
+	}{
+		{"ESC", ExtraKeyBytes(KeyEsc, false, false), []byte{0x1b}},
+		{"TAB", ExtraKeyBytes(KeyTab, false, false), []byte{'\t'}},
+		{"UP", ExtraKeyBytes(KeyUp, false, false), []byte("\x1b[A")},
+		{"DOWN", ExtraKeyBytes(KeyDown, false, false), []byte("\x1b[B")},
+		{"RIGHT", ExtraKeyBytes(KeyRight, false, false), []byte("\x1b[C")},
+		{"LEFT", ExtraKeyBytes(KeyLeft, false, false), []byte("\x1b[D")},
+		{"CTRL+UP", ExtraKeyBytes(KeyUp, true, false), []byte("\x1b[1;5A")},
+		{"ALT+RIGHT", ExtraKeyBytes(KeyRight, false, true), []byte("\x1b[1;3C")},
+		{"PIPE", ExtraKeyBytes(KeyPipe, false, false), []byte("|")},
+		{"SLASH", ExtraKeyBytes(KeySlash, false, false), []byte("/")},
+		{"TILDE", ExtraKeyBytes(KeyTilde, false, false), []byte("~")},
+		{"CTRL+C", ApplyModifiers('c', true, false), []byte{0x03}},
+		{"CTRL+D", ApplyModifiers('d', true, false), []byte{0x04}},
+		{"ALT+b", ApplyModifiers('b', false, true), []byte{0x1b, 'b'}},
+	}
+	for _, tc := range cases {
+		if !bytes.Equal(tc.got, tc.want) {
+			t.Errorf("%s: got %x, want %x", tc.name, tc.got, tc.want)
+		}
+	}
+
+	ctrlSig := ui.NewSignal(false)
+	altSig := ui.NewSignal(false)
+	var sent [][]byte
+	pasted := false
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Dark()).Children(func() {
+			ExtraKeyBar(ctrlSig, altSig, func(b []byte) {
+				sent = append(sent, append([]byte(nil), b...))
+			}, func() {
+				pasted = true
+			})
+		})
+	}, 390, 120)
+	tt.Frame()
+
+	for _, click := range []string{"ESC", "CTRL", "↑", "Paste"} {
+		if err := tt.Click(click); err != nil {
+			t.Fatalf("Click(%q): %v", click, err)
+		}
+		tt.Frame()
+	}
+	if len(sent) != 2 || !bytes.Equal(sent[0], []byte{0x1b}) || !bytes.Equal(sent[1], []byte("\x1b[1;5A")) {
+		t.Fatalf("unexpected sent sequences: %q", sent)
+	}
+	if ctrlSig.Peek() {
+		t.Fatal("sticky CTRL should clear after sending key")
+	}
+	if !pasted {
+		t.Fatal("Paste callback was not invoked")
+	}
+	if errors.Is(tssh.ErrHostKeyMismatch, tssh.ErrHostKeyUnknown) {
+		t.Fatal("sentinel errors must be distinct")
+	}
+}

@@ -1,0 +1,207 @@
+//go:build ios || android
+
+package terminal
+
+import (
+	"context"
+	_ "embed"
+	"encoding/base64"
+	"fmt"
+	"sync"
+
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+//go:embed mobile_term.html
+var mobileTerminalHTML string
+
+type mobileBridgeService struct{}
+
+var (
+	mobileBridgeOnce sync.Once
+	mobileSessionsMu sync.RWMutex
+	mobileSessions   = make(map[string]*mobileWebViewRenderer)
+)
+
+func ensureMobileBridgeBound() {
+	mobileBridgeOnce.Do(func() {
+		mygo.BindAs("TamioMobileTerm", &mobileBridgeService{})
+	})
+}
+
+// Input receives base64-encoded user keystrokes / IME text from the embedded WebView.
+func (*mobileBridgeService) Input(_ context.Context, sessionID, b64Data string) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r == nil {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64Data)
+	if err != nil {
+		return err
+	}
+	return r.handleWebInput(raw)
+}
+
+// Resize forwards terminal dimension updates from the embedded WebView to the SSH PTY.
+func (*mobileBridgeService) Resize(_ context.Context, sessionID string, cols, rows int) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r == nil {
+		return nil
+	}
+	return r.Resize(cols, rows)
+}
+
+// DirChange forwards OSC 7 working-directory changes detected in the WebView.
+func (*mobileBridgeService) DirChange(_ context.Context, sessionID, dir string) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r != nil && r.cb.OnDirChange != nil {
+		r.cb.OnDirChange(dir)
+	}
+	return nil
+}
+
+type mobileWebViewRenderer struct {
+	id      string
+	conn    PTYConn
+	cb      RendererCallbacks
+	wv      *mygo.WebView
+	ctrlSig *ui.Signal[bool]
+	altSig  *ui.Signal[bool]
+
+	closeOnce sync.Once
+	stopCh    chan struct{}
+}
+
+func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("terminal: PTY connection must not be nil")
+	}
+	ensureMobileBridgeBound()
+
+	var wv *mygo.WebView
+	if wins := mygo.Windows(); len(wins) > 0 {
+		created, err := wins[0].NewWebView(mygo.WebViewOptions{
+			BackgroundColor: "#0b111b",
+		})
+		if err != nil {
+			return nil, fmt.Errorf("terminal: create mobile WebView: %w", err)
+		}
+		wv = created
+	}
+
+	r := &mobileWebViewRenderer{
+		id:      cb.SessionID,
+		conn:    conn,
+		cb:      cb,
+		wv:      wv,
+		ctrlSig: ui.NewSignal(false),
+		altSig:  ui.NewSignal(false),
+		stopCh:  make(chan struct{}),
+	}
+
+	mobileSessionsMu.Lock()
+	mobileSessions[r.id] = r
+	mobileSessionsMu.Unlock()
+
+	if wv != nil {
+		wv.Page().LoadHTML(mobileTerminalHTML, "mygo://localhost")
+		_, _ = wv.Page().Eval(fmt.Sprintf("window.__tamioTermInit && window.__tamioTermInit(%q)", r.id))
+	}
+
+	go r.readLoop()
+	return r, nil
+}
+
+func (r *mobileWebViewRenderer) readLoop() {
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.conn.Read(buf)
+		if n > 0 && r.wv != nil && !r.wv.IsDestroyed() {
+			encoded := base64.StdEncoding.EncodeToString(buf[:n])
+			_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+		}
+		if err != nil {
+			if r.cb.OnExit != nil {
+				r.cb.OnExit(0)
+			}
+			return
+		}
+		select {
+		case <-r.stopCh:
+			return
+		default:
+		}
+	}
+}
+
+func (r *mobileWebViewRenderer) handleWebInput(raw []byte) error {
+	c := r.ctrlSig.Peek()
+	a := r.altSig.Peek()
+	if (c || a) && len(raw) == 1 {
+		raw = ApplyModifiers(rune(raw[0]), c, a)
+		if c {
+			r.ctrlSig.Set(false)
+		}
+		if a {
+			r.altSig.Set(false)
+		}
+	}
+	return r.Write(raw)
+}
+
+func (r *mobileWebViewRenderer) Render() ui.Element {
+	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1)).Children(func() {
+		if r.wv != nil {
+			ui.WebView(r.wv).Style(s.Width(s.Fill), s.Grow(1))
+		} else {
+			ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Hex("#0b111b")))
+		}
+		ExtraKeyBar(r.ctrlSig, r.altSig, func(seq []byte) {
+			_ = r.Write(seq)
+		}, func() {
+			if text := ui.Current().Clipboard().Text(); text != "" {
+				_ = r.Write([]byte(text))
+			}
+		})
+	})
+}
+
+func (r *mobileWebViewRenderer) Write(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	_, err := r.conn.Write(data)
+	return err
+}
+
+func (r *mobileWebViewRenderer) Resize(cols, rows int) error {
+	if cols <= 0 || rows <= 0 {
+		return fmt.Errorf("terminal: invalid size %dx%d", cols, rows)
+	}
+	return r.conn.Resize(cols, rows)
+}
+
+func (r *mobileWebViewRenderer) Close() error {
+	var err error
+	r.closeOnce.Do(func() {
+		close(r.stopCh)
+		mobileSessionsMu.Lock()
+		delete(mobileSessions, r.id)
+		mobileSessionsMu.Unlock()
+		if r.wv != nil {
+			r.wv.Destroy()
+		}
+		if r.conn != nil {
+			err = r.conn.Close()
+		}
+	})
+	return err
+}
