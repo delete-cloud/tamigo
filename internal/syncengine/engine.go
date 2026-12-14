@@ -1,0 +1,579 @@
+package syncengine
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/delete-cloud/tamio-go/internal/backup"
+	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/oklog/ulid/v2"
+)
+
+const (
+	// Layout paths under any OpenDAL ObjectStore root.
+	RepoMetadataPath = "tamio-sync/v3/repo.json"
+	SnapshotsPrefix  = "tamio-sync/v3/snapshots/"
+	HeadsPrefix      = "tamio-sync/v3/heads/"
+
+	// DefaultRetentionCount is the number of snapshots kept per device during GC.
+	DefaultRetentionCount = 10
+	// DefaultGCGraceWindow protects recent unreferenced snapshots from premature GC.
+	DefaultGCGraceWindow = 24 * time.Hour
+
+	defaultArgonTime      uint32 = 3
+	defaultArgonMemoryKiB uint32 = 32 * 1024 // 32 MiB (mobile-friendly)
+	defaultArgonThreads   uint8  = 2
+	defaultSaltLen               = 16
+)
+
+// Config configures a Sync Engine instance.
+type Config struct {
+	DeviceID       string
+	Store          backup.ObjectStore
+	Codec          SyncCodec
+	RetentionCount int              // <=0 defaults to DefaultRetentionCount (10)
+	GCGraceWindow  time.Duration    // <0 uses 0; 0 defaults to DefaultGCGraceWindow (24h)
+	Now            func() time.Time // optional clock override for deterministic tests
+}
+
+// SyncResult summarizes one completed SyncOnce or ImportLegacyV2 execution.
+type SyncResult struct {
+	Merged      domain.SyncDocument
+	NextState   domain.SyncState
+	Changes     SyncChanges
+	Published   bool
+	SnapshotID  string
+	RemoteHeads int
+	PrunedCount int
+}
+
+// Engine orchestrates race-free encrypted multi-device sync over any backup.ObjectStore.
+type Engine struct {
+	deviceID       string
+	store          backup.ObjectStore
+	codec          SyncCodec
+	retentionCount int
+	gcGraceWindow  time.Duration
+	now            func() time.Time
+	generation     atomic.Uint64
+}
+
+// NewEngine validates cfg and constructs a Sync Engine.
+func NewEngine(cfg Config) (*Engine, error) {
+	devID := strings.TrimSpace(cfg.DeviceID)
+	if devID == "" || strings.ContainsAny(devID, "/\\ \t\r\n_") {
+		return nil, fmt.Errorf("%w: %q (must be non-empty and contain no slashes, whitespace, or underscores)", ErrInvalidDeviceID, cfg.DeviceID)
+	}
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: ObjectStore must not be nil", backup.ErrInvalidConfig)
+	}
+	if cfg.Codec == nil {
+		return nil, fmt.Errorf("%w: SyncCodec must not be nil", backup.ErrInvalidConfig)
+	}
+	ret := cfg.RetentionCount
+	if ret <= 0 {
+		ret = DefaultRetentionCount
+	}
+	grace := cfg.GCGraceWindow
+	if grace == 0 {
+		grace = DefaultGCGraceWindow
+	} else if grace < 0 {
+		grace = 0
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Engine{
+		deviceID:       devID,
+		store:          cfg.Store,
+		codec:          cfg.Codec,
+		retentionCount: ret,
+		gcGraceWindow:  grace,
+		now:            nowFn,
+	}, nil
+}
+
+// CurrentGeneration returns the latest started sync generation counter.
+func (e *Engine) CurrentGeneration() uint64 {
+	return e.generation.Load()
+}
+
+// SyncOnce performs one full encrypted sync cycle:
+//  1. Bootstrap or verify tamio-sync/v3/repo.json against passphrase.
+//  2. Discover all device heads (falling back to snapshots/ if heads/ is empty).
+//  3. Verify each head's HMAC, download & verify SHA-256 + AEAD of each referenced snapshot.
+//  4. Combine remote documents and reconcile with local data via Tamio LWW + 180d tombstones.
+//  5. If dirty or this device's head lags/is missing, publish an immutable snapshot FIRST,
+//     then atomically update heads/<deviceID>.json.
+//  6. Run safe GC keeping all live-head snapshots, latest N per device, and the grace window.
+func (e *Engine) SyncOnce(
+	ctx context.Context,
+	passphrase string,
+	local LocalSnapshot,
+	state domain.SyncState,
+	toggles domain.SyncKindToggles,
+) (SyncResult, error) {
+	if passphrase == "" {
+		return SyncResult{}, ErrEmptyPassphrase
+	}
+	gen := e.generation.Add(1)
+	now := e.now().UTC()
+
+	// 1. Bootstrap or verify repo.json.
+	masterKey, err := e.ensureRepoAndMasterKey(ctx, passphrase, now)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if e.isStale(gen) {
+		return SyncResult{}, ErrStaleSync
+	}
+
+	// 2. Discover remote heads (with snapshots/ fallback when heads/ is empty).
+	heads, err := e.loadVerifiedHeads(ctx, masterKey)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if e.isStale(gen) {
+		return SyncResult{}, ErrStaleSync
+	}
+
+	var (
+		remoteDocs  []domain.SyncDocument
+		ownPrevHead *domain.SyncHead
+		ownPrevDoc  *domain.SyncDocument
+	)
+	if len(heads) > 0 {
+		// Sort deterministically by UpdatedAt, DeviceID, SnapshotID.
+		slices.SortFunc(heads, func(a, b domain.SyncHead) int {
+			if !a.UpdatedAt.Equal(b.UpdatedAt) {
+				if a.UpdatedAt.Before(b.UpdatedAt) {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(a.DeviceID, b.DeviceID); c != 0 {
+				return c
+			}
+			return strings.Compare(a.SnapshotID, b.SnapshotID)
+		})
+
+		seenSnapshots := make(map[string]domain.SyncDocument, len(heads))
+		for i := range heads {
+			h := heads[i]
+			doc, cached := seenSnapshots[h.SnapshotID]
+			if !cached {
+				snapPath := SnapshotPath(h.SnapshotID)
+				raw, err := e.store.Read(ctx, snapPath)
+				if err != nil {
+					return SyncResult{}, fmt.Errorf("%w: read %s: %w", ErrCorruptSnapshot, snapPath, err)
+				}
+				doc, err = e.codec.OpenV3(masterKey, h.SnapshotID, h.DeviceID, raw, h.SHA256)
+				if err != nil {
+					return SyncResult{}, fmt.Errorf("%w: open %s: %w", ErrCorruptSnapshot, snapPath, err)
+				}
+				seenSnapshots[h.SnapshotID] = doc
+			}
+			remoteDocs = append(remoteDocs, doc)
+			if h.DeviceID == e.deviceID {
+				hc := h
+				dc := doc
+				ownPrevHead = &hc
+				ownPrevDoc = &dc
+			}
+		}
+	} else {
+		// Fallback: heads/ is empty (e.g. partial upload or external restore) — inspect snapshots/.
+		fallbackDocs, err := e.loadFallbackSnapshots(ctx, masterKey)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		remoteDocs = fallbackDocs
+	}
+
+	combinedRemote, err := CombineRemoteDocuments(remoteDocs)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	// 3. Reconcile local snapshot against combined remote document.
+	outcome, err := MergeSnapshot(local, state, combinedRemote, toggles, now)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if e.isStale(gen) {
+		return SyncResult{}, ErrStaleSync
+	}
+
+	// 4. Decide whether this device must publish a new immutable snapshot + head.
+	needPublish := outcome.Dirty || ownPrevHead == nil
+	if !needPublish && ownPrevDoc != nil {
+		changed, err := documentsDiffer(outcome.Document, *ownPrevDoc)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		needPublish = changed
+	}
+
+	var publishedID string
+	if needPublish {
+		if e.isStale(gen) {
+			return SyncResult{}, ErrStaleSync
+		}
+		snapID, err := e.newSnapshotID(now)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		ciphertext, shaHex, err := e.codec.SealV3(masterKey, snapID, e.deviceID, outcome.Document)
+		if err != nil {
+			return SyncResult{}, fmt.Errorf("syncengine: seal snapshot %s: %w", snapID, err)
+		}
+		// Phase 1: Write immutable snapshot first.
+		if err := e.store.Write(ctx, SnapshotPath(snapID), ciphertext); err != nil {
+			return SyncResult{}, fmt.Errorf("syncengine: write snapshot %s: %w", snapID, err)
+		}
+
+		// Phase 2: Update own single-writer head pointer.
+		var (
+			seq      uint64 = 1
+			parentID string
+		)
+		if ownPrevHead != nil {
+			seq = ownPrevHead.Seq + 1
+			parentID = ownPrevHead.SnapshotID
+		}
+		head := domain.SyncHead{
+			DeviceID:   e.deviceID,
+			SnapshotID: snapID,
+			Seq:        seq,
+			SHA256:     shaHex,
+			ParentID:   parentID,
+			UpdatedAt:  now,
+		}
+		hmacHex, err := e.codec.SignHead(masterKey, head)
+		if err != nil {
+			return SyncResult{}, fmt.Errorf("syncengine: sign head: %w", err)
+		}
+		head.HMAC = hmacHex
+		if err := head.Validate(); err != nil {
+			return SyncResult{}, err
+		}
+		headBytes, err := json.Marshal(head)
+		if err != nil {
+			return SyncResult{}, fmt.Errorf("syncengine: marshal head: %w", err)
+		}
+		if e.isStale(gen) {
+			return SyncResult{}, ErrStaleSync
+		}
+		if err := e.store.Write(ctx, HeadPath(e.deviceID), headBytes); err != nil {
+			return SyncResult{}, fmt.Errorf("syncengine: write head: %w", err)
+		}
+		publishedID = snapID
+	}
+
+	// 5. Run safe GC (never deletes live-head snapshots, keeps retentionCount per device, respects grace window).
+	pruned, err := e.RunGC(ctx, masterKey)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	return SyncResult{
+		Merged:      outcome.Document,
+		NextState:   outcome.NextState,
+		Changes:     outcome.Changes,
+		Published:   needPublish,
+		SnapshotID:  publishedID,
+		RemoteHeads: len(heads),
+		PrunedCount: pruned,
+	}, nil
+}
+
+// ImportLegacyV2 decrypts a Tamio v0.2.21 iCloud KVS SyncEnvelopeV2 JSON blob
+// and merges its items into the local snapshot using Tamio's LWW rules.
+func (e *Engine) ImportLegacyV2(
+	passphrase string,
+	rawEnvelopeJSON []byte,
+	local LocalSnapshot,
+	state domain.SyncState,
+	toggles domain.SyncKindToggles,
+) (SyncResult, error) {
+	if passphrase == "" {
+		return SyncResult{}, ErrEmptyPassphrase
+	}
+	legacyDoc, err := e.codec.OpenV2(passphrase, rawEnvelopeJSON)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	outcome, err := MergeSnapshot(local, state, legacyDoc, toggles, e.now().UTC())
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return SyncResult{
+		Merged:    outcome.Document,
+		NextState: outcome.NextState,
+		Changes:   outcome.Changes,
+		Published: false,
+	}, nil
+}
+
+// RunGC deletes unreferenced snapshots older than GCGraceWindow beyond the latest
+// RetentionCount per device. It NEVER deletes any snapshot referenced by ANY live head.
+func (e *Engine) RunGC(ctx context.Context, masterKey []byte) (int, error) {
+	heads, err := e.loadVerifiedHeads(ctx, masterKey)
+	if err != nil {
+		return 0, err
+	}
+	protected := make(map[string]struct{}, len(heads))
+	for _, h := range heads {
+		protected[h.SnapshotID] = struct{}{}
+	}
+
+	snaps, err := e.store.List(ctx, SnapshotsPrefix)
+	if err != nil {
+		return 0, fmt.Errorf("syncengine: list snapshots for GC: %w", err)
+	}
+
+	type parsedSnap struct {
+		path       string
+		snapshotID string
+		deviceID   string
+		createdAt  time.Time
+	}
+	byDevice := make(map[string][]parsedSnap)
+	for _, obj := range snaps {
+		if obj.IsDir || !strings.HasSuffix(obj.Path, ".tbk") {
+			continue
+		}
+		snapID := strings.TrimSuffix(path.Base(obj.Path), ".tbk")
+		tsMs, devID, ok := parseSnapshotID(snapID)
+		if !ok {
+			continue
+		}
+		created := time.UnixMilli(tsMs).UTC()
+		byDevice[devID] = append(byDevice[devID], parsedSnap{
+			path:       obj.Path,
+			snapshotID: snapID,
+			deviceID:   devID,
+			createdAt:  created,
+		})
+	}
+
+	cutoff := e.now().UTC().Add(-e.gcGraceWindow)
+	pruned := 0
+	for _, list := range byDevice {
+		// Sort newest first.
+		slices.SortFunc(list, func(a, b parsedSnap) int {
+			if !a.createdAt.Equal(b.createdAt) {
+				if a.createdAt.After(b.createdAt) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.snapshotID, a.snapshotID)
+		})
+		for idx, snap := range list {
+			if idx < e.retentionCount {
+				continue
+			}
+			if _, isLive := protected[snap.snapshotID]; isLive {
+				continue
+			}
+			if !snap.createdAt.Before(cutoff) {
+				continue
+			}
+			if err := e.store.Delete(ctx, snap.path); err != nil {
+				return pruned, fmt.Errorf("syncengine: gc delete %s: %w", snap.path, err)
+			}
+			pruned++
+		}
+	}
+	return pruned, nil
+}
+
+func (e *Engine) ensureRepoAndMasterKey(ctx context.Context, passphrase string, now time.Time) ([]byte, error) {
+	raw, err := e.store.Read(ctx, RepoMetadataPath)
+	if err != nil {
+		if !errors.Is(err, backup.ErrNotFound) {
+			return nil, fmt.Errorf("syncengine: read repo metadata: %w", err)
+		}
+		salt := make([]byte, defaultSaltLen)
+		if _, rerr := rand.Read(salt); rerr != nil {
+			return nil, fmt.Errorf("syncengine: generate kdf salt: %w", rerr)
+		}
+		params := domain.KDFParams{
+			Algorithm: "argon2id",
+			Time:      defaultArgonTime,
+			MemoryKiB: defaultArgonMemoryKiB,
+			Threads:   defaultArgonThreads,
+			Salt:      salt,
+		}
+		meta, masterKey, derr := e.codec.DeriveRepoMetadata(passphrase, params)
+		if derr != nil {
+			return nil, fmt.Errorf("syncengine: derive repo metadata: %w", derr)
+		}
+		if meta.CreatedAt.IsZero() {
+			meta.CreatedAt = now
+		}
+		if verr := meta.Validate(); verr != nil {
+			return nil, verr
+		}
+		metaBytes, merr := json.Marshal(meta)
+		if merr != nil {
+			return nil, fmt.Errorf("syncengine: marshal repo metadata: %w", merr)
+		}
+		if werr := e.store.Write(ctx, RepoMetadataPath, metaBytes); werr != nil {
+			return nil, fmt.Errorf("syncengine: write repo metadata: %w", werr)
+		}
+		return masterKey, nil
+	}
+
+	var meta domain.SyncRepoMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, fmt.Errorf("%w: parse repo.json: %w", ErrCorruptSnapshot, err)
+	}
+	if err := meta.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCorruptSnapshot, err)
+	}
+	masterKey, err := e.codec.VerifyPassphrase(passphrase, meta)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrWrongPassphrase, err)
+	}
+	return masterKey, nil
+}
+
+func (e *Engine) loadVerifiedHeads(ctx context.Context, masterKey []byte) ([]domain.SyncHead, error) {
+	objs, err := e.store.List(ctx, HeadsPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("syncengine: list heads: %w", err)
+	}
+	var heads []domain.SyncHead
+	for _, obj := range objs {
+		if obj.IsDir || !strings.HasSuffix(obj.Path, ".json") {
+			continue
+		}
+		raw, err := e.store.Read(ctx, obj.Path)
+		if err != nil {
+			return nil, fmt.Errorf("syncengine: read head %s: %w", obj.Path, err)
+		}
+		var h domain.SyncHead
+		if err := json.Unmarshal(raw, &h); err != nil {
+			return nil, fmt.Errorf("%w: parse %s: %w", ErrTamperedHead, obj.Path, err)
+		}
+		if err := h.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: validate %s: %w", ErrTamperedHead, obj.Path, err)
+		}
+		if path.Base(obj.Path) != h.DeviceID+".json" {
+			return nil, fmt.Errorf("%w: head path %s does not match deviceId %q", ErrTamperedHead, obj.Path, h.DeviceID)
+		}
+		if err := e.codec.VerifyHead(masterKey, h); err != nil {
+			return nil, fmt.Errorf("%w: verify %s: %w", ErrTamperedHead, obj.Path, err)
+		}
+		heads = append(heads, h)
+	}
+	return heads, nil
+}
+
+func (e *Engine) loadFallbackSnapshots(ctx context.Context, masterKey []byte) ([]domain.SyncDocument, error) {
+	objs, err := e.store.List(ctx, SnapshotsPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("syncengine: list fallback snapshots: %w", err)
+	}
+	type latestSnap struct {
+		tsMs       int64
+		snapshotID string
+		deviceID   string
+		path       string
+	}
+	latestByDev := make(map[string]latestSnap)
+	for _, obj := range objs {
+		if obj.IsDir || !strings.HasSuffix(obj.Path, ".tbk") {
+			continue
+		}
+		snapID := strings.TrimSuffix(path.Base(obj.Path), ".tbk")
+		tsMs, devID, ok := parseSnapshotID(snapID)
+		if !ok {
+			continue
+		}
+		cur, exists := latestByDev[devID]
+		if !exists || tsMs > cur.tsMs || (tsMs == cur.tsMs && snapID > cur.snapshotID) {
+			latestByDev[devID] = latestSnap{tsMs: tsMs, snapshotID: snapID, deviceID: devID, path: obj.Path}
+		}
+	}
+	if len(latestByDev) == 0 {
+		return nil, nil
+	}
+	devs := make([]string, 0, len(latestByDev))
+	for d := range latestByDev {
+		devs = append(devs, d)
+	}
+	slices.Sort(devs)
+	docs := make([]domain.SyncDocument, 0, len(devs))
+	for _, d := range devs {
+		s := latestByDev[d]
+		raw, err := e.store.Read(ctx, s.path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read fallback %s: %w", ErrCorruptSnapshot, s.path, err)
+		}
+		doc, err := e.codec.OpenV3(masterKey, s.snapshotID, s.deviceID, raw, "")
+		if err != nil {
+			return nil, fmt.Errorf("%w: open fallback %s: %w", ErrCorruptSnapshot, s.path, err)
+		}
+		docs = append(docs, doc)
+	}
+	return docs, nil
+}
+
+func (e *Engine) isStale(gen uint64) bool {
+	return e.generation.Load() != gen
+}
+
+func (e *Engine) newSnapshotID(now time.Time) (string, error) {
+	id, err := ulid.New(ulid.Timestamp(now), rand.Reader)
+	if err != nil {
+		return "", fmt.Errorf("syncengine: generate ulid: %w", err)
+	}
+	return fmt.Sprintf("%d_%s_%s", now.UnixMilli(), e.deviceID, id.String()), nil
+}
+
+// SnapshotPath returns the canonical object key for a snapshot ID.
+func SnapshotPath(snapshotID string) string {
+	return SnapshotsPrefix + snapshotID + ".tbk"
+}
+
+// HeadPath returns the canonical object key for a device's head file.
+func HeadPath(deviceID string) string {
+	return HeadsPrefix + deviceID + ".json"
+}
+
+func parseSnapshotID(snapshotID string) (unixMs int64, deviceID string, ok bool) {
+	parts := strings.Split(snapshotID, "_")
+	if len(parts) != 3 {
+		return 0, "", false
+	}
+	ms, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || parts[1] == "" || parts[2] == "" {
+		return 0, "", false
+	}
+	return ms, parts[1], true
+}
+
+func documentsDiffer(a, b domain.SyncDocument) (bool, error) {
+	ab, err := json.Marshal(a)
+	if err != nil {
+		return false, err
+	}
+	bb, err := json.Marshal(b)
+	if err != nil {
+		return false, err
+	}
+	return string(ab) != string(bb), nil
+}
