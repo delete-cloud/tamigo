@@ -1,0 +1,482 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-go/internal/mcp"
+	"github.com/delete-cloud/tamio-go/internal/store"
+	"github.com/delete-cloud/tamio-go/internal/tunnel"
+	"github.com/google/uuid"
+)
+
+// MCPBackend returns a fully wired mcp.Backend backed by AppState so cmd/tamio
+// can run the 23-tool MCP server with zero extra glue.
+func (s *AppState) MCPBackend() mcp.Backend {
+	a := &mcpAdapter{state: s}
+	return mcp.Backend{
+		Hosts:              a,
+		Identities:         a,
+		KeyGen:             mcp.DefaultKeyGenerator{},
+		Snippets:           a,
+		PortForwards:       a,
+		PortForwardControl: a,
+		Runner:             a,
+		Metrics:            a,
+		Activities:         a,
+		Approver:           a,
+		Approvals:          a,
+		ServerVersion:      s.serverVer,
+		DeviceName:         s.deviceName,
+		ApprovalTimeout:    s.approvalTO,
+		OnActivityRecorded: func(_ domain.AgentActivity) {
+			acts := s.vault.Activity()
+			s.post(func() { s.Activities.Set(acts) })
+			s.scheduleAutoSyncIfEnabled()
+		},
+	}
+}
+
+// StartMCPServer starts the local MCP server transport on desktop platforms.
+// On iOS/Android this returns mcp.ErrUnsupportedPlatform cleanly.
+func (s *AppState) StartMCPServer() error {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	if s.mcpTransport != nil && s.mcpTransport.IsRunning() {
+		return nil
+	}
+	endpoint, err := mcp.DefaultEndpointPath()
+	if err != nil {
+		s.mcpLastErr = err.Error()
+		return err
+	}
+	tr, err := mcp.StartTransport(s.mcpServer, endpoint)
+	if err != nil {
+		s.mcpLastErr = err.Error()
+		return err
+	}
+	s.mcpTransport = tr
+	s.mcpEndpoint = tr.Endpoint()
+	s.mcpLastErr = ""
+	return nil
+}
+
+// StopMCPServer stops the local MCP server transport if running.
+func (s *AppState) StopMCPServer() error {
+	s.mcpMu.Lock()
+	tr := s.mcpTransport
+	s.mcpTransport = nil
+	s.mcpMu.Unlock()
+	if tr == nil {
+		return nil
+	}
+	return tr.Close()
+}
+
+// MCPStatus reports whether the local MCP server is supported and running.
+func (s *AppState) MCPStatus() MCPStatusInfo {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	info := MCPStatusInfo{
+		Supported: true,
+		Endpoint:  s.mcpEndpoint,
+		Error:     s.mcpLastErr,
+	}
+	if _, err := mcp.DefaultEndpointPath(); errors.Is(err, mcp.ErrUnsupportedPlatform) {
+		info.Supported = false
+		info.Error = ""
+		return info
+	}
+	if s.mcpTransport != nil && s.mcpTransport.IsRunning() {
+		info.Running = true
+		info.Endpoint = s.mcpTransport.Endpoint()
+	}
+	return info
+}
+
+// MCPApprovals returns all currently active (non-revoked, non-expired) device-local MCP approvals.
+func (s *AppState) MCPApprovals() []domain.MCPApproval {
+	if s.mcpServer == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	all := s.mcpServer.Approvals().ListApprovals()
+	active := make([]domain.MCPApproval, 0, len(all))
+	for _, a := range all {
+		if a.IsActive(now) {
+			active = append(active, a)
+		}
+	}
+	return active
+}
+
+// RevokeMCPApproval revokes an MCP client's approval by approval UUID or client name.
+func (s *AppState) RevokeMCPApproval(idOrClient string) error {
+	if s.mcpServer == nil {
+		return errors.New("state: MCP server not initialized")
+	}
+	target := strings.TrimSpace(idOrClient)
+	if target == "" {
+		return errors.New("state: approval id or client name must not be empty")
+	}
+	clientName := target
+	if parsed, err := uuid.Parse(target); err == nil {
+		for _, a := range s.mcpServer.Approvals().ListApprovals() {
+			if a.ID == parsed {
+				clientName = a.Client
+				break
+			}
+		}
+	}
+	return s.mcpServer.Approvals().Revoke(context.Background(), clientName)
+}
+
+// ResolveMCPApproval answers the currently pending MCP approval prompt from the UI.
+func (s *AppState) ResolveMCPApproval(decision domain.MCPApprovalDecision) error {
+	s.pendingMu.Lock()
+	ch, ok := s.pendingWait[decision.RequestID]
+	if ok {
+		delete(s.pendingWait, decision.RequestID)
+	}
+	s.pendingMu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrApprovalNotPending, decision.RequestID)
+	}
+	s.post(func() {
+		if cur := s.PendingApproval.Peek(); cur != nil && cur.ID == decision.RequestID {
+			s.PendingApproval.Set(nil)
+		}
+	})
+	ch <- decision
+	return nil
+}
+
+// CurrentPendingApproval safely returns the active pending MCP approval request (if any).
+func (s *AppState) CurrentPendingApproval() *domain.MCPApprovalRequest {
+	var out *domain.MCPApprovalRequest
+	s.post(func() {
+		if cur := s.PendingApproval.Peek(); cur != nil {
+			cp := *cur
+			out = &cp
+		}
+	})
+	return out
+}
+
+// ClearActivity clears device-local agent activity and records ActivityClearedAt.
+func (s *AppState) ClearActivity() error {
+	now := time.Now().UTC()
+	if err := s.vault.ClearActivity(now); err != nil {
+		return err
+	}
+	if s.mcpServer != nil && s.mcpServer.Activity() != nil {
+		_ = s.mcpServer.Activity().Clear(context.Background())
+	}
+	s.post(func() { s.Activities.Set([]domain.AgentActivity{}) })
+	return nil
+}
+
+// mcpAdapter implements all internal/mcp.Backend sub-interfaces over AppState.
+type mcpAdapter struct {
+	state *AppState
+}
+
+// --- mcp.HostStore ---
+
+func (a *mcpAdapter) ListMachines(_ context.Context) ([]domain.Machine, error) {
+	return a.state.vault.Machines(), nil
+}
+
+func (a *mcpAdapter) GetMachine(_ context.Context, id uuid.UUID) (domain.Machine, bool, error) {
+	m, err := a.state.vault.Machine(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.Machine{}, false, nil
+		}
+		return domain.Machine{}, false, err
+	}
+	return m, true, nil
+}
+
+func (a *mcpAdapter) SaveMachine(_ context.Context, m domain.Machine) error {
+	return a.state.SaveMachine(m)
+}
+
+func (a *mcpAdapter) DeleteMachine(_ context.Context, id uuid.UUID) error {
+	return a.state.DeleteMachine(id)
+}
+
+// --- mcp.IdentityStore ---
+
+func (a *mcpAdapter) ListIdentities(_ context.Context) ([]domain.Identity, error) {
+	return a.state.vault.Identities(), nil
+}
+
+func (a *mcpAdapter) GetIdentity(_ context.Context, id uuid.UUID) (domain.Identity, bool, error) {
+	ident, err := a.state.vault.Identity(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.Identity{}, false, nil
+		}
+		return domain.Identity{}, false, err
+	}
+	return ident, true, nil
+}
+
+func (a *mcpAdapter) SaveIdentity(_ context.Context, ident domain.Identity) error {
+	return a.state.SaveIdentity(ident)
+}
+
+func (a *mcpAdapter) DeleteIdentity(_ context.Context, id uuid.UUID) error {
+	return a.state.DeleteIdentity(id)
+}
+
+// --- mcp.SnippetStore ---
+
+func (a *mcpAdapter) ListSnippets(_ context.Context) ([]domain.Snippet, error) {
+	return a.state.vault.Snippets(), nil
+}
+
+func (a *mcpAdapter) GetSnippet(_ context.Context, id uuid.UUID) (domain.Snippet, bool, error) {
+	sn, err := a.state.vault.Snippet(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.Snippet{}, false, nil
+		}
+		return domain.Snippet{}, false, err
+	}
+	return sn, true, nil
+}
+
+func (a *mcpAdapter) SaveSnippet(_ context.Context, sn domain.Snippet) error {
+	return a.state.SaveSnippet(sn)
+}
+
+func (a *mcpAdapter) DeleteSnippet(_ context.Context, id uuid.UUID) error {
+	return a.state.DeleteSnippet(id)
+}
+
+// --- mcp.PortForwardStore & mcp.PortForwardController ---
+
+func (a *mcpAdapter) ListPortForwards(_ context.Context) ([]domain.PortForward, error) {
+	return a.state.vault.PortForwards(), nil
+}
+
+func (a *mcpAdapter) GetPortForward(_ context.Context, id uuid.UUID) (domain.PortForward, bool, error) {
+	pf, err := a.state.vault.PortForward(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.PortForward{}, false, nil
+		}
+		return domain.PortForward{}, false, err
+	}
+	return pf, true, nil
+}
+
+func (a *mcpAdapter) SavePortForward(_ context.Context, pf domain.PortForward) error {
+	return a.state.SavePortForward(pf)
+}
+
+func (a *mcpAdapter) DeletePortForward(_ context.Context, id uuid.UUID) error {
+	return a.state.DeletePortForward(id)
+}
+
+func (a *mcpAdapter) IsForwarding(id uuid.UUID) bool {
+	ts, ok := a.state.tunnels.Status(id)
+	return ok && (ts.State == tunnel.StateActive || ts.State == tunnel.StateStarting)
+}
+
+func (a *mcpAdapter) StartForward(ctx context.Context, id uuid.UUID) error {
+	return a.state.StartPortForward(ctx, id)
+}
+
+func (a *mcpAdapter) StopForward(_ context.Context, id uuid.UUID) error {
+	return a.state.StopPortForward(id)
+}
+
+// --- mcp.CommandRunner ---
+
+func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) ([]mcp.RunResult, error) {
+	if len(req.Machines) == 0 {
+		return nil, nil
+	}
+	conc := req.Concurrency
+	if conc <= 0 {
+		conc = 4
+	}
+	sem := make(chan struct{}, conc)
+	results := make([]mcp.RunResult, len(req.Machines))
+	wrapped := mcp.WrapCommand(req.Command, req.Sudo)
+
+	var wg sync.WaitGroup
+	for i, m := range req.Machines {
+		wg.Add(1)
+		go func(idx int, machine domain.Machine) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			runCtx := ctx
+			var cancel context.CancelFunc
+			if req.Timeout > 0 {
+				runCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+				defer cancel()
+			}
+			start := time.Now()
+			stdout, stderr, exitCode, err := a.state.RunRemoteCommand(runCtx, machine.ID, wrapped)
+			elapsed := time.Since(start).Seconds()
+
+			combined := stdout
+			if stderr != "" {
+				if combined != "" && !strings.HasSuffix(combined, "\n") {
+					combined += "\n"
+				}
+				combined += stderr
+			}
+			cleaned, parsedCode := mcp.ParseExitMarker(combined)
+			res := mcp.RunResult{
+				Host:    machine.Name,
+				HostID:  machine.ID.String(),
+				Output:  cleaned,
+				Seconds: elapsed,
+			}
+			if parsedCode != nil {
+				res.ExitCode = parsedCode
+			} else if err == nil {
+				c := exitCode
+				res.ExitCode = &c
+			}
+			if err != nil {
+				msg := err.Error()
+				res.Error = &msg
+			}
+			results[idx] = res
+		}(i, m)
+	}
+	wg.Wait()
+	return results, nil
+}
+
+// --- mcp.MetricsProvider ---
+
+func (a *mcpAdapter) PrepareMetrics(ctx context.Context, machineIDs []uuid.UUID) error {
+	for _, id := range machineIDs {
+		a.state.collectorsMu.Lock()
+		_, cached := a.state.metricsCache[id]
+		a.state.collectorsMu.Unlock()
+		if cached {
+			continue
+		}
+		_, _ = a.state.RefreshMetrics(ctx, id, domain.MonitorScopeSummary)
+	}
+	return nil
+}
+
+func (a *mcpAdapter) GetMetrics(_ context.Context, machineID uuid.UUID) (*domain.ServerStatusInfo, error) {
+	a.state.collectorsMu.Lock()
+	defer a.state.collectorsMu.Unlock()
+	info, ok := a.state.metricsCache[machineID]
+	if !ok {
+		return nil, nil
+	}
+	cp := *info
+	return &cp, nil
+}
+
+// --- mcp.ActivityStore ---
+
+func (a *mcpAdapter) LoadActivities(_ context.Context) ([]domain.AgentActivity, *time.Time, error) {
+	return a.state.vault.Activity(), a.state.vault.SyncState().ActivityClearedAt, nil
+}
+
+func (a *mcpAdapter) SaveActivities(_ context.Context, entries []domain.AgentActivity, clearedAt *time.Time) error {
+	if clearedAt != nil && len(entries) == 0 {
+		if err := a.state.vault.ClearActivity(*clearedAt); err != nil {
+			return err
+		}
+	} else {
+		for _, e := range entries {
+			if err := a.state.vault.MergeActivity(e); err != nil {
+				return err
+			}
+		}
+	}
+	acts := a.state.vault.Activity()
+	a.state.post(func() { a.state.Activities.Set(acts) })
+	return nil
+}
+
+// --- mcp.Approver ---
+
+func (a *mcpAdapter) Approve(ctx context.Context, req domain.MCPApprovalRequest) (domain.MCPApprovalDecision, error) {
+	ch := make(chan domain.MCPApprovalDecision, 1)
+	a.state.pendingMu.Lock()
+	a.state.pendingWait[req.ID] = ch
+	a.state.pendingMu.Unlock()
+
+	reqCopy := req
+	a.state.post(func() { a.state.PendingApproval.Set(&reqCopy) })
+
+	select {
+	case dec := <-ch:
+		return dec, nil
+	case <-ctx.Done():
+		a.state.pendingMu.Lock()
+		delete(a.state.pendingWait, req.ID)
+		a.state.pendingMu.Unlock()
+		a.state.post(func() {
+			if cur := a.state.PendingApproval.Peek(); cur != nil && cur.ID == req.ID {
+				a.state.PendingApproval.Set(nil)
+			}
+		})
+		return domain.MCPApprovalDecision{RequestID: req.ID, Approved: false}, ctx.Err()
+	}
+}
+
+// --- mcp.ApprovalStore ---
+
+func (a *mcpAdapter) LoadApprovals(_ context.Context) ([]domain.MCPApproval, error) {
+	clients := a.state.vault.MCPAlwaysAllowed()
+	out := make([]domain.MCPApproval, 0, len(clients))
+	now := time.Now().UTC()
+	for _, client := range clients {
+		out = append(out, domain.MCPApproval{
+			ID:        uuid.NewSHA1(uuid.NameSpaceOID, []byte("tamio:mcp-always:"+client)),
+			Client:    client,
+			Scope:     domain.ApprovalAlways,
+			GrantedAt: now,
+		})
+	}
+	return out, nil
+}
+
+func (a *mcpAdapter) SaveApprovals(_ context.Context, approvals []domain.MCPApproval) error {
+	want := make([]string, 0, len(approvals))
+	for _, ap := range approvals {
+		if ap.Scope == domain.ApprovalAlways && !ap.Revoked {
+			want = append(want, ap.Client)
+		}
+	}
+	existing := a.state.vault.MCPAlwaysAllowed()
+	for _, c := range existing {
+		if !slices.Contains(want, c) {
+			if err := a.state.vault.RevokeMCPClientAlways(c); err != nil {
+				return err
+			}
+		}
+	}
+	for _, c := range want {
+		if !slices.Contains(existing, c) {
+			if err := a.state.vault.AllowMCPClientAlways(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

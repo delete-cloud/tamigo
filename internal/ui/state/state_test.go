@@ -1,0 +1,380 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/delete-cloud/tamio-go/internal/backup"
+	"github.com/delete-cloud/tamio-go/internal/crypto"
+	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-go/internal/i18n"
+	"github.com/delete-cloud/tamio-go/internal/mcp"
+	"github.com/delete-cloud/tamio-go/internal/store"
+	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/google/uuid"
+)
+
+func newTestAppState(t *testing.T, openStore OpenStoreFunc) *AppState {
+	t.Helper()
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore(), store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	cat, err := i18n.NewCatalog()
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+	st, err := NewAppState(Options{
+		Vault:           vault,
+		Catalog:         cat,
+		OpenStore:       openStore,
+		Debounce:        25 * time.Millisecond,
+		ApprovalTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestAppStateCRUDRedactionAndNavigation(t *testing.T) {
+	st := newTestAppState(t, nil)
+
+	// Generate Ed25519 key & save Identity — UI signal MUST stay strictly redacted.
+	privPEM, pubAuth, err := st.GenerateEd25519Key("ops@tamio")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	const rawPass = "top-secret-ssh-pass-777"
+	ident := domain.Identity{
+		ID:         uuid.New(),
+		Username:   "ops",
+		Password:   rawPass,
+		PrivateKey: privPEM,
+		PublicKey:  pubAuth,
+	}
+	ident.SetName("Prod Key")
+	if err := st.SaveIdentity(ident); err != nil {
+		t.Fatalf("SaveIdentity: %v", err)
+	}
+
+	redactedList := st.Identities.Peek()
+	if len(redactedList) != 1 || !redactedList[0].HasPrivateKey || !redactedList[0].HasPassword || redactedList[0].KeyAlgorithm != "ed25519" {
+		t.Fatalf("unexpected Identities signal: %+v", redactedList)
+	}
+	rawJSON, err := json.Marshal(redactedList)
+	if err != nil {
+		t.Fatalf("marshal RedactedIdentity: %v", err)
+	}
+	if strings.Contains(string(rawJSON), rawPass) || strings.Contains(string(rawJSON), "PRIVATE KEY") {
+		t.Fatalf("Identities signal leaked secret: %s", rawJSON)
+	}
+
+	// Machine CRUD & launch hooks.
+	identIDStr := ident.ID.String()
+	m := domain.Machine{
+		ID:                 uuid.New(),
+		Name:               "tokyo-edge-01",
+		RemoteAddress:      "203.0.113.5",
+		RemotePort:         "22",
+		AssociatedIdentity: &identIDStr,
+	}
+	if err := st.SaveMachine(m); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+	if got := st.Machines.Peek(); len(got) != 1 || got[0].Name != "tokyo-edge-01" {
+		t.Fatalf("Machines signal = %+v", got)
+	}
+
+	st.OpenTerminalForMachine(m.ID)
+	if st.ActiveRoute.Peek() != RouteTerminal {
+		t.Fatalf("ActiveRoute = %q, want terminal", st.ActiveRoute.Peek())
+	}
+	termReqs := st.ConsumeTerminalRequests()
+	if len(termReqs) != 1 || termReqs[0].MachineID != m.ID || len(st.TerminalRequests.Peek()) != 0 {
+		t.Fatalf("unexpected TerminalRequests lifecycle: %+v", termReqs)
+	}
+
+	st.OpenSFTPAtPath(m.ID, "/var/log")
+	if st.ActiveRoute.Peek() != RouteFiles {
+		t.Fatalf("ActiveRoute = %q, want files", st.ActiveRoute.Peek())
+	}
+	sftpReqs := st.ConsumeSFTPRequests()
+	if len(sftpReqs) != 1 || sftpReqs[0].InitialPath != "/var/log" {
+		t.Fatalf("unexpected SFTPRequests: %+v", sftpReqs)
+	}
+
+	// Snippet & PortForward CRUD.
+	sn := domain.Snippet{ID: uuid.New(), Name: "Disk", Code: "df -h"}
+	if err := st.SaveSnippet(sn); err != nil {
+		t.Fatalf("SaveSnippet: %v", err)
+	}
+	if len(st.Snippets.Peek()) != 1 {
+		t.Fatalf("Snippets signal len = %d, want 1", len(st.Snippets.Peek()))
+	}
+
+	pf := domain.PortForward{
+		ID:                 uuid.New(),
+		ForwardOrientation: domain.ForwardLocal,
+		BindPort:           5432,
+		TargetHost:         "127.0.0.1",
+		TargetPort:         5432,
+		UsingMachine:       &m.ID,
+	}
+	if err := st.SavePortForward(pf); err != nil {
+		t.Fatalf("SavePortForward: %v", err)
+	}
+	if len(st.PortForwards.Peek()) != 1 {
+		t.Fatalf("PortForwards signal len = %d, want 1", len(st.PortForwards.Peek()))
+	}
+
+	// Preferences, Locale & Toast.
+	if err := st.SetLocale(i18n.LocaleZHCN); err != nil {
+		t.Fatalf("SetLocale: %v", err)
+	}
+	if st.Locale.Peek() != i18n.LocaleZHCN || st.Preferences.Peek().Locale != "zh-CN" {
+		t.Fatalf("locale not persisted: signal=%q prefs=%q", st.Locale.Peek(), st.Preferences.Peek().Locale)
+	}
+	st.ShowToast("Saved", theme.ToneOK)
+	if st.Toast.Peek() == nil || st.Toast.Peek().Text != "Saved" {
+		t.Fatalf("Toast signal = %+v", st.Toast.Peek())
+	}
+	st.DismissToast()
+	if st.Toast.Peek() != nil {
+		t.Fatal("Toast should be nil after DismissToast")
+	}
+
+	// Delete cleanup.
+	if err := st.DeletePortForward(pf.ID); err != nil {
+		t.Fatalf("DeletePortForward: %v", err)
+	}
+	if err := st.DeleteSnippet(sn.ID); err != nil {
+		t.Fatalf("DeleteSnippet: %v", err)
+	}
+	if err := st.DeleteMachine(m.ID); err != nil {
+		t.Fatalf("DeleteMachine: %v", err)
+	}
+	if err := st.DeleteIdentity(ident.ID); err != nil {
+		t.Fatalf("DeleteIdentity: %v", err)
+	}
+	if len(st.Machines.Peek()) != 0 || len(st.Identities.Peek()) != 0 {
+		t.Fatal("expected empty machines and identities after deletes")
+	}
+}
+
+// nonClosingStore wraps a shared MemStore so Engine/TestBackupProfile Close()
+// calls don't close the shared test backing store between devices.
+type nonClosingStore struct{ backup.ObjectStore }
+
+func (nonClosingStore) Close() error { return nil }
+
+func TestAppStateOpenDALSyncAndLegacyV2Import(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	openFn := func(profile domain.BackupProfile, secret domain.BackupSecret) (backup.ObjectStore, error) {
+		if _, _, err := backup.BuildOperatorConfig(profile, secret); err != nil {
+			return nil, err
+		}
+		return nonClosingStore{sharedMem}, nil
+	}
+
+	devA := newTestAppState(t, openFn)
+	devB := newTestAppState(t, openFn)
+
+	profileID := uuid.New()
+	prof := domain.BackupProfile{
+		ID:          profileID,
+		Name:        "Test S3",
+		Scheme:      "s3",
+		Bucket:      "tamio-test",
+		Endpoint:    "https://s3.example.com",
+		Region:      "auto",
+		AccessKeyID: "AKIA_TEST",
+	}
+	sec := domain.BackupSecret{
+		ProfileID:       profileID,
+		SecretAccessKey: "SUPER_SECRET_S3_KEY_999",
+	}
+
+	// TestBackupProfile succeeds and scrubs secrets on errors.
+	if err := devA.TestBackupProfile(context.Background(), prof, sec); err != nil {
+		t.Fatalf("TestBackupProfile: %v", err)
+	}
+	sharedMem.FaultHook = func(_ context.Context, op, _ string) error {
+		if op == "check" {
+			return errors.New("denied for key SUPER_SECRET_S3_KEY_999")
+		}
+		return nil
+	}
+	testErr := devA.TestBackupProfile(context.Background(), prof, sec)
+	sharedMem.FaultHook = nil
+	if testErr == nil || strings.Contains(testErr.Error(), sec.SecretAccessKey) {
+		t.Fatalf("TestBackupProfile error leaked secret or was nil: %v", testErr)
+	}
+
+	// Device A configures profile + passphrase, adds machine + snippet, syncs.
+	if err := devA.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile A: %v", err)
+	}
+	redSec, ok := devA.BackupSecretStatus(profileID)
+	if !ok || !redSec.HasSecretAccessKey {
+		t.Fatalf("BackupSecretStatus = (%+v, %t)", redSec, ok)
+	}
+
+	pass, err := devA.GenerateSyncPassphrase()
+	if err != nil {
+		t.Fatalf("GenerateSyncPassphrase: %v", err)
+	}
+	if err := devA.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("SetSyncPassphrase A: %v", err)
+	}
+
+	mA := domain.Machine{ID: uuid.New(), Name: "prod-eu-01", RemoteAddress: "198.51.100.11", RemotePort: "22"}
+	if err := devA.SaveMachine(mA); err != nil {
+		t.Fatalf("SaveMachine A: %v", err)
+	}
+	resA, err := devA.TriggerSync(context.Background())
+	if err != nil || !resA.Published {
+		t.Fatalf("TriggerSync A = (%+v, %v)", resA, err)
+	}
+	if devA.SyncStatus.Peek().Status != domain.BackupStatusSynced {
+		t.Fatalf("devA SyncStatus = %q, want synced", devA.SyncStatus.Peek().Status)
+	}
+
+	// Device B with wrong passphrase must report BackupStatusLocked.
+	if err := devB.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile B: %v", err)
+	}
+	if err := devB.SetSyncPassphrase("wrong-passphrase-value"); err != nil {
+		t.Fatalf("SetSyncPassphrase B wrong: %v", err)
+	}
+	if _, err := devB.TriggerSync(context.Background()); err == nil {
+		t.Fatal("expected TriggerSync with wrong passphrase to fail")
+	}
+	if devB.SyncStatus.Peek().Status != domain.BackupStatusLocked {
+		t.Fatalf("devB SyncStatus after wrong passphrase = %q, want locked", devB.SyncStatus.Peek().Status)
+	}
+
+	// Device B with correct passphrase syncs and receives mA.
+	if err := devB.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("SetSyncPassphrase B correct: %v", err)
+	}
+	if _, err := devB.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync B: %v", err)
+	}
+	gotB := devB.Machines.Peek()
+	if len(gotB) != 1 || gotB[0].ID != mA.ID || gotB[0].Name != "prod-eu-01" {
+		t.Fatalf("devB machines after sync = %+v, want prod-eu-01", gotB)
+	}
+
+	// Legacy Tamio v2 import into Device B preserves mA and adds legacy server.
+	legacyID := uuid.New()
+	plainV2 := `{"machines":{"` + legacyID.String() + `":{"modified":787406400,"value":{"id":"` + legacyID.String() + `","remoteAddress":"192.0.2.55","remotePort":"22","name":"legacy-mac","group":"Imported","lastConnection":0,"lastBanner":"","comment":"","attachment":{}}}},"identities":{},"snippets":{},"portForwards":{},"knownHosts":{},"preferences":{},"activity":[]}`
+	salt := []byte("0123456789abcdef")
+	rawV2, err := crypto.SealV2RawJSONForTest("legacy-pass-1234", salt, 100_000, []byte(plainV2))
+	if err != nil {
+		t.Fatalf("SealV2RawJSONForTest: %v", err)
+	}
+	if _, err := devB.ImportLegacyV2(context.Background(), "legacy-pass-1234", rawV2); err != nil {
+		t.Fatalf("ImportLegacyV2: %v", err)
+	}
+	if len(devB.Machines.Peek()) != 2 {
+		t.Fatalf("devB machines after legacy v2 import = %d, want 2", len(devB.Machines.Peek()))
+	}
+}
+
+func TestAppStateMCPBackendRedactionAndApprovals(t *testing.T) {
+	st := newTestAppState(t, nil)
+
+	const secretPassword = "ultra-secret-mcp-password"
+	ident := domain.Identity{
+		ID:       uuid.New(),
+		Username: "root",
+		Password: secretPassword,
+	}
+	ident.SetName("Root Password")
+	if err := st.SaveIdentity(ident); err != nil {
+		t.Fatalf("SaveIdentity: %v", err)
+	}
+	idStr := ident.ID.String()
+	m := domain.Machine{
+		ID:                 uuid.New(),
+		Name:               "app-01",
+		RemoteAddress:      "10.10.0.5",
+		RemotePort:         "22",
+		AssociatedIdentity: &idStr,
+	}
+	if err := st.SaveMachine(m); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+
+	sess := mcp.NewSession()
+	// Initialize MCP session.
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}}`
+	resp, ok := st.MCPServer().HandleLine(context.Background(), initReq, sess)
+	if !ok || !strings.Contains(resp, `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("MCP initialize failed: %s", resp)
+	}
+
+	// Read-only list_hosts & list_identities MUST NOT leak secretPassword.
+	for _, tool := range []string{"list_hosts", "list_identities"} {
+		req := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + tool + `","arguments":{}}}`
+		out, _ := st.MCPServer().HandleLine(context.Background(), req, sess)
+		if strings.Contains(out, secretPassword) {
+			t.Fatalf("MCP tool %s leaked password: %s", tool, out)
+		}
+		if !strings.Contains(out, `"result"`) {
+			t.Fatalf("MCP tool %s unexpected response: %s", tool, out)
+		}
+	}
+
+	// Guarded tool (add_host) blocks on PendingApproval until UI resolves it.
+	addReq := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_host","arguments":{"name":"mcp-added","address":"10.20.0.1","port":22,"username":"ubuntu"}}}`
+	doneCh := make(chan string, 1)
+	go func() {
+		out, _ := st.MCPServer().HandleLine(context.Background(), addReq, sess)
+		doneCh <- out
+	}()
+
+	// Wait for PendingApproval signal to populate, then approve Always.
+	deadline := time.Now().Add(2 * time.Second)
+	var pending *domain.MCPApprovalRequest
+	for time.Now().Before(deadline) {
+		if p := st.CurrentPendingApproval(); p != nil {
+			pending = p
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pending == nil {
+		t.Fatal("expected PendingApproval signal to be set for guarded MCP tool")
+	}
+	if err := st.ResolveMCPApproval(domain.MCPApprovalDecision{
+		RequestID: pending.ID,
+		Approved:  true,
+		Scope:     domain.ApprovalAlways,
+	}); err != nil {
+		t.Fatalf("ResolveMCPApproval: %v", err)
+	}
+
+	addResp := <-doneCh
+	if !strings.Contains(addResp, "mcp-added") {
+		t.Fatalf("add_host response = %s", addResp)
+	}
+	if len(st.Machines.Peek()) != 2 {
+		t.Fatalf("Machines signal len after MCP add_host = %d, want 2", len(st.Machines.Peek()))
+	}
+	if approvals := st.MCPApprovals(); len(approvals) != 1 || approvals[0].Client != "claude-code" {
+		t.Fatalf("MCPApprovals = %+v, want claude-code always approval", approvals)
+	}
+	if err := st.RevokeMCPApproval("claude-code"); err != nil {
+		t.Fatalf("RevokeMCPApproval: %v", err)
+	}
+	if len(st.MCPApprovals()) != 0 {
+		t.Fatalf("expected 0 approvals after revoke, got %+v", st.MCPApprovals())
+	}
+}

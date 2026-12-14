@@ -1,0 +1,908 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/delete-cloud/tamio-go/internal/backup"
+	"github.com/delete-cloud/tamio-go/internal/crypto"
+	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-go/internal/i18n"
+	"github.com/delete-cloud/tamio-go/internal/mcp"
+	"github.com/delete-cloud/tamio-go/internal/monitor"
+	"github.com/delete-cloud/tamio-go/internal/sftp"
+	tssh "github.com/delete-cloud/tamio-go/internal/ssh"
+	"github.com/delete-cloud/tamio-go/internal/store"
+	"github.com/delete-cloud/tamio-go/internal/syncengine"
+	"github.com/delete-cloud/tamio-go/internal/tunnel"
+	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
+)
+
+// OpenStoreFunc constructs an ObjectStore for a validated BackupProfile and BackupSecret.
+type OpenStoreFunc func(profile domain.BackupProfile, secret domain.BackupSecret) (backup.ObjectStore, error)
+
+// DialFunc establishes an SSH connection (defaults to internal/ssh.Dial; injectable in tests).
+type DialFunc func(ctx context.Context, opts tssh.DialOptions) (*tssh.Client, error)
+
+// Options configures a new AppState controller.
+type Options struct {
+	Vault           *store.VaultStore
+	Catalog         *i18n.Catalog
+	OpenStore       OpenStoreFunc
+	Dial            DialFunc
+	PostFn          func(func()) // Marshals signal writes onto the MyGo UI main thread.
+	Debounce        time.Duration
+	ServerVersion   string
+	DeviceName      string
+	ApprovalTimeout time.Duration
+}
+
+// AppState is the central signal-backed controller shared across all Tamio views.
+// Every mutating method updates the encrypted VaultStore first and refreshes
+// signals via post() so background goroutines never mutate UI signals off-thread.
+type AppState struct {
+	// Reactive UI signals (read inside MyGo bindings/effects only).
+	Machines          *ui.Signal[[]domain.Machine]
+	Identities        *ui.Signal[[]domain.RedactedIdentity]
+	Snippets          *ui.Signal[[]domain.Snippet]
+	PortForwards      *ui.Signal[[]domain.PortForward]
+	ForwardStatuses   *ui.Signal[map[uuid.UUID]tunnel.TunnelStatus]
+	KnownHosts        *ui.Signal[[]domain.KnownHost]
+	Preferences       *ui.Signal[domain.Preferences]
+	Activities        *ui.Signal[[]domain.AgentActivity]
+	BackupProfiles    *ui.Signal[[]domain.BackupProfile]
+	SyncStatus        *ui.Signal[SyncStatusInfo]
+	Locale            *ui.Signal[i18n.Locale]
+	ActiveRoute       *ui.Signal[Route]
+	SelectedMachineID *ui.Signal[*uuid.UUID]
+	MetricsByMachine  *ui.Signal[map[uuid.UUID]*domain.ServerStatusInfo]
+	PendingApproval   *ui.Signal[*domain.MCPApprovalRequest]
+	Toast             *ui.Signal[*ToastMessage]
+	Locked            *ui.Signal[bool]
+	TerminalRequests  *ui.Signal[[]TerminalRequest]
+	SFTPRequests      *ui.Signal[[]SFTPRequest]
+
+	vault       *store.VaultStore
+	catalog     *i18n.Catalog
+	codec       *crypto.SyncCodec
+	openStore   OpenStoreFunc
+	dialFn      DialFunc
+	tofu        *tssh.TOFUChecker
+	tunnels     *tunnel.Manager
+	transfers   *sftp.TransferQueue
+	scheduler   *syncengine.Scheduler
+	mcpServer   *mcp.Server
+	mcpEndpoint string
+	serverVer   string
+	deviceName  string
+	approvalTO  time.Duration
+
+	postMu sync.RWMutex
+	postFn func(func())
+	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
+
+	syncMu          sync.Mutex
+	activeProfileID *uuid.UUID
+	syncEngines     map[uuid.UUID]*syncengine.Engine
+
+	collectorsMu sync.Mutex
+	collectors   map[uuid.UUID]*monitor.Collector
+	metricsCache map[uuid.UUID]*domain.ServerStatusInfo
+
+	mcpMu        sync.Mutex
+	mcpTransport *mcp.Transport
+	mcpLastErr   string
+	pendingMu    sync.Mutex
+	pendingWait  map[uuid.UUID]chan domain.MCPApprovalDecision
+
+	seq atomic.Uint64
+}
+
+// NewAppState initializes AppState and wires VaultStore, TOFUChecker, Tunnel Manager,
+// SFTP TransferQueue, Sync Scheduler, and MCP Server.
+func NewAppState(opts Options) (*AppState, error) {
+	if opts.Vault == nil {
+		return nil, errors.New("state: Vault store must not be nil")
+	}
+	cat := opts.Catalog
+	if cat == nil {
+		cat = i18n.Default()
+	}
+	openStore := opts.OpenStore
+	if openStore == nil {
+		openStore = DefaultOpenStore
+	}
+	dialFn := opts.Dial
+	if dialFn == nil {
+		dialFn = tssh.Dial
+	}
+	postFn := opts.PostFn
+	if postFn == nil {
+		postFn = func(fn func()) { fn() }
+	}
+	serverVer := strings.TrimSpace(opts.ServerVersion)
+	if serverVer == "" {
+		serverVer = "0.1.0"
+	}
+	deviceName := strings.TrimSpace(opts.DeviceName)
+	if deviceName == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			deviceName = strings.TrimSuffix(h, ".local")
+		} else {
+			deviceName = opts.Vault.DeviceID()
+		}
+	}
+	approvalTO := opts.ApprovalTimeout
+	if approvalTO <= 0 {
+		approvalTO = mcp.DefaultApprovalTimeout
+	}
+
+	prefs := opts.Vault.Preferences()
+	if loc, err := i18n.ParseLocale(prefs.Locale); err == nil {
+		_ = cat.SetLocale(loc)
+	}
+
+	st := &AppState{
+		Machines:          ui.NewSignalFunc([]domain.Machine{}, nil),
+		Identities:        ui.NewSignalFunc([]domain.RedactedIdentity{}, nil),
+		Snippets:          ui.NewSignalFunc([]domain.Snippet{}, nil),
+		PortForwards:      ui.NewSignalFunc([]domain.PortForward{}, nil),
+		ForwardStatuses:   ui.NewSignalFunc(map[uuid.UUID]tunnel.TunnelStatus{}, nil),
+		KnownHosts:        ui.NewSignalFunc([]domain.KnownHost{}, nil),
+		Preferences:       ui.NewSignalFunc(prefs, nil),
+		Activities:        ui.NewSignalFunc([]domain.AgentActivity{}, nil),
+		BackupProfiles:    ui.NewSignalFunc([]domain.BackupProfile{}, nil),
+		SyncStatus:        ui.NewSignalFunc(SyncStatusInfo{Status: domain.BackupStatusOff}, nil),
+		Locale:            ui.NewSignal(cat.Locale()),
+		ActiveRoute:       ui.NewSignal(RouteHome),
+		SelectedMachineID: ui.NewSignal[*uuid.UUID](nil),
+		MetricsByMachine:  ui.NewSignalFunc(map[uuid.UUID]*domain.ServerStatusInfo{}, nil),
+		PendingApproval:   ui.NewSignal[*domain.MCPApprovalRequest](nil),
+		Toast:             ui.NewSignal[*ToastMessage](nil),
+		Locked:            ui.NewSignal(false),
+		TerminalRequests:  ui.NewSignalFunc([]TerminalRequest{}, nil),
+		SFTPRequests:      ui.NewSignalFunc([]SFTPRequest{}, nil),
+
+		vault:        opts.Vault,
+		catalog:      cat,
+		codec:        crypto.NewSyncCodec(),
+		openStore:    openStore,
+		dialFn:       dialFn,
+		postFn:       postFn,
+		serverVer:    serverVer,
+		deviceName:   deviceName,
+		approvalTO:   approvalTO,
+		syncEngines:  make(map[uuid.UUID]*syncengine.Engine),
+		collectors:   make(map[uuid.UUID]*monitor.Collector),
+		metricsCache: make(map[uuid.UUID]*domain.ServerStatusInfo),
+		pendingWait:  make(map[uuid.UUID]chan domain.MCPApprovalDecision),
+	}
+	if opts.PostFn == nil {
+		st.postFn = func(fn func()) {
+			st.sigMu.Lock()
+			defer st.sigMu.Unlock()
+			fn()
+		}
+	}
+
+	tofu, err := tssh.NewTOFUChecker(&vaultKnownHostStore{vault: opts.Vault, onMutate: st.refreshKnownHosts}, true)
+	if err != nil {
+		return nil, fmt.Errorf("state: init TOFU checker: %w", err)
+	}
+	st.tofu = tofu
+
+	tunMgr, err := tunnel.NewManager(st.DialMachine)
+	if err != nil {
+		return nil, fmt.Errorf("state: init tunnel manager: %w", err)
+	}
+	tunMgr.SetOnStatusChange(func(ts tunnel.TunnelStatus) {
+		st.post(func() {
+			cur := maps.Clone(st.ForwardStatuses.Peek())
+			if cur == nil {
+				cur = make(map[uuid.UUID]tunnel.TunnelStatus)
+			}
+			cur[ts.ID] = ts
+			st.ForwardStatuses.Set(cur)
+		})
+	})
+	st.tunnels = tunMgr
+
+	tq, err := sftp.NewTransferQueue(func(ctx context.Context, m domain.Machine) (*sftp.Client, error) {
+		return st.OpenSFTPClient(ctx, m.ID)
+	}, sftp.DefaultConcurrentTransfers)
+	if err != nil {
+		return nil, fmt.Errorf("state: init SFTP transfer queue: %w", err)
+	}
+	st.transfers = tq
+
+	debounce := opts.Debounce
+	if debounce <= 0 {
+		debounce = syncengine.DefaultDebounceDelay
+	}
+	st.scheduler = syncengine.NewScheduler(debounce, func(ctx context.Context) {
+		if st.ActiveBackupProfile() == nil || !st.HasSyncPassphrase() {
+			return
+		}
+		_, _ = st.TriggerSync(ctx)
+	})
+
+	mcpSrv, err := mcp.NewServer(st.MCPBackend())
+	if err != nil {
+		st.scheduler.Stop()
+		st.transfers.Close()
+		return nil, fmt.Errorf("state: init MCP server: %w", err)
+	}
+	st.mcpServer = mcpSrv
+
+	// Initial hydrate from vault.
+	st.reloadAllSignals()
+	profiles := opts.Vault.BackupProfiles()
+	if len(profiles) > 0 {
+		id := profiles[0].ID
+		st.activeProfileID = &id
+		st.SyncStatus.Set(SyncStatusInfo{
+			Status:          domain.BackupStatusIdle,
+			ActiveProfileID: &id,
+		})
+	}
+	return st, nil
+}
+
+// SetPostFn sets the callback that marshals UI signal updates onto the main thread
+// (e.g. win.Update in cmd/tamio). Safe to call once the main window is created.
+func (s *AppState) SetPostFn(fn func(func())) {
+	s.postMu.Lock()
+	defer s.postMu.Unlock()
+	if fn == nil {
+		s.postFn = func(f func()) {
+			s.sigMu.Lock()
+			defer s.sigMu.Unlock()
+			f()
+		}
+		return
+	}
+	s.postFn = fn
+}
+
+func (s *AppState) post(fn func()) {
+	s.postMu.RLock()
+	p := s.postFn
+	s.postMu.RUnlock()
+	p(fn)
+}
+
+// Close shuts down MCP transport, sync scheduler, tunnels, transfer queue, and flushes the vault.
+func (s *AppState) Close() error {
+	var errs []error
+	if err := s.StopMCPServer(); err != nil {
+		errs = append(errs, err)
+	}
+	if s.scheduler != nil {
+		s.scheduler.Stop()
+	}
+	if s.tunnels != nil {
+		s.tunnels.StopAll()
+	}
+	if s.transfers != nil {
+		s.transfers.Close()
+	}
+	if s.vault != nil {
+		if err := s.vault.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Accessors for Wave 2B views and cmd/tamio.
+func (s *AppState) Vault() *store.VaultStore          { return s.vault }
+func (s *AppState) Transfers() *sftp.TransferQueue    { return s.transfers }
+func (s *AppState) Tunnels() *tunnel.Manager          { return s.tunnels }
+func (s *AppState) Catalog() *i18n.Catalog            { return s.catalog }
+func (s *AppState) TOFUChecker() *tssh.TOFUChecker    { return s.tofu }
+func (s *AppState) MCPServer() *mcp.Server            { return s.mcpServer }
+
+// Navigate switches the active top-level route.
+func (s *AppState) Navigate(route Route) {
+	s.post(func() { s.ActiveRoute.Set(route) })
+}
+
+// SelectMachine updates SelectedMachineID (nil clears selection).
+func (s *AppState) SelectMachine(id *uuid.UUID) {
+	var cp *uuid.UUID
+	if id != nil && *id != uuid.Nil {
+		v := *id
+		cp = &v
+	}
+	s.post(func() { s.SelectedMachineID.Set(cp) })
+}
+
+// SetLocked controls the biometrics/passcode lock overlay state.
+func (s *AppState) SetLocked(locked bool) {
+	s.post(func() { s.Locked.Set(locked) })
+}
+
+// ShowToast emits a transient toast notification.
+func (s *AppState) ShowToast(text string, tone theme.Tone) {
+	msg := &ToastMessage{
+		ID:   s.seq.Add(1),
+		Text: text,
+		Tone: tone,
+		At:   time.Now().UTC(),
+	}
+	s.post(func() { s.Toast.Set(msg) })
+}
+
+// DismissToast clears the current toast notification.
+func (s *AppState) DismissToast() {
+	s.post(func() { s.Toast.Set(nil) })
+}
+
+func (s *AppState) reloadAllSignals() {
+	machines := s.vault.Machines()
+	identities := s.RedactedIdentities()
+	snippets := s.vault.Snippets()
+	forwards := s.vault.PortForwards()
+	knownHosts := s.vault.KnownHosts()
+	prefs := s.vault.Preferences()
+	activities := s.vault.Activity()
+	profiles := s.vault.BackupProfiles()
+
+	s.post(func() {
+		s.Machines.Set(machines)
+		s.Identities.Set(identities)
+		s.Snippets.Set(snippets)
+		s.PortForwards.Set(forwards)
+		s.KnownHosts.Set(knownHosts)
+		s.Preferences.Set(prefs)
+		s.Activities.Set(activities)
+		s.BackupProfiles.Set(profiles)
+	})
+}
+
+func (s *AppState) refreshKnownHosts() {
+	kh := s.vault.KnownHosts()
+	s.post(func() { s.KnownHosts.Set(kh) })
+}
+
+func (s *AppState) scheduleAutoSyncIfEnabled() {
+	prof := s.ActiveBackupProfile()
+	if prof != nil && prof.AutoSync && s.HasSyncPassphrase() && s.scheduler != nil {
+		s.scheduler.Trigger()
+	}
+}
+
+// --- Machines CRUD & Operations ---
+
+// SaveMachine validates and persists a Machine, refreshing Machines signal.
+func (s *AppState) SaveMachine(m domain.Machine) error {
+	if m.ID == uuid.Nil {
+		m.ID = uuid.New()
+	}
+	if err := s.vault.UpsertMachine(m); err != nil {
+		return err
+	}
+	machines := s.vault.Machines()
+	s.post(func() { s.Machines.Set(machines) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// DeleteMachine removes a Machine by ID and clears its cached metrics.
+func (s *AppState) DeleteMachine(id uuid.UUID) error {
+	if err := s.vault.DeleteMachine(id); err != nil {
+		return err
+	}
+	s.collectorsMu.Lock()
+	delete(s.collectors, id)
+	delete(s.metricsCache, id)
+	metricsSnap := maps.Clone(s.metricsCache)
+	s.collectorsMu.Unlock()
+
+	machines := s.vault.Machines()
+	s.post(func() {
+		s.Machines.Set(machines)
+		s.MetricsByMachine.Set(metricsSnap)
+		if sel := s.SelectedMachineID.Peek(); sel != nil && *sel == id {
+			s.SelectedMachineID.Set(nil)
+		}
+	})
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// ImportMachines saves a batch of parsed SSH config machines, returning the count imported.
+func (s *AppState) ImportMachines(machines []domain.Machine) (int, error) {
+	imported := 0
+	for _, m := range machines {
+		if m.ID == uuid.Nil {
+			m.ID = uuid.New()
+		}
+		if err := s.vault.UpsertMachine(m); err != nil {
+			return imported, err
+		}
+		imported++
+	}
+	all := s.vault.Machines()
+	s.post(func() { s.Machines.Set(all) })
+	if imported > 0 {
+		s.scheduleAutoSyncIfEnabled()
+	}
+	return imported, nil
+}
+
+// MachineByID retrieves a Machine from the vault.
+func (s *AppState) MachineByID(id uuid.UUID) (domain.Machine, bool) {
+	m, err := s.vault.Machine(id)
+	if err != nil {
+		return domain.Machine{}, false
+	}
+	return m, true
+}
+
+// DialMachine establishes a live SSH connection for machineID using its saved
+// Identity (if any) and Tamio's strict TOFU host-key checker.
+func (s *AppState) DialMachine(ctx context.Context, machineID uuid.UUID) (*tssh.Client, error) {
+	m, err := s.vault.Machine(machineID)
+	if err != nil {
+		return nil, err
+	}
+	var ident *domain.Identity
+	if !m.SignsInWithoutCredentials() {
+		if id, ok, parseErr := m.AssociatedIdentityID(); parseErr != nil {
+			return nil, parseErr
+		} else if ok {
+			found, idErr := s.vault.Identity(id)
+			if idErr != nil {
+				return nil, fmt.Errorf("state: resolve identity %s for machine %s: %w", id, m.ID, idErr)
+			}
+			ident = &found
+		}
+	}
+	timeout := time.Duration(s.vault.Preferences().SSHTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = tssh.DefaultTimeout
+	}
+	client, err := s.dialFn(ctx, tssh.DialOptions{
+		Machine:        m,
+		Identity:       ident,
+		HostKeyChecker: s.tofu,
+		Timeout:        timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+// OpenSFTPClient opens an SFTP session for machineID.
+func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sftp.Client, error) {
+	sshClient, err := s.DialMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+	sftpClient, err := sftp.NewClient(sshClient)
+	if err != nil {
+		_ = sshClient.Close()
+		return nil, err
+	}
+	return sftpClient, nil
+}
+
+// RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.
+func (s *AppState) RefreshMetrics(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
+	client, err := s.DialMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = client.Close() }()
+
+	s.collectorsMu.Lock()
+	col, ok := s.collectors[machineID]
+	if !ok {
+		col = monitor.NewCollector(machineID.String())
+		s.collectors[machineID] = col
+	}
+	s.collectorsMu.Unlock()
+
+	info, err := col.Collect(ctx, client, scope)
+	if err != nil {
+		return nil, err
+	}
+	infoPtr := &info
+
+	s.collectorsMu.Lock()
+	s.metricsCache[machineID] = infoPtr
+	snap := maps.Clone(s.metricsCache)
+	s.collectorsMu.Unlock()
+
+	s.post(func() { s.MetricsByMachine.Set(snap) })
+	return infoPtr, nil
+}
+
+// FetchProcesses retrieves the top remote processes on machineID.
+func (s *AppState) FetchProcesses(ctx context.Context, machineID uuid.UUID) ([]domain.ProcessInfo, error) {
+	client, err := s.DialMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = client.Close() }()
+	return monitor.FetchProcesses(ctx, client)
+}
+
+// FetchContainers retrieves Docker/Podman containers and runtime name on machineID.
+func (s *AppState) FetchContainers(ctx context.Context, machineID uuid.UUID) ([]domain.ContainerInfo, string, error) {
+	client, err := s.DialMachine(ctx, machineID)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = client.Close() }()
+	return monitor.FetchContainers(ctx, client)
+}
+
+// RunRemoteCommand executes command on machineID over SSH and returns stdout, stderr, exitCode.
+func (s *AppState) RunRemoteCommand(ctx context.Context, machineID uuid.UUID, command string) (string, string, int, error) {
+	client, err := s.DialMachine(ctx, machineID)
+	if err != nil {
+		return "", "", -1, err
+	}
+	defer func() { _ = client.Close() }()
+	return client.RunCommand(ctx, command)
+}
+
+// RunSnippetOnMachines runs a saved snippet across the specified machines in parallel.
+func (s *AppState) RunSnippetOnMachines(ctx context.Context, snippetID uuid.UUID, machineIDs []uuid.UUID) ([]SnippetRunResult, error) {
+	snip, err := s.vault.Snippet(snippetID)
+	if err != nil {
+		return nil, err
+	}
+	if len(machineIDs) == 0 {
+		return nil, fmt.Errorf("state: no target machines selected for snippet %s", snippetID)
+	}
+	results := make([]SnippetRunResult, len(machineIDs))
+	var wg sync.WaitGroup
+	for i, mid := range machineIDs {
+		wg.Add(1)
+		go func(idx int, id uuid.UUID) {
+			defer wg.Done()
+			start := time.Now()
+			name := id.String()
+			if m, ok := s.MachineByID(id); ok && m.Name != "" {
+				name = m.Name
+			}
+			stdout, stderr, code, runErr := s.RunRemoteCommand(ctx, id, snip.Code)
+			res := SnippetRunResult{
+				MachineID:   id,
+				MachineName: name,
+				Stdout:      stdout,
+				Stderr:      stderr,
+				ExitCode:    code,
+				Duration:    time.Since(start),
+			}
+			if runErr != nil {
+				res.Err = runErr.Error()
+			}
+			results[idx] = res
+		}(i, mid)
+	}
+	wg.Wait()
+	return results, nil
+}
+
+// --- Identities CRUD (strictly redacted in UI signals) ---
+
+// RedactedIdentities returns secret-free projections of all saved identities.
+func (s *AppState) RedactedIdentities() []domain.RedactedIdentity {
+	raw := s.vault.Identities()
+	out := make([]domain.RedactedIdentity, len(raw))
+	for i, id := range raw {
+		out[i] = id.Redacted()
+	}
+	return out
+}
+
+// IdentityByID returns the secret-free projection of an identity by ID.
+func (s *AppState) IdentityByID(id uuid.UUID) (domain.RedactedIdentity, bool) {
+	found, err := s.vault.Identity(id)
+	if err != nil {
+		return domain.RedactedIdentity{}, false
+	}
+	return found.Redacted(), true
+}
+
+// SaveIdentity validates and persists an Identity (write-only secrets; UI signal only sees RedactedIdentity).
+func (s *AppState) SaveIdentity(id domain.Identity) error {
+	if id.ID == uuid.Nil {
+		id.ID = uuid.New()
+	}
+	if err := s.vault.UpsertIdentity(id); err != nil {
+		return err
+	}
+	redacted := s.RedactedIdentities()
+	s.post(func() { s.Identities.Set(redacted) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// DeleteIdentity removes an Identity by ID.
+func (s *AppState) DeleteIdentity(id uuid.UUID) error {
+	if err := s.vault.DeleteIdentity(id); err != nil {
+		return err
+	}
+	redacted := s.RedactedIdentities()
+	s.post(func() { s.Identities.Set(redacted) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// GenerateEd25519Key generates a new OpenSSH Ed25519 key pair.
+func (s *AppState) GenerateEd25519Key(comment string) (privatePEM, publicAuthorized string, err error) {
+	return tssh.GenerateEd25519Key(comment)
+}
+
+// --- Snippets CRUD ---
+
+// SaveSnippet validates and persists a Snippet.
+func (s *AppState) SaveSnippet(sn domain.Snippet) error {
+	if sn.ID == uuid.Nil {
+		sn.ID = uuid.New()
+	}
+	if err := s.vault.UpsertSnippet(sn); err != nil {
+		return err
+	}
+	snippets := s.vault.Snippets()
+	s.post(func() { s.Snippets.Set(snippets) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// DeleteSnippet removes a Snippet by ID.
+func (s *AppState) DeleteSnippet(id uuid.UUID) error {
+	if err := s.vault.DeleteSnippet(id); err != nil {
+		return err
+	}
+	snippets := s.vault.Snippets()
+	s.post(func() { s.Snippets.Set(snippets) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// --- Port Forwards CRUD & Runtime Control ---
+
+// SavePortForward validates and persists a PortForward rule.
+func (s *AppState) SavePortForward(pf domain.PortForward) error {
+	if pf.ID == uuid.Nil {
+		pf.ID = uuid.New()
+	}
+	if err := s.vault.UpsertPortForward(pf); err != nil {
+		return err
+	}
+	forwards := s.vault.PortForwards()
+	s.post(func() { s.PortForwards.Set(forwards) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// DeletePortForward stops any active tunnel and deletes the PortForward rule.
+func (s *AppState) DeletePortForward(id uuid.UUID) error {
+	_ = s.tunnels.Stop(id)
+	if err := s.vault.DeletePortForward(id); err != nil {
+		return err
+	}
+	forwards := s.vault.PortForwards()
+	s.post(func() {
+		s.PortForwards.Set(forwards)
+		cur := maps.Clone(s.ForwardStatuses.Peek())
+		delete(cur, id)
+		s.ForwardStatuses.Set(cur)
+	})
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// StartPortForward starts the SSH tunnel for the saved PortForward rule id.
+func (s *AppState) StartPortForward(ctx context.Context, id uuid.UUID) error {
+	pf, err := s.vault.PortForward(id)
+	if err != nil {
+		return err
+	}
+	return s.tunnels.Start(ctx, pf)
+}
+
+// StopPortForward stops an active SSH tunnel by ID.
+func (s *AppState) StopPortForward(id uuid.UUID) error {
+	return s.tunnels.Stop(id)
+}
+
+// --- Known Hosts ---
+
+// ForgetKnownHost removes a trusted host key by host and port.
+func (s *AppState) ForgetKnownHost(host string, port int) error {
+	if err := s.tofu.Forget(host, port); err != nil {
+		return err
+	}
+	s.refreshKnownHosts()
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// ForgetKnownHostByID removes a trusted host key by its KnownHost UUID.
+func (s *AppState) ForgetKnownHostByID(id uuid.UUID) error {
+	if err := s.vault.DeleteKnownHost(id); err != nil {
+		return err
+	}
+	s.refreshKnownHosts()
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// --- Terminal & SFTP Launch Hooks ---
+
+// OpenTerminalForMachine queues a terminal launch request and switches to RouteTerminal.
+func (s *AppState) OpenTerminalForMachine(machineID uuid.UUID) {
+	s.OpenTerminalWithSnippet(machineID, "")
+}
+
+// OpenTerminalWithSnippet queues a terminal launch request (optionally running code) and navigates to RouteTerminal.
+func (s *AppState) OpenTerminalWithSnippet(machineID uuid.UUID, snippetCode string) {
+	req := TerminalRequest{
+		ID:          s.seq.Add(1),
+		MachineID:   machineID,
+		SnippetCode: snippetCode,
+		RequestedAt: time.Now().UTC(),
+	}
+	s.post(func() {
+		cur := append([]TerminalRequest(nil), s.TerminalRequests.Peek()...)
+		cur = append(cur, req)
+		s.TerminalRequests.Set(cur)
+		s.ActiveRoute.Set(RouteTerminal)
+	})
+}
+
+// ConsumeTerminalRequests atomically pops and returns pending terminal launch requests.
+func (s *AppState) ConsumeTerminalRequests() []TerminalRequest {
+	cur := s.TerminalRequests.Peek()
+	if len(cur) == 0 {
+		return nil
+	}
+	out := append([]TerminalRequest(nil), cur...)
+	s.post(func() { s.TerminalRequests.Set([]TerminalRequest{}) })
+	return out
+}
+
+// OpenSFTPForMachine queues an SFTP pane launch request and navigates to RouteFiles.
+func (s *AppState) OpenSFTPForMachine(machineID uuid.UUID) {
+	s.OpenSFTPAtPath(machineID, "")
+}
+
+// OpenSFTPAtPath queues an SFTP pane launch request at initialPath and navigates to RouteFiles.
+func (s *AppState) OpenSFTPAtPath(machineID uuid.UUID, initialPath string) {
+	req := SFTPRequest{
+		ID:          s.seq.Add(1),
+		MachineID:   machineID,
+		InitialPath: initialPath,
+		RequestedAt: time.Now().UTC(),
+	}
+	s.post(func() {
+		cur := append([]SFTPRequest(nil), s.SFTPRequests.Peek()...)
+		cur = append(cur, req)
+		s.SFTPRequests.Set(cur)
+		s.ActiveRoute.Set(RouteFiles)
+	})
+}
+
+// ConsumeSFTPRequests atomically pops and returns pending SFTP launch requests.
+func (s *AppState) ConsumeSFTPRequests() []SFTPRequest {
+	cur := s.SFTPRequests.Peek()
+	if len(cur) == 0 {
+		return nil
+	}
+	out := append([]SFTPRequest(nil), cur...)
+	s.post(func() { s.SFTPRequests.Set([]SFTPRequest{}) })
+	return out
+}
+
+// --- Preferences & i18n ---
+
+// UpdatePreferences mutates a copy of Preferences, validates and persists it, and updates the signal.
+func (s *AppState) UpdatePreferences(fn func(*domain.Preferences)) error {
+	if fn == nil {
+		return errors.New("state: UpdatePreferences callback must not be nil")
+	}
+	prefs := s.vault.Preferences()
+	fn(&prefs)
+	if err := s.vault.SetPreferences(prefs); err != nil {
+		return err
+	}
+	if loc, err := i18n.ParseLocale(prefs.Locale); err == nil {
+		if err := s.catalog.SetLocale(loc); err == nil {
+			s.post(func() { s.Locale.Set(loc) })
+		}
+	}
+	s.post(func() { s.Preferences.Set(prefs) })
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// SetLocale validates and switches the active UI locale and persists it to Preferences.
+func (s *AppState) SetLocale(loc i18n.Locale) error {
+	if err := s.catalog.SetLocale(loc); err != nil {
+		return err
+	}
+	prefs := s.vault.Preferences()
+	prefs.Locale = string(loc)
+	if err := s.vault.SetPreferences(prefs); err != nil {
+		return err
+	}
+	s.post(func() {
+		s.Locale.Set(loc)
+		s.Preferences.Set(prefs)
+	})
+	return nil
+}
+
+// T resolves a localized string using the reactive Locale signal (safe inside MyGo view bindings!).
+func (s *AppState) T(key i18n.Key) string {
+	loc := s.Locale.Get()
+	val, err := s.catalog.Lookup(loc, key)
+	if err != nil {
+		panic(err.Error())
+	}
+	return val
+}
+
+// Tf formats a localized string template using the reactive Locale signal.
+func (s *AppState) Tf(key i18n.Key, args ...any) string {
+	return fmt.Sprintf(s.T(key), args...)
+}
+
+// vaultKnownHostStore adapts store.VaultStore to ssh.KnownHostStore.
+type vaultKnownHostStore struct {
+	vault    *store.VaultStore
+	onMutate func()
+}
+
+func (v *vaultKnownHostStore) LookupKnownHost(host string, port int) (domain.KnownHost, bool, error) {
+	name := domain.KnownHostName(host, port)
+	kh, err := v.vault.KnownHostByName(name)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.KnownHost{}, false, nil
+		}
+		return domain.KnownHost{}, false, err
+	}
+	return kh, true, nil
+}
+
+func (v *vaultKnownHostStore) SaveKnownHost(entry domain.KnownHost) error {
+	if err := v.vault.UpsertKnownHost(entry); err != nil {
+		return err
+	}
+	if v.onMutate != nil {
+		v.onMutate()
+	}
+	return nil
+}
+
+func (v *vaultKnownHostStore) DeleteKnownHost(host string, port int) error {
+	name := domain.KnownHostName(host, port)
+	if err := v.vault.DeleteKnownHostByName(name); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if v.onMutate != nil {
+		v.onMutate()
+	}
+	return nil
+}
