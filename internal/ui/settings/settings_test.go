@@ -1,8 +1,11 @@
 package settings
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"slices"
 	"strings"
 	"testing"
@@ -78,47 +81,82 @@ func assertNoReactiveBugs(t *testing.T, tt *ui.Tester) {
 	}
 }
 
+func assertRetinaPNG(t *testing.T, tt *ui.Tester, wantW, wantH int) {
+	t.Helper()
+	img := tt.Image()
+	if img == nil {
+		t.Fatal("tt.Image() returned nil")
+	}
+	if img.Bounds().Dx() != wantW || img.Bounds().Dy() != wantH {
+		t.Fatalf("rendered bounds = %dx%d, want %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), wantW, wantH)
+	}
+	b := img.Bounds()
+	first := img.At(b.Min.X, b.Min.Y)
+	nonUniform := false
+	for y := b.Min.Y; y < b.Max.Y && !nonUniform; y += max(1, b.Dy()/64) {
+		for x := b.Min.X; x < b.Max.X; x += max(1, b.Dx()/64) {
+			if img.At(x, y) != first {
+				nonUniform = true
+				break
+			}
+		}
+	}
+	if !nonUniform {
+		t.Fatal("rendered PNG is a single uniform color")
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.Image(img)); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	if buf.Len() < 1024 {
+		t.Fatalf("encoded PNG too small (%d bytes)", buf.Len())
+	}
+}
+
 func TestSchemeFieldsAndSecretSeparationAllTenBackends(t *testing.T) {
 	sampleValues := map[backup.Scheme]map[string]string{
 		backup.SchemeS3: {
-			"endpoint": "https://r2.example.com", "bucket": "tamio", "region": "auto", "root": "/sync",
+			"endpoint": "https://r2.example.com", "bucket": "tamigo", "region": "auto", "root": "/sync",
 			"access_key_id": "AKIA_TEST", "secret_access_key": "SECRET_S3_VALUE",
 		},
 		backup.SchemeWebDAV: {
-			"endpoint": "https://dav.jianguoyun.com/dav", "root": "/tamio",
+			"endpoint": "https://dav.jianguoyun.com/dav", "root": "/tamigo",
 			"username": "alice", "password": "SECRET_DAV_VALUE",
 		},
 		backup.SchemeFS: {
-			"root": "/tmp/tamio-backup",
+			"root": "/tmp/tamigo-backup",
 		},
 		backup.SchemeSFTP: {
-			"endpoint": "nas.local:22", "root": "/backups", "username": "tamio",
+			"endpoint": "nas.local:22", "root": "/backups", "username": "tamigo",
 			"password": "SECRET_SFTP_PASSWORD",
 		},
 		backup.SchemeOSS: {
-			"endpoint": "https://oss-cn-hangzhou.aliyuncs.com", "bucket": "tamio-oss",
+			"endpoint": "https://oss-cn-hangzhou.aliyuncs.com", "bucket": "tamigo-oss",
 			"access_key_id": "LTAI_TEST", "secret_access_key": "SECRET_OSS_VALUE",
 		},
 		backup.SchemeCOS: {
-			"endpoint": "https://tamio-1250000000.cos.ap-shanghai.myqcloud.com", "bucket": "tamio-1250000000",
+			"endpoint": "https://tamigo-1250000000.cos.ap-shanghai.myqcloud.com", "bucket": "tamigo-1250000000",
 			"access_key_id": "AKID_TEST", "secret_access_key": "SECRET_COS_VALUE",
 		},
 		backup.SchemeB2: {
-			"bucket": "tamio-b2", "bucket_id": "bid123",
+			"bucket": "tamigo-b2", "bucket_id": "bid123",
 			"access_key_id": "004_TEST", "secret_access_key": "SECRET_B2_VALUE",
 		},
 		backup.SchemeGDrive: {
-			"root": "/Tamio", "client_id": "cid", "client_secret": "SECRET_GDRIVE", "refresh_token": "SECRET_GDRIVE_RT",
+			"root": "/Tamigo", "client_id": "cid", "client_secret": "SECRET_GDRIVE", "refresh_token": "SECRET_GDRIVE_RT",
 		},
 		backup.SchemeDropbox: {
-			"root": "/Tamio", "client_id": "cid", "client_secret": "SECRET_DBX", "refresh_token": "SECRET_DBX_RT",
+			"root": "/Tamigo", "client_id": "cid", "client_secret": "SECRET_DBX", "refresh_token": "SECRET_DBX_RT",
 		},
 		backup.SchemeOneDrive: {
-			"root": "/Tamio", "client_id": "cid", "client_secret": "SECRET_OD", "refresh_token": "SECRET_OD_RT",
+			"root": "/Tamigo", "client_id": "cid", "client_secret": "SECRET_OD", "refresh_token": "SECRET_OD_RT",
 		},
 	}
 
 	for _, desc := range backup.SupportedSchemes() {
+		if !theme.HasIcon(SchemeIcon(desc.Scheme)) {
+			t.Fatalf("SchemeIcon(%s) = %q is not a vendored Lucide icon", desc.Scheme, SchemeIcon(desc.Scheme))
+		}
 		fields := SchemeFields(desc.Scheme)
 		if len(fields) == 0 {
 			t.Fatalf("SchemeFields(%s) returned empty slice", desc.Scheme)
@@ -131,7 +169,7 @@ func TestSchemeFieldsAndSecretSeparationAllTenBackends(t *testing.T) {
 		if prof.RetentionCount != 12 {
 			t.Fatalf("scheme %s retention = %d, want 12", desc.Scheme, prof.RetentionCount)
 		}
-		// Must build valid OpenDAL operator config with BuildOperatorConfig
+		// Must build valid OpenDAL operator config with BuildOperatorConfig.
 		gotScheme, opts, err := backup.BuildOperatorConfig(prof, sec)
 		if err != nil {
 			t.Fatalf("BuildOperatorConfig(%s): %v", desc.Scheme, err)
@@ -139,13 +177,19 @@ func TestSchemeFieldsAndSecretSeparationAllTenBackends(t *testing.T) {
 		if gotScheme != string(desc.Scheme) || len(opts) == 0 {
 			t.Fatalf("unexpected BuildOperatorConfig(%s): %q %v", desc.Scheme, gotScheme, opts)
 		}
-		// ProfileToNonSecretValues must NEVER contain any secret keys or values
+		// ProfileToNonSecretValues must NEVER contain any secret keys or values.
 		nonSec := ProfileToNonSecretValues(prof)
 		for k, v := range nonSec {
 			if strings.Contains(v, "SECRET_") {
 				t.Fatalf("scheme %s leaked secret into non-secret field %q: %q", desc.Scheme, k, v)
 			}
 		}
+	}
+
+	// Verify tamigo-mcp branding in MCP client config JSON.
+	snippet := MCPClientConfigJSON("/tmp/tamigo.sock")
+	if !strings.Contains(snippet, `"tamigo"`) || !strings.Contains(snippet, `"tamigo-mcp"`) || !strings.Contains(snippet, `"TAMIGO_MCP_ENDPOINT"`) {
+		t.Fatalf("MCPClientConfigJSON missing Tamigo branding: %s", snippet)
 	}
 }
 
@@ -159,7 +203,7 @@ func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
 		Name:        "Cloudflare R2 Primary",
 		Scheme:      string(backup.SchemeS3),
 		Endpoint:    "https://acct.r2.cloudflarestorage.com",
-		Bucket:      "tamio-vault",
+		Bucket:      "tamigo-vault",
 		Region:      "auto",
 		AccessKeyID: "R2_ACCESS_ID",
 		AutoSync:    true,
@@ -176,7 +220,9 @@ func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
 			Page(app)
 		})
 	}
-	tt := ui.NewTester(view, 1100, 900)
+	tt := ui.NewTesterWith(view, 1280, 900, ui.TesterOptions{Dark: true})
+	defer tt.Close()
+	tt.SetScale(2)
 	tt.Frame()
 
 	texts := tt.Texts()
@@ -190,7 +236,9 @@ func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: secret value appeared in rendered UI tree!")
 	}
 
-	// Open Edit wizard and verify saved secret STILL never appears in rendered UI
+	assertRetinaPNG(t, tt, 2560, 1800)
+
+	// Open Edit wizard and verify saved secret STILL never appears in rendered UI.
 	if err := tt.Click("Edit"); err != nil {
 		t.Fatalf("Click(Edit): %v", err)
 	}
@@ -204,7 +252,7 @@ func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: secret value leaked into edit wizard UI tree!")
 	}
 
-	// Switch across schemes and verify scheme-specific labels render dynamically
+	// Switch across all 10 OpenDAL schemes and verify scheme-specific labels render dynamically.
 	schemeChecks := []struct {
 		btn  string
 		want string
@@ -237,7 +285,7 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 	mem := backup.NewMemStore()
 	app := newTestApp(t, mem)
 
-	// Add a machine so Sync Now actually encrypts & uploads real data
+	// Add a machine so Sync Now actually encrypts & uploads real data.
 	m := domain.Machine{
 		ID:            uuid.New(),
 		Name:          "tokyo-prod-01",
@@ -252,7 +300,7 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 		ID:          uuid.New(),
 		Name:        "MemStore S3",
 		Scheme:      string(backup.SchemeS3),
-		Bucket:      "tamio-test",
+		Bucket:      "tamigo-test",
 		Region:      "us-east-1",
 		AccessKeyID: "AKIA_MEM",
 		AutoSync:    true,
@@ -269,10 +317,12 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 			Page(app)
 		})
 	}
-	tt := ui.NewTester(view, 1100, 2200)
+	tt := ui.NewTester(view, 1280, 2200)
+	defer tt.Close()
+	tt.SetScale(2)
 	tt.Frame()
 
-	// Generate & save E2EE passphrase via UI buttons
+	// Generate & save E2EE passphrase via UI buttons.
 	if err := tt.Click("Generate 6×4 Passphrase"); err != nil {
 		t.Fatalf("Click(Generate): %v", err)
 	}
@@ -285,7 +335,7 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 		t.Fatal("expected sync passphrase to be saved")
 	}
 
-	// Open Edit and click Test Connection
+	// Open Edit and click Test Connection.
 	if err := tt.Click("Edit"); err != nil {
 		t.Fatalf("Click(Edit): %v", err)
 	}
@@ -298,7 +348,7 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 		t.Fatalf("expected Connected successfully message, got %v", tt.Texts())
 	}
 
-	// Trigger Sync Now via UI button and confirm encrypted blobs written to MemStore
+	// Trigger Sync Now via UI button and confirm encrypted blobs written to MemStore.
 	if err := tt.Click("Sync Now"); err != nil {
 		t.Fatalf("Click(Sync Now): %v", err)
 	}
@@ -314,17 +364,17 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 		t.Fatalf("expected repo.json + snapshot + head in MemStore, got %d objects", len(objs))
 	}
 
-	// Toggle all 7 SyncKind toggles via UI and confirm Preferences updates
-	toggleLabels := []string{
-		"[x] Servers",
-		"[x] Identities",
-		"[x] Snippets",
-		"[x] Port Forwards",
-		"[x] Known Hosts",
-		"[x] Settings",
-		"[x] Activity",
+	// Toggle all 7 SyncKind SwitchRows via UI and confirm Preferences updates.
+	switchLabels := []string{
+		"Sync Servers",
+		"Sync Identities",
+		"Sync Snippets",
+		"Sync Port Forwards",
+		"Sync Known Hosts",
+		"Sync Settings",
+		"Sync Activity",
 	}
-	for _, lbl := range toggleLabels {
+	for _, lbl := range switchLabels {
 		if err := tt.Click(lbl); err != nil {
 			t.Fatalf("Click(%q): %v", lbl, err)
 		}
@@ -335,13 +385,14 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 		t.Fatalf("expected all 7 sync kinds toggled off, got %+v", kinds)
 	}
 
+	assertRetinaPNG(t, tt, 2560, 4400)
 	assertNoReactiveBugs(t, tt)
 }
 
 func TestLegacyTamioV2ImportFlow(t *testing.T) {
 	app := newTestApp(t, backup.NewMemStore())
 
-	// Build a genuine legacy Tamio v2 encrypted envelope containing 1 machine
+	// Build a genuine legacy Tamio v2 encrypted envelope containing 1 machine.
 	const legacyPass = "abcd-efgh-jkmn-pqrs-tuvw-2345"
 	machineID := uuid.New()
 	appleEpoch := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -381,7 +432,12 @@ func TestLegacyTamioV2ImportFlow(t *testing.T) {
 		})
 	}
 	tt := ui.NewTester(view, 1000, 700)
+	defer tt.Close()
 	tt.Frame()
+
+	if !hasTextContaining(tt.Texts(), "Tamio v2") {
+		t.Fatalf("legacy importer must retain accurate 'Tamio v2' label, got %v", tt.Texts())
+	}
 
 	if err := tt.Click("Import Legacy v2 Backup"); err != nil {
 		t.Fatalf("Click(Import Legacy v2 Backup): %v", err)
@@ -410,7 +466,7 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = vault.Close() })
 
-	// Seed a persisted KnownHost, MCP Always Approval, and AgentActivity BEFORE NewAppState
+	// Seed a persisted KnownHost, MCP Always Approval, and AgentActivity BEFORE NewAppState.
 	hk := domain.HostKey{
 		Type: "ssh-ed25519",
 		Key:  []byte("test-ed25519-key-material"),
@@ -452,10 +508,11 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 			Page(app)
 		})
 	}
-	tt := ui.NewTester(view, 1100, 1400)
+	tt := ui.NewTesterWith(view, 1280, 1400, ui.TesterOptions{Dark: true})
+	defer tt.Close()
 	tt.Frame()
 
-	// 1. SSH & Known Hosts -> Forget
+	// 1. SSH & Known Hosts -> Forget.
 	if err := tt.Click("SSH & Known Hosts"); err != nil {
 		t.Fatalf("Click(SSH & Known Hosts): %v", err)
 	}
@@ -471,13 +528,17 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 		t.Fatalf("expected known host removed, still have %d", len(app.KnownHosts.Peek()))
 	}
 
-	// 2. MCP & Approvals -> Revoke & Clear Activity
+	// 2. MCP & Approvals -> verify tamigo-mcp snippet, Revoke & Clear Activity.
 	if err := tt.Click("MCP & Approvals"); err != nil {
 		t.Fatalf("Click(MCP & Approvals): %v", err)
 	}
 	tt.Frame()
-	if !hasTextContaining(tt.Texts(), "claude-desktop") || !hasTextContaining(tt.Texts(), "Checked disk space") {
-		t.Fatalf("expected approval & activity in MCP tab, got %v", tt.Texts())
+	mcpTexts := tt.Texts()
+	if !hasTextContaining(mcpTexts, "claude-desktop") || !hasTextContaining(mcpTexts, "Checked disk space") {
+		t.Fatalf("expected approval & activity in MCP tab, got %v", mcpTexts)
+	}
+	if !hasTextContaining(mcpTexts, "tamigo-mcp") {
+		t.Fatalf("expected tamigo-mcp snippet on MCP tab, got %v", mcpTexts)
 	}
 	if err := tt.Click("Revoke"); err != nil {
 		t.Fatalf("Click(Revoke): %v", err)
@@ -494,11 +555,18 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 		t.Fatalf("expected activities cleared, still have %d", len(app.Activities.Peek()))
 	}
 
-	// 3. Appearance -> Live EN <-> zh-CN switching
+	// 3. Appearance -> Theme Segmented + Live EN <-> zh-CN switching.
 	if err := tt.Click("Appearance"); err != nil {
 		t.Fatalf("Click(Appearance): %v", err)
 	}
 	tt.Frame()
+	if err := tt.Click("Dark"); err != nil {
+		t.Fatalf("Click(Dark): %v", err)
+	}
+	tt.Frame()
+	if app.Preferences.Peek().Appearance != domain.AppearanceDark {
+		t.Fatalf("Appearance = %q, want dark", app.Preferences.Peek().Appearance)
+	}
 	if err := tt.Click("简体中文"); err != nil {
 		t.Fatalf("Click(简体中文): %v", err)
 	}
@@ -508,7 +576,7 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 	}
 	zhTexts := tt.Texts()
 	if !slices.Contains(zhTexts, "OpenDAL 加密备份") || !slices.Contains(zhTexts, "外观与语言") {
-		t.Fatalf("expected Chinese tab labels after switch, got %v", zhTexts)
+		t.Fatalf("expected Chinese category labels after switch, got %v", zhTexts)
 	}
 
 	if err := tt.Click("English"); err != nil {
@@ -519,13 +587,52 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 		t.Fatalf("Locale = %q, want en", app.Locale.Peek())
 	}
 
-	// 4. About tab renders cleanly
+	// 4. About Tamigo tab renders cleanly with Tamigo branding & Apache OpenDAL attribution.
 	if err := tt.Click("About"); err != nil {
 		t.Fatalf("Click(About): %v", err)
 	}
 	tt.Frame()
-	if !hasTextContaining(tt.Texts(), "Apache OpenDAL") {
-		t.Fatalf("expected Apache OpenDAL attribution on About tab, got %v", tt.Texts())
+	aboutTexts := tt.Texts()
+	if !hasTextContaining(aboutTexts, "Tamigo") || !hasTextContaining(aboutTexts, "Apache OpenDAL") {
+		t.Fatalf("expected Tamigo & Apache OpenDAL attribution on About tab, got %v", aboutTexts)
+	}
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsMobileCompactNavigation(t *testing.T) {
+	app := newTestApp(t, backup.NewMemStore())
+
+	view := func() {
+		ui.Themed(theme.Light()).Children(func() {
+			Page(app)
+		})
+	}
+	tt := ui.NewTester(view, 390, 844)
+	defer tt.Close()
+	tt.SetScale(2)
+	tt.Frame()
+
+	// Grouped category list renders all 5 categories.
+	if !slices.Contains(tt.Texts(), "OpenDAL Backup") || !slices.Contains(tt.Texts(), "About") {
+		t.Fatalf("mobile settings missing category list: %v", tt.Texts())
+	}
+	assertRetinaPNG(t, tt, 780, 1688)
+
+	// Tapping About pushes detail page with Settings back button.
+	if err := tt.Click("About"); err != nil {
+		t.Fatalf("mobile Click(About): %v", err)
+	}
+	tt.Frame()
+	if !hasTextContaining(tt.Texts(), "Apache OpenDAL") || !slices.Contains(tt.Texts(), "Settings") {
+		t.Fatalf("mobile pushed About page missing content/back button: %v", tt.Texts())
+	}
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatalf("mobile Click(Settings back): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "OpenDAL Backup") {
+		t.Fatalf("expected category list after tapping Back on mobile: %v", tt.Texts())
 	}
 
 	assertNoReactiveBugs(t, tt)

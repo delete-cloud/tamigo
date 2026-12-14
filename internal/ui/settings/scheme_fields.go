@@ -10,6 +10,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/google/uuid"
 )
 
@@ -44,6 +45,26 @@ func (f FieldSpec) Help(loc i18n.Locale) string {
 	return f.HelpEN
 }
 
+// SchemeIcon returns the Lucide provider icon for an Apache OpenDAL backup scheme.
+func SchemeIcon(scheme backup.Scheme) theme.IconName {
+	switch scheme {
+	case backup.SchemeS3:
+		return theme.IconCloud
+	case backup.SchemeWebDAV:
+		return theme.IconGlobe
+	case backup.SchemeFS:
+		return theme.IconFolder
+	case backup.SchemeSFTP:
+		return theme.IconServer
+	case backup.SchemeOSS, backup.SchemeCOS, backup.SchemeB2:
+		return theme.IconDatabase
+	case backup.SchemeGDrive, backup.SchemeDropbox, backup.SchemeOneDrive:
+		return theme.IconCloudUpload
+	default:
+		return theme.IconHardDrive
+	}
+}
+
 // SchemeFields returns the ordered non-secret and write-only secret fields for
 // any of the 10 supported Apache OpenDAL backup schemes.
 func SchemeFields(scheme backup.Scheme) []FieldSpec {
@@ -51,72 +72,72 @@ func SchemeFields(scheme backup.Scheme) []FieldSpec {
 	case backup.SchemeS3:
 		return []FieldSpec{
 			{Key: "endpoint", LabelEN: "Endpoint URL", LabelZH: "端点 URL", Placeholder: "https://s3.us-east-1.amazonaws.com or R2/MinIO URL", HelpEN: "Leave default for AWS S3, or set custom URL for R2 / MinIO / B2-S3 / Wasabi.", HelpZH: "AWS S3 可填区域端点，R2 / MinIO / B2-S3 / Wasabi 填写自定义端点。"},
-			{Key: "bucket", LabelEN: "Bucket", LabelZH: "存储桶 (Bucket)", Placeholder: "tamio-backups", Required: true},
+			{Key: "bucket", LabelEN: "Bucket", LabelZH: "存储桶 (Bucket)", Placeholder: "tamigo-backups", Required: true},
 			{Key: "region", LabelEN: "Region", LabelZH: "区域 (Region)", Placeholder: "us-east-1 (or auto for R2)"},
-			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamio"},
+			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamigo"},
 			{Key: "access_key_id", LabelEN: "Access Key ID", LabelZH: "Access Key ID", Placeholder: "AKIA...", Required: true},
 			{Key: "secret_access_key", LabelEN: "Secret Access Key", LabelZH: "Secret Access Key", Placeholder: "Write-only secret", Secret: true, Required: true},
 		}
 	case backup.SchemeWebDAV:
 		return []FieldSpec{
 			{Key: "endpoint", LabelEN: "WebDAV Endpoint URL", LabelZH: "WebDAV 端点 URL", Placeholder: "https://dav.jianguoyun.com/dav/ or Nextcloud URL", Required: true},
-			{Key: "root", LabelEN: "Remote Folder", LabelZH: "远程目录", Placeholder: "/tamio"},
+			{Key: "root", LabelEN: "Remote Folder", LabelZH: "远程目录", Placeholder: "/tamigo"},
 			{Key: "username", LabelEN: "Username", LabelZH: "用户名", Placeholder: "alice@example.com"},
 			{Key: "password", LabelEN: "App Password", LabelZH: "应用专用密码", Placeholder: "Write-only password", Secret: true},
 		}
 	case backup.SchemeFS:
 		return []FieldSpec{
-			{Key: "root", LabelEN: "Local / iCloud Drive Folder", LabelZH: "本地 / iCloud 云盘目录", Placeholder: "/Users/you/Library/Mobile Documents/com~apple~CloudDocs/Tamio", Required: true, HelpEN: "Supports local directories, NAS mounts, Syncthing folders, and iCloud Drive.", HelpZH: "支持本地目录、NAS 挂载、Syncthing 同步目录及 iCloud Drive 文件夹。"},
+			{Key: "root", LabelEN: "Local / iCloud Drive Folder", LabelZH: "本地 / iCloud 云盘目录", Placeholder: "/Users/you/Library/Mobile Documents/com~apple~CloudDocs/Tamigo", Required: true, HelpEN: "Supports local directories, NAS mounts, Syncthing folders, and iCloud Drive.", HelpZH: "支持本地目录、NAS 挂载、Syncthing 同步目录及 iCloud Drive 文件夹。"},
 		}
 	case backup.SchemeSFTP:
 		return []FieldSpec{
 			{Key: "endpoint", LabelEN: "Host:Port", LabelZH: "主机:端口", Placeholder: "backup.example.com:22", Required: true},
-			{Key: "root", LabelEN: "Remote Root Path", LabelZH: "远程根目录", Placeholder: "/backups/tamio"},
-			{Key: "username", LabelEN: "SSH Username", LabelZH: "SSH 用户名", Placeholder: "tamio", Required: true},
+			{Key: "root", LabelEN: "Remote Root Path", LabelZH: "远程根目录", Placeholder: "/backups/tamigo"},
+			{Key: "username", LabelEN: "SSH Username", LabelZH: "SSH 用户名", Placeholder: "tamigo", Required: true},
 			{Key: "password", LabelEN: "Password (Optional if Key set)", LabelZH: "密码（如使用私钥可留空）", Placeholder: "Write-only password", Secret: true},
 			{Key: "private_key", LabelEN: "SSH Private Key (PEM)", LabelZH: "SSH 私钥 (PEM)", Placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----", Secret: true, Multiline: true},
 		}
 	case backup.SchemeOSS:
 		return []FieldSpec{
 			{Key: "endpoint", LabelEN: "OSS Endpoint", LabelZH: "OSS 端点", Placeholder: "https://oss-cn-hangzhou.aliyuncs.com", Required: true},
-			{Key: "bucket", LabelEN: "Bucket", LabelZH: "存储桶 (Bucket)", Placeholder: "tamio-oss", Required: true},
-			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamio"},
+			{Key: "bucket", LabelEN: "Bucket", LabelZH: "存储桶 (Bucket)", Placeholder: "tamigo-oss", Required: true},
+			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamigo"},
 			{Key: "access_key_id", LabelEN: "AccessKey ID", LabelZH: "AccessKey ID", Placeholder: "LTAI...", Required: true},
 			{Key: "secret_access_key", LabelEN: "AccessKey Secret", LabelZH: "AccessKey Secret", Placeholder: "Write-only secret", Secret: true, Required: true},
 		}
 	case backup.SchemeCOS:
 		return []FieldSpec{
-			{Key: "endpoint", LabelEN: "COS Endpoint", LabelZH: "COS 端点", Placeholder: "https://tamio-1250000000.cos.ap-shanghai.myqcloud.com", Required: true},
-			{Key: "bucket", LabelEN: "Bucket", LabelZH: "存储桶 (Bucket)", Placeholder: "tamio-1250000000", Required: true},
-			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamio"},
+			{Key: "endpoint", LabelEN: "COS Endpoint", LabelZH: "COS 端点", Placeholder: "https://tamigo-1250000000.cos.ap-shanghai.myqcloud.com", Required: true},
+			{Key: "bucket", LabelEN: "Bucket", LabelZH: "存储桶 (Bucket)", Placeholder: "tamigo-1250000000", Required: true},
+			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamigo"},
 			{Key: "access_key_id", LabelEN: "SecretId", LabelZH: "SecretId", Placeholder: "AKID...", Required: true},
 			{Key: "secret_access_key", LabelEN: "SecretKey", LabelZH: "SecretKey", Placeholder: "Write-only secret", Secret: true, Required: true},
 		}
 	case backup.SchemeB2:
 		return []FieldSpec{
-			{Key: "bucket", LabelEN: "Bucket Name", LabelZH: "存储桶名称", Placeholder: "tamio-b2", Required: true},
+			{Key: "bucket", LabelEN: "Bucket Name", LabelZH: "存储桶名称", Placeholder: "tamigo-b2", Required: true},
 			{Key: "bucket_id", LabelEN: "Bucket ID", LabelZH: "存储桶 ID (bucket_id)", Placeholder: "4a48fe8875c6214145260818", Required: true},
-			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamio"},
+			{Key: "root", LabelEN: "Root Prefix", LabelZH: "根目录前缀", Placeholder: "/tamigo"},
 			{Key: "access_key_id", LabelEN: "Application Key ID", LabelZH: "Application Key ID", Placeholder: "004...", Required: true},
 			{Key: "secret_access_key", LabelEN: "Application Key", LabelZH: "Application Key", Placeholder: "Write-only secret", Secret: true, Required: true},
 		}
 	case backup.SchemeGDrive:
 		return []FieldSpec{
-			{Key: "root", LabelEN: "Drive Folder Path", LabelZH: "云盘目录路径", Placeholder: "/Tamio"},
+			{Key: "root", LabelEN: "Drive Folder Path", LabelZH: "云盘目录路径", Placeholder: "/Tamigo"},
 			{Key: "client_id", LabelEN: "OAuth2 Client ID", LabelZH: "OAuth2 Client ID", Placeholder: "xxxx.apps.googleusercontent.com"},
 			{Key: "client_secret", LabelEN: "OAuth2 Client Secret", LabelZH: "OAuth2 Client Secret", Placeholder: "Write-only OAuth secret", Secret: true},
 			{Key: "refresh_token", LabelEN: "OAuth2 Refresh Token", LabelZH: "OAuth2 Refresh Token", Placeholder: "Write-only refresh token", Secret: true, Required: true},
 		}
 	case backup.SchemeDropbox:
 		return []FieldSpec{
-			{Key: "root", LabelEN: "Dropbox Path", LabelZH: "Dropbox 目录路径", Placeholder: "/Tamio"},
+			{Key: "root", LabelEN: "Dropbox Path", LabelZH: "Dropbox 目录路径", Placeholder: "/Tamigo"},
 			{Key: "client_id", LabelEN: "App Key (Client ID)", LabelZH: "App Key (Client ID)", Placeholder: "Dropbox app key", Required: true},
 			{Key: "client_secret", LabelEN: "App Secret (Client Secret)", LabelZH: "App Secret (Client Secret)", Placeholder: "Write-only app secret", Secret: true, Required: true},
 			{Key: "refresh_token", LabelEN: "OAuth2 Refresh Token", LabelZH: "OAuth2 Refresh Token", Placeholder: "Write-only refresh token", Secret: true, Required: true},
 		}
 	case backup.SchemeOneDrive:
 		return []FieldSpec{
-			{Key: "root", LabelEN: "OneDrive Folder Path", LabelZH: "OneDrive 目录路径", Placeholder: "/Tamio"},
+			{Key: "root", LabelEN: "OneDrive Folder Path", LabelZH: "OneDrive 目录路径", Placeholder: "/Tamigo"},
 			{Key: "client_id", LabelEN: "OAuth2 Client ID", LabelZH: "OAuth2 Client ID", Placeholder: "Azure app client ID"},
 			{Key: "client_secret", LabelEN: "OAuth2 Client Secret", LabelZH: "OAuth2 Client Secret", Placeholder: "Write-only client secret", Secret: true},
 			{Key: "refresh_token", LabelEN: "OAuth2 Refresh Token", LabelZH: "OAuth2 Refresh Token", Placeholder: "Write-only refresh token", Secret: true, Required: true},
@@ -242,19 +263,19 @@ func BuildProfileAndSecret(
 }
 
 // MCPClientConfigJSON builds a copy-ready Claude Desktop / Cursor MCP JSON snippet
-// invoking the cross-platform tamio-mcp stdio relay.
+// invoking the cross-platform tamigo-mcp stdio relay.
 func MCPClientConfigJSON(endpoint string) string {
 	serverCfg := map[string]any{
-		"command": "tamio-mcp",
+		"command": "tamigo-mcp",
 	}
 	if strings.TrimSpace(endpoint) != "" {
 		serverCfg["env"] = map[string]string{
-			"TAMIO_MCP_ENDPOINT": strings.TrimSpace(endpoint),
+			"TAMIGO_MCP_ENDPOINT": strings.TrimSpace(endpoint),
 		}
 	}
 	doc := map[string]any{
 		"mcpServers": map[string]any{
-			"tamio": serverCfg,
+			"tamigo": serverCfg,
 		},
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
@@ -269,6 +290,21 @@ func tr(app *state.AppState, en, zh string) string {
 		return zh
 	}
 	return en
+}
+
+func trLoc(loc i18n.Locale, en, zh string) string {
+	if loc == i18n.LocaleZHCN {
+		return zh
+	}
+	return en
+}
+
+func tLoc(app *state.AppState, loc i18n.Locale, key i18n.Key) string {
+	val, err := app.Catalog().Lookup(loc, key)
+	if err != nil {
+		panic(err.Error())
+	}
+	return val
 }
 
 func trNow(app *state.AppState, en, zh string) string {

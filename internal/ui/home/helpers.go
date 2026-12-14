@@ -5,75 +5,29 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/monitor"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 )
 
 // CountryFlag extracts a flag emoji from a Tamio-style server label (e.g. "JP Tokyo",
 // "us-sjc-1", "SG-EDGE-1", "KR ICN ORACLE"), returning "" if no country code matches.
 func CountryFlag(label string) string {
-	trimmed := strings.TrimSpace(label)
-	if trimmed == "" {
-		return ""
-	}
-	// Split on non-letter boundaries and check the leading token first (then second token).
-	tokens := strings.FieldsFunc(trimmed, func(r rune) bool {
-		return !unicode.IsLetter(r)
-	})
-	if len(tokens) == 0 {
-		return ""
-	}
-	limit := min(2, len(tokens))
-	for _, tok := range tokens[:limit] {
-		code := strings.ToUpper(tok)
-		if code == "UK" {
-			code = "GB"
-		}
-		if flag, ok := knownCountryFlags[code]; ok {
-			return flag
-		}
-	}
-	return ""
+	return theme.Flag(label)
 }
 
-var knownCountryFlags = map[string]string{
-	"AU": "🇦🇺",
-	"BR": "🇧🇷",
-	"CA": "🇨🇦",
-	"CH": "🇨🇭",
-	"CN": "🇨🇳",
-	"DE": "🇩🇪",
-	"ES": "🇪🇸",
-	"FI": "🇫🇮",
-	"FR": "🇫🇷",
-	"GB": "🇬🇧",
-	"HK": "🇭🇰",
-	"ID": "🇮🇩",
-	"IE": "🇮🇪",
-	"IN": "🇮🇳",
-	"IT": "🇮🇹",
-	"JP": "🇯🇵",
-	"KR": "🇰🇷",
-	"MY": "🇲🇾",
-	"NL": "🇳🇱",
-	"NO": "🇳🇴",
-	"NZ": "🇳🇿",
-	"PL": "🇵🇱",
-	"SE": "🇸🇪",
-	"SG": "🇸🇬",
-	"TW": "🇹🇼",
-	"US": "🇺🇸",
-	"VN": "🇻🇳",
+// MachineBaseName returns the display name for a Machine without a flag prefix.
+func MachineBaseName(m domain.Machine) string {
+	if label := strings.TrimSpace(m.Name); label != "" {
+		return label
+	}
+	return strings.TrimSpace(m.RemoteAddress)
 }
 
 // MachineDisplayTitle returns the flag-prefixed display label for a Machine.
 func MachineDisplayTitle(m domain.Machine) string {
-	label := strings.TrimSpace(m.Name)
-	if label == "" {
-		label = m.RemoteAddress
-	}
+	label := MachineBaseName(m)
 	if flag := CountryFlag(label); flag != "" {
 		return flag + " " + label
 	}
@@ -108,6 +62,8 @@ func FormatOSBadge(releaseName string) string {
 		return compactRelease(name, "CentOS")
 	case strings.Contains(lower, "nixos"):
 		return "NixOS"
+	case strings.Contains(lower, "freebsd"):
+		return compactRelease(name, "FreeBSD")
 	default:
 		if len(name) > 22 {
 			return name[:22]
@@ -127,8 +83,8 @@ func compactRelease(raw, prefix string) string {
 	return prefix
 }
 
-// FormatUptime formats seconds into a concise uptime string such as "up 41d 5h" or "up 3h 12m".
-func FormatUptime(sec float64) string {
+// FormatDuration formats seconds into a compact duration like "41d 5h" or "3h 12m".
+func FormatDuration(sec float64) string {
 	if sec <= 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
 		return "—"
 	}
@@ -138,18 +94,27 @@ func FormatUptime(sec float64) string {
 	mins := totalMin % 60
 	switch {
 	case days > 0:
-		return fmt.Sprintf("up %dd %dh", days, hours)
+		return fmt.Sprintf("%dd %dh", days, hours)
 	case hours > 0:
-		return fmt.Sprintf("up %dh %dm", hours, mins)
+		return fmt.Sprintf("%dh %dm", hours, mins)
 	default:
-		return fmt.Sprintf("up %dm", mins)
+		return fmt.Sprintf("%dm", mins)
 	}
 }
 
-// FormatBytes formats a byte count into human-readable binary units.
-func FormatBytes(b float64) string {
+// FormatUptime formats seconds into a concise uptime string such as "up 41d 5h" or "up 3h 12m".
+func FormatUptime(sec float64) string {
+	d := FormatDuration(sec)
+	if d == "—" {
+		return d
+	}
+	return "up " + d
+}
+
+// FormatBytesParts splits a byte count into numeric string and binary unit ("1.5", "MB").
+func FormatBytesParts(b float64) (string, string) {
 	if b <= 0 || math.IsNaN(b) || math.IsInf(b, 0) {
-		return "0 B"
+		return "0", "B"
 	}
 	units := []string{"B", "KB", "MB", "GB", "TB"}
 	val := b
@@ -159,9 +124,15 @@ func FormatBytes(b float64) string {
 		idx++
 	}
 	if idx == 0 {
-		return fmt.Sprintf("%.0f %s", val, units[idx])
+		return fmt.Sprintf("%.0f", val), units[idx]
 	}
-	return fmt.Sprintf("%.1f %s", val, units[idx])
+	return fmt.Sprintf("%.1f", val), units[idx]
+}
+
+// FormatBytes formats a byte count into human-readable binary units.
+func FormatBytes(b float64) string {
+	v, u := FormatBytesParts(b)
+	return v + " " + u
 }
 
 // FormatKiB formats a KiB quantity (as reported in MemoryInfo / ProcessInfo) cleanly.
@@ -169,12 +140,54 @@ func FormatKiB(kib float64) string {
 	return FormatBytes(kib * 1024)
 }
 
+// FormatKiBParts splits a KiB quantity into numeric value and unit.
+func FormatKiBParts(kib float64) (string, string) {
+	return FormatBytesParts(kib * 1024)
+}
+
+// FormatRateParts splits bytes/sec into numeric value and rate unit ("1.2", "MB/s").
+func FormatRateParts(bytesPerSec int64) (string, string) {
+	if bytesPerSec <= 0 {
+		return "0", "B/s"
+	}
+	v, u := FormatBytesParts(float64(bytesPerSec))
+	return v, u + "/s"
+}
+
 // FormatRate formats bytes per second cleanly.
 func FormatRate(bytesPerSec int64) string {
-	if bytesPerSec <= 0 {
-		return "0 B/s"
+	v, u := FormatRateParts(bytesPerSec)
+	return v + " " + u
+}
+
+// FormatCompactCount formats integer counters like Tamio's TCP facts ("1.2K", "3.4M").
+func FormatCompactCount(v int64) string {
+	f := float64(v)
+	switch {
+	case f >= 1_000_000:
+		return fmt.Sprintf("%.1fM", f/1_000_000)
+	case f >= 1_000:
+		return fmt.Sprintf("%.1fK", f/1_000)
+	default:
+		return fmt.Sprintf("%d", v)
 	}
-	return FormatBytes(float64(bytesPerSec)) + "/s"
+}
+
+// MemoryCacheKiB returns the cache + buffer memory in KiB.
+func MemoryCacheKiB(m domain.MemoryInfo) float64 {
+	c := m.MemBuffers + m.MemCached
+	if c < 0 {
+		return 0
+	}
+	return c
+}
+
+// MemoryCacheFraction returns the cache + buffer fraction of total RAM in [0, 1].
+func MemoryCacheFraction(m domain.MemoryInfo) float64 {
+	if m.MemTotal <= 0 {
+		return 0
+	}
+	return MemoryCacheKiB(m) / m.MemTotal
 }
 
 // PrimaryMount picks the root mount ("/") if present, otherwise the fullest non-system mount.
@@ -214,6 +227,18 @@ func IsVirtualInterface(dev string) bool {
 		}
 	}
 	return false
+}
+
+// SplitInterfaces separates network interfaces into physical and virtual slices.
+func SplitInterfaces(net domain.NetworkInfo) (physical, virtual []domain.NetworkInterface) {
+	for _, iface := range net.Interfaces {
+		if IsVirtualInterface(iface.Device) {
+			virtual = append(virtual, iface)
+		} else {
+			physical = append(physical, iface)
+		}
+	}
+	return physical, virtual
 }
 
 // AggregateNetwork sums Rx/Tx rates and cumulative totals across physical interfaces
@@ -271,4 +296,43 @@ func FilterMachines(machines []domain.Machine, groupFilter, query string) []doma
 		out = append(out, m)
 	}
 	return out
+}
+
+// MachineHasCredentials reports whether m can attempt SSH telemetry (either via
+// an associated identity or credential-less auth such as Tailscale SSH).
+func MachineHasCredentials(m domain.Machine) bool {
+	if m.SignsInWithoutCredentials() {
+		return true
+	}
+	_, ok, err := m.AssociatedIdentityID()
+	return err == nil && ok
+}
+
+// FormatEndpointAddress formats user@host[:port] cleanly for muted subtitles.
+func FormatEndpointAddress(m domain.Machine) string {
+	user := m.LoginUsername(nil)
+	port := strings.TrimSpace(m.RemotePort)
+	if port == "" || port == "22" {
+		return fmt.Sprintf("%s@%s", user, m.RemoteAddress)
+	}
+	return fmt.Sprintf("%s@%s:%s", user, m.RemoteAddress, port)
+}
+
+// parsePercentString parses strings like "12.4%" into a [0, 100] float64.
+func parsePercentString(raw string) float64 {
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "%"))
+	if s == "" {
+		return 0
+	}
+	var v float64
+	if _, err := fmt.Sscanf(s, "%f", &v); err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
