@@ -3,6 +3,7 @@ package files
 import (
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
@@ -78,20 +79,52 @@ var (
 	)
 )
 
+var sharedControllers sync.Map // *state.AppState -> *Controller
+
+// Shared returns the memoized SFTP Controller associated with app so the
+// sidebar Sessions section and Files page share live session state across routes.
+func Shared(app *state.AppState) *Controller {
+	if app == nil {
+		return NewController(nil)
+	}
+	if existing, ok := sharedControllers.Load(app); ok {
+		return existing.(*Controller)
+	}
+	created := NewController(app)
+	actual, _ := sharedControllers.LoadOrStore(app, created)
+	return actual.(*Controller)
+}
+
+// CloseShared closes and removes the memoized Controller for app (call on app quit).
+func CloseShared(app *state.AppState) {
+	if app == nil {
+		return
+	}
+	if existing, ok := sharedControllers.LoadAndDelete(app); ok {
+		existing.(*Controller).CloseAll()
+	}
+}
+
 // Page renders Tamio's Dual-Pane SFTP Browser, Transfer Queue Drawer, and Remote Text Editor
 // (exact Wave 2B contract).
 func Page(app *state.AppState) ui.Element {
-	ctrl := NewController(app)
-	return PageWithController(app, ctrl)
+	ctrl := Shared(app)
+	return pageWithController(app, ctrl, false)
 }
 
 // PageWithController renders the Files page bound to an explicit Controller (for headless tests).
 func PageWithController(app *state.AppState, ctrl *Controller) ui.Element {
+	return pageWithController(app, ctrl, true)
+}
+
+func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bool) ui.Element {
 	uiCtx := ui.Current()
 	ctrl.BindUIContext(uiCtx)
-	ui.OnCleanup(func() {
-		ctrl.CloseAll()
-	})
+	if closeOnCleanup {
+		ui.OnCleanup(func() {
+			ctrl.CloseAll()
+		})
+	}
 
 	// Consume SFTP launch requests from Home, Servers, or Terminal (OSC 7 CWD sync).
 	// Dispatch via uiCtx.Post so synchronous signal drains never re-enter AppState.post().

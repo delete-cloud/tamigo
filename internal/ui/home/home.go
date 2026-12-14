@@ -39,6 +39,26 @@ var (
 	)
 )
 
+// MonitorPage renders the full-page live server monitor dashboard for machineID
+// (Phase A contract stub; Phase B ui-home builds the 2-column adaptive MonitorCards grid).
+func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
+	return theme.PageScaffold("", theme.ToolbarSpec{}, true, nil, func() {
+		title := "Server Monitor"
+		if app != nil {
+			for _, m := range app.Machines.Peek() {
+				if m.ID == machineID {
+					title = MachineDisplayTitle(m)
+					break
+				}
+			}
+		}
+		theme.Card(func() {
+			theme.CardHead(title, nil)
+			theme.HelpText("Live telemetry monitor dashboard.", false)
+		})
+	})
+}
+
 // Page renders Tamio's Fleet Home view: search, group filter pills, live server
 // status cards (CPU/MEM/DISK gauges + quick Terminal/SFTP/Inspect actions),
 // and the responsive 4-tab Server Inspector (Overview/Processes/Containers/Activity).

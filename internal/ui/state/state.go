@@ -62,9 +62,12 @@ type AppState struct {
 	BackupProfiles    *ui.Signal[[]domain.BackupProfile]
 	SyncStatus        *ui.Signal[SyncStatusInfo]
 	Locale            *ui.Signal[i18n.Locale]
-	ActiveRoute       *ui.Signal[Route]
-	SelectedMachineID *ui.Signal[*uuid.UUID]
-	MetricsByMachine  *ui.Signal[map[uuid.UUID]*domain.ServerStatusInfo]
+	ActiveRoute            *ui.Signal[Route]
+	SelectedMachineID      *ui.Signal[*uuid.UUID]
+	ActiveSessionMachineID *ui.Signal[*uuid.UUID]
+	OpenMonitorIDs         *ui.Signal[[]uuid.UUID]
+	EditorTarget           *ui.Signal[*EditorRequest]
+	MetricsByMachine       *ui.Signal[map[uuid.UUID]*domain.ServerStatusInfo]
 	PendingApproval   *ui.Signal[*domain.MCPApprovalRequest]
 	Toast             *ui.Signal[*ToastMessage]
 	Locked            *ui.Signal[bool]
@@ -163,9 +166,12 @@ func NewAppState(opts Options) (*AppState, error) {
 		BackupProfiles:    ui.NewSignalFunc([]domain.BackupProfile{}, nil),
 		SyncStatus:        ui.NewSignalFunc(SyncStatusInfo{Status: domain.BackupStatusOff}, nil),
 		Locale:            ui.NewSignal(cat.Locale()),
-		ActiveRoute:       ui.NewSignal(RouteHome),
-		SelectedMachineID: ui.NewSignal[*uuid.UUID](nil),
-		MetricsByMachine:  ui.NewSignalFunc(map[uuid.UUID]*domain.ServerStatusInfo{}, nil),
+		ActiveRoute:            ui.NewSignal(RouteHome),
+		SelectedMachineID:      ui.NewSignal[*uuid.UUID](nil),
+		ActiveSessionMachineID: ui.NewSignal[*uuid.UUID](nil),
+		OpenMonitorIDs:         ui.NewSignalFunc([]uuid.UUID{}, nil),
+		EditorTarget:           ui.NewSignalFunc[*EditorRequest](nil, nil),
+		MetricsByMachine:       ui.NewSignalFunc(map[uuid.UUID]*domain.ServerStatusInfo{}, nil),
 		PendingApproval:   ui.NewSignal[*domain.MCPApprovalRequest](nil),
 		Toast:             ui.NewSignal[*ToastMessage](nil),
 		Locked:            ui.NewSignal(false),
@@ -764,6 +770,8 @@ func (s *AppState) OpenTerminalWithSnippet(machineID uuid.UUID, snippetCode stri
 		cur := append([]TerminalRequest(nil), s.TerminalRequests.Peek()...)
 		cur = append(cur, req)
 		s.TerminalRequests.Set(cur)
+		id := machineID
+		s.ActiveSessionMachineID.Set(&id)
 		s.ActiveRoute.Set(RouteTerminal)
 	})
 }
@@ -796,6 +804,8 @@ func (s *AppState) OpenSFTPAtPath(machineID uuid.UUID, initialPath string) {
 		cur := append([]SFTPRequest(nil), s.SFTPRequests.Peek()...)
 		cur = append(cur, req)
 		s.SFTPRequests.Set(cur)
+		id := machineID
+		s.ActiveSessionMachineID.Set(&id)
 		s.ActiveRoute.Set(RouteFiles)
 	})
 }
@@ -809,6 +819,85 @@ func (s *AppState) ConsumeSFTPRequests() []SFTPRequest {
 	out := append([]SFTPRequest(nil), cur...)
 	s.post(func() { s.SFTPRequests.Set([]SFTPRequest{}) })
 	return out
+}
+
+// OpenMonitorForMachine adds machineID to OpenMonitorIDs (if not already present)
+// and switches to RouteMonitor for that server.
+func (s *AppState) OpenMonitorForMachine(machineID uuid.UUID) {
+	s.post(func() {
+		cur := s.OpenMonitorIDs.Peek()
+		found := false
+		for _, id := range cur {
+			if id == machineID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			next := append(append([]uuid.UUID(nil), cur...), machineID)
+			s.OpenMonitorIDs.Set(next)
+		}
+		id := machineID
+		s.ActiveSessionMachineID.Set(&id)
+		s.ActiveRoute.Set(RouteMonitor)
+	})
+}
+
+// CloseMonitorForMachine removes machineID from OpenMonitorIDs and navigates back
+// to RouteHome if it was the active monitor session.
+func (s *AppState) CloseMonitorForMachine(machineID uuid.UUID) {
+	s.post(func() {
+		cur := s.OpenMonitorIDs.Peek()
+		next := make([]uuid.UUID, 0, len(cur))
+		for _, id := range cur {
+			if id != machineID {
+				next = append(next, id)
+			}
+		}
+		s.OpenMonitorIDs.Set(next)
+		if s.ActiveRoute.Peek() == RouteMonitor {
+			if active := s.ActiveSessionMachineID.Peek(); active != nil && *active == machineID {
+				s.ActiveRoute.Set(RouteHome)
+			}
+		}
+	})
+}
+
+// SetActiveSessionMachine updates ActiveSessionMachineID (nil clears it).
+func (s *AppState) SetActiveSessionMachine(machineID *uuid.UUID) {
+	var cp *uuid.UUID
+	if machineID != nil {
+		v := *machineID
+		cp = &v
+	}
+	s.post(func() { s.ActiveSessionMachineID.Set(cp) })
+}
+
+// SwitchServerTool switches between Terminal, Files, and Monitor for machineID.
+func (s *AppState) SwitchServerTool(machineID uuid.UUID, tool ServerTool) {
+	switch tool {
+	case ToolTerminal:
+		s.OpenTerminalForMachine(machineID)
+	case ToolFiles:
+		s.OpenSFTPForMachine(machineID)
+	case ToolMonitor:
+		s.OpenMonitorForMachine(machineID)
+	}
+}
+
+// OpenServerEditor opens the global Server Editor modal (nil = new server, non-nil = edit).
+func (s *AppState) OpenServerEditor(machineID *uuid.UUID) {
+	var cp *uuid.UUID
+	if machineID != nil {
+		v := *machineID
+		cp = &v
+	}
+	s.post(func() { s.EditorTarget.Set(&EditorRequest{MachineID: cp}) })
+}
+
+// CloseServerEditor closes the global Server Editor modal.
+func (s *AppState) CloseServerEditor() {
+	s.post(func() { s.EditorTarget.Set(nil) })
 }
 
 // --- Preferences & i18n ---

@@ -91,3 +91,36 @@ func labeledField(label string, sig *ui.Signal[string], placeholder string, widt
 		ui.TextInput(sig).Placeholder(placeholder).Style(s.Width(s.Fill))
 	}).Style(s.MinWidth(width), s.Grow(1))
 }
+
+// IdentitiesPage renders the standalone Identities Manage view (Phase A contract stub).
+func IdentitiesPage(app *state.AppState) ui.Element {
+	if app == nil {
+		panic("vault.IdentitiesPage: AppState must not be nil")
+	}
+	ctrl := newIdentitiesController(app)
+	return ui.Column().Style(theme.PageStyle).Children(func() {
+		ctrl.view()
+	})
+}
+
+// SnippetsPage renders the standalone Snippets Manage view (Phase A contract stub).
+func SnippetsPage(app *state.AppState) ui.Element {
+	if app == nil {
+		panic("vault.SnippetsPage: AppState must not be nil")
+	}
+	ctrl := newSnippetsController(app)
+	return ui.Column().Style(theme.PageStyle).Children(func() {
+		ctrl.view()
+	})
+}
+
+// ForwardsPage renders the standalone Port Forward Manage view (Phase A contract stub).
+func ForwardsPage(app *state.AppState) ui.Element {
+	if app == nil {
+		panic("vault.ForwardsPage: AppState must not be nil")
+	}
+	ctrl := newForwardsController(app)
+	return ui.Column().Style(theme.PageStyle).Children(func() {
+		ctrl.view()
+	})
+}

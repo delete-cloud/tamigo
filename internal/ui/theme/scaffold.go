@@ -1,0 +1,225 @@
+package theme
+
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+// ToolbarAction describes a toolbar button (typically the primary "+ New" capsule).
+type ToolbarAction struct {
+	Title   string
+	Icon    IconName
+	Primary bool
+	OnClick func()
+}
+
+// ToolbarSpec configures a page's 52pt unified desktop toolbar band (or compact top actions).
+type ToolbarSpec struct {
+	Leading      func()
+	Center       func()
+	Trailing     func()
+	Primary      *ToolbarAction
+	Search       *ui.Signal[string]
+	SearchPrompt string
+}
+
+// HasToolbar reports whether any slot in spec is populated.
+func (tb ToolbarSpec) HasToolbar() bool {
+	return tb.Leading != nil || tb.Center != nil || tb.Trailing != nil || tb.Primary != nil || tb.Search != nil
+}
+
+// Toolbar renders Tamio's 52pt draggable unified toolbar band at the top of the
+// detail column: leading controls on the left, optional centered server tool
+// switcher, and trailing actions + primary capsule + 200pt search field on the right.
+func Toolbar(spec ToolbarSpec) ui.Element {
+	return ui.Row().DragWindow().Style(
+		s.Width(s.Fill),
+		s.Height(ToolbarBand),
+		s.Shrink(0),
+		s.PaddingX(S4),
+		s.Align(s.Center),
+		s.Gap(S3),
+	).Children(func() {
+		// Left cluster (takes equal flex weight when Center is present so Center stays centered).
+		leftAttrs := []s.Attr{s.Align(s.Center), s.Gap(S2)}
+		if spec.Center != nil {
+			leftAttrs = append(leftAttrs, s.Grow(1), s.MinWidth(0))
+		}
+		ui.Row().Style(leftAttrs...).Children(func() {
+			if spec.Leading != nil {
+				spec.Leading()
+			}
+		})
+
+		if spec.Center != nil {
+			ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Shrink(0)).Children(spec.Center)
+		} else {
+			ui.Spacer()
+		}
+
+		// Right cluster.
+		rightAttrs := []s.Attr{s.Align(s.Center), s.Justify(s.End), s.Gap(S2)}
+		if spec.Center != nil {
+			rightAttrs = append(rightAttrs, s.Grow(1), s.MinWidth(0))
+		}
+		ui.Row().Style(rightAttrs...).Children(func() {
+			if spec.Trailing != nil {
+				spec.Trailing()
+			}
+			if spec.Primary != nil {
+				act := spec.Primary
+				if act.Primary {
+					ToolbarPrimary(act.Title, act.Icon, act.OnClick)
+				} else if act.Icon != "" {
+					IconButton(act.Icon, act.Title, ButtonGhost, ButtonRegular, act.OnClick)
+				} else {
+					Button(act.Title, ButtonSecondary, act.OnClick)
+				}
+			}
+			if spec.Search != nil {
+				prompt := spec.SearchPrompt
+				if prompt == "" {
+					prompt = "Search"
+				}
+				SearchField(spec.Search, prompt, 200)
+			}
+		})
+	})
+}
+
+// PageScaffold renders Tamio's PageScaffold: optional 52pt Toolbar band over a
+// padded content area (padH 24, top 12, bottom 24 on desktop; pad 16 on compact)
+// with an optional 26pt PageTitle, header block, and content separated by 24pt.
+func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content func()) ui.Element {
+	return ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinWidth(0),
+		s.MinHeight(0),
+	).Children(func() {
+		if tb.HasToolbar() {
+			Toolbar(tb)
+		}
+
+		body := func() {
+			compact := func() bool {
+				return IsCompact(ui.Current().Size().Get().Width)
+			}
+			bodyAttrs := []s.Attr{
+				s.Width(s.Fill),
+				s.PaddingX(func() float32 {
+					if compact() {
+						return S4
+					}
+					return S6
+				}),
+				s.PaddingTop(func() float32 {
+					if compact() {
+						return S3
+					}
+					return S3
+				}),
+				s.PaddingBottom(S6),
+			}
+			if !scrolls {
+				bodyAttrs = append(bodyAttrs, s.Grow(1), s.MinHeight(0))
+			}
+			ui.Column().Style(bodyAttrs...).Children(func() {
+				hasHeader := title != "" || header != nil
+				if hasHeader {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(S3)).Children(func() {
+						if title != "" {
+							PageTitle(title, "")
+						}
+						if header != nil {
+							header()
+						}
+					})
+				}
+				if content != nil {
+					contentAttrs := []s.Attr{s.Width(s.Fill)}
+					if hasHeader {
+						contentAttrs = append(contentAttrs, s.PaddingTop(S6))
+					}
+					if !scrolls {
+						contentAttrs = append(contentAttrs, s.Grow(1), s.MinHeight(0))
+					}
+					ui.Column().Style(contentAttrs...).Children(content)
+				}
+			})
+		}
+
+		if scrolls {
+			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(body)
+		} else {
+			body()
+		}
+	})
+}
+
+// Sheet renders Tamio's SheetScaffold (pad 24, 18pt bold title, optional lead, content, footer +20pt).
+func Sheet(title, lead string, content, footer func()) ui.Element {
+	return ui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(S6),
+		s.Background(CSurfaceSolid),
+		s.Radius(RadiusCard),
+		s.BorderWidth(0.5),
+		s.BorderColor(CHairlineSolid),
+		s.Shadow(s.BoxShadow{Y: 16, Blur: 60, Color: black(0.22)}),
+	).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(S1), s.PaddingBottom(S5)).Children(func() {
+			ui.Text(title).Style(FSheetTitle)
+			if lead != "" {
+				ui.Text(lead).Style(SubtitleStyle)
+			}
+		})
+		if content != nil {
+			ui.Column().Style(s.Width(s.Fill)).Children(content)
+		}
+		if footer != nil {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.PaddingTop(S5),
+				s.Align(s.Center),
+				s.Justify(s.End),
+				s.Gap(S2),
+			).Children(footer)
+		}
+	})
+}
+
+// ProgressHUD renders Tamio's modal progress overlay (Page.swift: ProgressHUD).
+func ProgressHUD(text string) ui.Element {
+	if text == "" {
+		text = "Working…"
+	}
+	return ui.ZStack().Style(
+		s.Position(s.Absolute),
+		s.Top(0),
+		s.Right(0),
+		s.Bottom(0),
+		s.Left(0),
+		s.ZIndex(90),
+		s.Background(CScrim),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	).Children(func() {
+		ui.Column().Style(
+			s.MinWidth(200),
+			s.PaddingX(S6),
+			s.PaddingY(S5),
+			s.Gap(S3),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(CSurfaceSolid),
+			s.BorderWidth(0.5),
+			s.BorderColor(CHairlineSolid),
+			s.Radius(RadiusCard),
+			s.Shadow(s.BoxShadow{Y: 8, Blur: 32, Color: black(0.20)}),
+		).Children(func() {
+			ui.Spinner()
+			ui.Text(text).Style(FBody)
+		})
+	})
+}

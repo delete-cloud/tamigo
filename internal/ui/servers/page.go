@@ -137,6 +137,47 @@ var (
 	)
 )
 
+// OpenEditor opens the global Server Editor modal for machineID (nil = New Server).
+func OpenEditor(app *state.AppState, machineID *uuid.UUID) {
+	if app == nil {
+		return
+	}
+	app.OpenServerEditor(machineID)
+}
+
+// EditorHost renders the global Server Editor scrim dialog whenever app.EditorTarget is non-nil
+// (Phase A contract stub; Phase B ui-manage replaces with Tamio's 540pt ServerEditorDialog).
+func EditorHost(app *state.AppState) ui.Element {
+	if app == nil {
+		return ui.Box().Style(s.Size(0, 0))
+	}
+	return ui.Box().Style(s.Width(0), s.Height(0)).Children(func() {
+		ui.Show(func() bool { return app.EditorTarget.Get() != nil }, func() {
+			ui.ZStack().Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Right(0),
+				s.Bottom(0),
+				s.Left(0),
+				s.ZIndex(80),
+				s.Background(theme.CScrim),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).Children(func() {
+				ui.Box().Style(s.Width(theme.EditorWidth)).Children(func() {
+					theme.Sheet("Server Editor", "", func() {
+						ui.Text("Server editor loading…").Style(theme.FBody)
+					}, func() {
+						theme.Button("Close", theme.ButtonSecondary, func() {
+							app.CloseServerEditor()
+						})
+					})
+				})
+			})
+		}, nil)
+	})
+}
+
 // Page renders the Servers directory, editor, and ~/.ssh/config importer.
 func Page(app *state.AppState) ui.Element {
 	if app == nil {

@@ -14,13 +14,37 @@ import (
 type Route string
 
 const (
-	RouteHome     Route = "home"
-	RouteServers  Route = "servers"
-	RouteTerminal Route = "terminal"
-	RouteFiles    Route = "files"
-	RouteVault    Route = "vault"
-	RouteSettings Route = "settings"
+	RouteHome        Route = "home"
+	RouteServers     Route = "servers"
+	RouteIdentities  Route = "identities"
+	RouteSnippets    Route = "snippets"
+	RoutePortForward Route = "port_forward"
+	RouteTerminal    Route = "terminal"
+	RouteFiles       Route = "files"
+	RouteMonitor     Route = "monitor"
+	RouteSettings    Route = "settings"
+	RouteVault       Route = "vault" // legacy alias retained for compatibility
 )
+
+// IsSession reports whether r is a per-server session tool route (Terminal, Files, Monitor).
+func (r Route) IsSession() bool {
+	return r == RouteTerminal || r == RouteFiles || r == RouteMonitor
+}
+
+// ServerTool selects one of the three per-server tools switched from the toolbar.
+type ServerTool string
+
+const (
+	ToolTerminal ServerTool = "terminal"
+	ToolFiles    ServerTool = "files"
+	ToolMonitor  ServerTool = "monitor"
+)
+
+// EditorRequest controls the global server editor modal overlay.
+// A nil *EditorRequest closes the dialog; a non-nil request with MachineID == nil opens "New Server".
+type EditorRequest struct {
+	MachineID *uuid.UUID
+}
 
 var (
 	// ErrNoActiveBackupProfile indicates no backup profile is selected for sync.

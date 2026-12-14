@@ -13,16 +13,22 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 )
 
-// Pages supplies the 6 top-level route builders mounted by Shell.
+// Pages supplies the route builders mounted by Shell.
 type Pages struct {
-	Home     func(*state.AppState) ui.Element
-	Servers  func(*state.AppState) ui.Element
-	Terminal func(*state.AppState) ui.Element
-	Files    func(*state.AppState) ui.Element
-	Vault    func(*state.AppState) ui.Element
-	Settings func(*state.AppState) ui.Element
+	Home        func(*state.AppState) ui.Element
+	Servers     func(*state.AppState) ui.Element
+	Identities  func(*state.AppState) ui.Element
+	Snippets    func(*state.AppState) ui.Element
+	PortForward func(*state.AppState) ui.Element
+	Terminal    func(*state.AppState) ui.Element
+	Files       func(*state.AppState) ui.Element
+	Monitor     func(*state.AppState, uuid.UUID) ui.Element
+	Vault       func(*state.AppState) ui.Element // legacy fallback
+	Settings    func(*state.AppState) ui.Element
+	EditorHost  func(*state.AppState) ui.Element
 }
 
 // LockAuthFunc authenticates an unlock attempt (defaults to AuthenticateLock).
@@ -391,10 +397,34 @@ func renderActivePage(app *state.AppState, pages Pages) {
 			builder = pages.Home
 		case state.RouteServers:
 			builder = pages.Servers
+		case state.RouteIdentities:
+			builder = pages.Identities
+			if builder == nil {
+				builder = pages.Vault
+			}
+		case state.RouteSnippets:
+			builder = pages.Snippets
+			if builder == nil {
+				builder = pages.Vault
+			}
+		case state.RoutePortForward:
+			builder = pages.PortForward
+			if builder == nil {
+				builder = pages.Vault
+			}
 		case state.RouteTerminal:
 			builder = pages.Terminal
 		case state.RouteFiles:
 			builder = pages.Files
+		case state.RouteMonitor:
+			if pages.Monitor != nil {
+				id := uuid.Nil
+				if cur := app.ActiveSessionMachineID.Peek(); cur != nil {
+					id = *cur
+				}
+				pages.Monitor(app, id)
+				return
+			}
 		case state.RouteVault:
 			builder = pages.Vault
 		case state.RouteSettings:

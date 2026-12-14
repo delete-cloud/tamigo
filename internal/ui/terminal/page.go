@@ -3,6 +3,7 @@ package terminal
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
@@ -102,20 +103,52 @@ var (
 	)
 )
 
+var sharedControllers sync.Map // *state.AppState -> *Controller
+
+// Shared returns the memoized terminal Controller associated with app so the
+// sidebar Sessions section and Terminal page share live session state across routes.
+func Shared(app *state.AppState) *Controller {
+	if app == nil {
+		return NewController(nil)
+	}
+	if existing, ok := sharedControllers.Load(app); ok {
+		return existing.(*Controller)
+	}
+	created := NewController(app)
+	actual, _ := sharedControllers.LoadOrStore(app, created)
+	return actual.(*Controller)
+}
+
+// CloseShared closes and removes the memoized Controller for app (call on app quit).
+func CloseShared(app *state.AppState) {
+	if app == nil {
+		return
+	}
+	if existing, ok := sharedControllers.LoadAndDelete(app); ok {
+		existing.(*Controller).CloseAll()
+	}
+}
+
 // Page renders Tamio's multi-tab SSH Terminal workspace (exact Wave 2B contract).
 func Page(app *state.AppState) ui.Element {
-	ctrl := NewController(app)
-	return PageWithController(app, ctrl)
+	ctrl := Shared(app)
+	return pageWithController(app, ctrl, false)
 }
 
 // PageWithController renders the Terminal page bound to an existing Controller
 // (enabling deterministic headless UI tests with mock PTYs/renderers).
 func PageWithController(app *state.AppState, ctrl *Controller) ui.Element {
+	return pageWithController(app, ctrl, true)
+}
+
+func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bool) ui.Element {
 	uiCtx := ui.Current()
 	ctrl.BindUIContext(uiCtx)
-	ui.OnCleanup(func() {
-		ctrl.CloseAll()
-	})
+	if closeOnCleanup {
+		ui.OnCleanup(func() {
+			ctrl.CloseAll()
+		})
+	}
 
 	// Watch pending TerminalRequests from Home/Servers/Vault and open tabs automatically.
 	// Dispatch consumption via uiCtx.Post so synchronous signal drains never re-enter AppState.post().
