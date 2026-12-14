@@ -7,18 +7,20 @@ import (
 )
 
 const (
-	// ProtocolVersion is the MCP protocol version implemented by Tamio.
+	// ProtocolVersion is the MCP protocol version implemented by Tamigo.
 	ProtocolVersion = "2025-06-18"
 	// ServerName is reported in initialize serverInfo.name.
-	ServerName = "tamio"
+	ServerName = "tamigo"
 	// HostsResourceURI is the MCP resource URI exposing all secret-free servers.
-	HostsResourceURI = "tamio://hosts"
+	HostsResourceURI = "tamigo://hosts"
+	// LegacyHostsResourceURI is accepted as a backwards-compatible alias for HostsResourceURI.
+	LegacyHostsResourceURI = "tamio://hosts"
 	// DefaultClientName is used when a client does not provide clientInfo.name in initialize.
 	DefaultClientName = "Agent"
 )
 
-const serverInstructions = "Tamio holds the user's SSH servers. Use list_hosts to see them, get_metrics for live load, " +
-	"run_command to run a shell command on one or more servers (the user approves it, and Tamio " +
+const serverInstructions = "Tamigo holds the user's SSH servers. Use list_hosts to see them, get_metrics for live load, " +
+	"run_command to run a shell command on one or more servers (the user approves it, and Tamigo " +
 	"signs in with its own saved credentials), and the add_/update_/remove_ tools to manage servers, " +
 	"identities (SSH keys), snippets and port forwards. Passwords and private keys can be set but " +
 	"are never returned. Prefer generate: true in add_identity and give the user the public key.\n" +

@@ -12,7 +12,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Server implements Tamio's MCP JSON-RPC 2.0 protocol, tool dispatch, per-action approvals,
+// Server implements Tamigo's MCP JSON-RPC 2.0 protocol, tool dispatch, per-action approvals,
 // task-grouped activity logging, and strict write-only secret guarantees.
 type Server struct {
 	backend       Backend
@@ -47,7 +47,7 @@ func NewServer(backend Backend) (*Server, error) {
 		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
 			deviceName = strings.TrimSuffix(h, ".local")
 		} else {
-			deviceName = "tamio"
+			deviceName = "tamigo"
 		}
 	}
 	return &Server{
@@ -161,7 +161,7 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 				{
 					URI:         HostsResourceURI,
 					Name:        "Servers",
-					Description: "Every server Tamio can reach, without secrets",
+					Description: "Every server Tamigo can reach, without secrets",
 					MimeType:    "application/json",
 				},
 			},
@@ -169,7 +169,7 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 
 	case "resources/read":
 		uri, _ := argString(params, "uri")
-		if uri != HostsResourceURI {
+		if uri != HostsResourceURI && uri != LegacyHostsResourceURI {
 			rpcErr = &rpcError{Code: rpcCodeUnknownResource, Message: fmt.Sprintf("Unknown resource %s", uri)}
 		} else {
 			hosts, err := s.listAgentHosts(ctx, nil)
@@ -184,7 +184,7 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 					result = map[string]any{
 						"contents": []resourceContent{
 							{
-								URI:      HostsResourceURI,
+								URI:      uri,
 								MimeType: "application/json",
 								Text:     encoded,
 							},

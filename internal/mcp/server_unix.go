@@ -14,39 +14,41 @@ import (
 	"sync"
 )
 
-const defaultBundleID = "sb.moe.tamio"
+const defaultBundleID = "sb.moe.tamigo"
 
-// DefaultEndpointPath returns the default Unix domain socket path for Tamio's MCP server.
-// Honors TAMIO_MCP_SOCKET and TAMIO_SOCKET overrides.
+// DefaultEndpointPath returns the default Unix domain socket path for Tamigo's MCP server.
+// Honors TAMIGO_MCP_SOCKET and TAMIGO_SOCKET overrides (with legacy TAMIO_* fallbacks).
 func DefaultEndpointPath() (string, error) {
-	if p := strings.TrimSpace(os.Getenv("TAMIO_MCP_SOCKET")); p != "" {
-		return p, nil
-	}
-	if p := strings.TrimSpace(os.Getenv("TAMIO_SOCKET")); p != "" {
-		return p, nil
+	for _, key := range []string{"TAMIGO_MCP_SOCKET", "TAMIGO_SOCKET", "TAMIO_MCP_SOCKET", "TAMIO_SOCKET"} {
+		if p := strings.TrimSpace(os.Getenv(key)); p != "" {
+			return p, nil
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve user home dir: %w", err)
 		}
-		bundleID := strings.TrimSpace(os.Getenv("TAMIO_BUNDLE_ID"))
+		bundleID := strings.TrimSpace(os.Getenv("TAMIGO_BUNDLE_ID"))
+		if bundleID == "" {
+			bundleID = strings.TrimSpace(os.Getenv("TAMIO_BUNDLE_ID"))
+		}
 		if bundleID == "" {
 			bundleID = defaultBundleID
 		}
 		return filepath.Join(home, "Library", "Application Support", bundleID, "agent.sock"), nil
 	}
 	if runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
-		return filepath.Join(runtimeDir, "tamio", "agent.sock"), nil
+		return filepath.Join(runtimeDir, "tamigo", "agent.sock"), nil
 	}
 	cfgDir, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve user config dir: %w", err)
 	}
-	return filepath.Join(cfgDir, "tamio", "agent.sock"), nil
+	return filepath.Join(cfgDir, "tamigo", "agent.sock"), nil
 }
 
-// Transport serves Tamio's MCP Server over a mode-0600 Unix domain socket with peer UID verification.
+// Transport serves Tamigo's MCP Server over a mode-0600 Unix domain socket with peer UID verification.
 type Transport struct {
 	server     *Server
 	socketPath string

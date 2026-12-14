@@ -87,7 +87,7 @@ type AgentHostWithStatus struct {
 	Status map[string]any `json:"status"`
 }
 
-// ToolDefinitions returns all 23 Tamio MCP tool definitions with schemas and annotations.
+// ToolDefinitions returns all 23 Tamigo MCP tool definitions with schemas and annotations.
 func ToolDefinitions() []ToolDefinition {
 	strType := func() map[string]any { return map[string]any{"type": "string"} }
 	intType := func() map[string]any { return map[string]any{"type": "integer"} }
@@ -157,15 +157,15 @@ func ToolDefinitions() []ToolDefinition {
 	}
 
 	return []ToolDefinition{
-		tool("list_hosts", "Servers Tamio knows: address, port, user, group, tags, how they sign in. No secrets.",
+		tool("list_hosts", "Servers Tamigo knows: address, port, user, group, tags, how they sign in. No secrets.",
 			obj(map[string]any{"query": strType(), "group": strType(), "tag": strType()}), true),
-		tool("get_host", "One server, with its live status when Tamio has it.",
+		tool("get_host", "One server, with its live status when Tamigo has it.",
 			obj(map[string]any{"host": desc(strType(), "Id, name or address")}, "host"), true),
 		tool("get_metrics", "Live CPU, memory, disk, load, network, traffic and OS of servers.",
 			obj(map[string]any{"hosts": strsType()}), true),
 		tool("export_ssh_config", "ssh_config Host blocks for servers (HostName, Port, User, ProxyCommand; no keys).",
 			obj(map[string]any{"hosts": strsType()}), true),
-		tool("run_command", "Run a shell command on servers, signed in with Tamio's saved credentials. The user approves first. Returns each server's exit code and output.",
+		tool("run_command", "Run a shell command on servers, signed in with Tamigo's saved credentials. The user approves first. Returns each server's exit code and output.",
 			obj(map[string]any{
 				"targets":     targetsSchema,
 				"command":     strType(),
@@ -185,7 +185,7 @@ func ToolDefinitions() []ToolDefinition {
 			obj(hostFields(), "address"), false),
 		tool("update_host", "Change a server; only the fields given change.",
 			obj(updateHostFields, "host"), false),
-		tool("remove_host", "Remove a server from Tamio.",
+		tool("remove_host", "Remove a server from Tamigo.",
 			obj(map[string]any{"host": strType()}, "host"), false),
 		tool("list_identities", "SSH key identities: name, key type, public key, the servers using them. Private keys are never returned.",
 			obj(map[string]any{}), true),
@@ -225,12 +225,12 @@ func ToolDefinitions() []ToolDefinition {
 			obj(map[string]any{"forward": strType()}, "forward"), false),
 		tool("remove_port_forward", "Remove a port forward.",
 			obj(map[string]any{"forward": strType()}, "forward"), false),
-		tool("get_activity", "What agents did on servers, newest first, from every device of the user: runs and changes through Tamio, and what agents reported with log_activity. Read it before working on a server.",
+		tool("get_activity", "What agents did on servers, newest first, from every device of the user: runs and changes through Tamigo, and what agents reported with log_activity. Read it before working on a server.",
 			obj(map[string]any{
 				"host":  desc(strType(), "Id, name or address; every server when left out"),
 				"limit": desc(intType(), "50 by default"),
 			}), true),
-		tool("log_activity", "Record what you did on servers by other means than Tamio (your own ssh, scp, a deploy), so the user and later agents see it. Never include secrets.",
+		tool("log_activity", "Record what you did on servers by other means than Tamigo (your own ssh, scp, a deploy), so the user and later agents see it. Never include secrets.",
 			obj(map[string]any{
 				"hosts":    desc(strsType(), "Server ids, names or addresses"),
 				"summary":  desc(strType(), "One line: what you did"),
@@ -766,7 +766,7 @@ func (s *Server) toolAddIdentity(ctx context.Context, args map[string]any, state
 		}
 		identity.PrivateKey = privPEM
 		identity.PublicKey = pubAuth
-		detail = "A new Ed25519 key, made by Tamio"
+		detail = "A new Ed25519 key, made by Tamigo"
 	} else {
 		rawKey, _ := argString(args, "private_key")
 		trimmedKey := strings.TrimSpace(rawKey)
@@ -1587,7 +1587,7 @@ func formatToolErrorMessage(err error) string {
 		return toolErr.Message
 	}
 	if errors.Is(err, ErrApprovalRequired) {
-		return "Tamio is not ready to ask the user."
+		return "Tamigo is not ready to ask the user."
 	}
 	if errors.Is(err, ErrApprovalDenied) {
 		return strings.TrimPrefix(err.Error(), "mcp: ")

@@ -237,3 +237,45 @@ func TestLoopbackTokenTransportAuthAndRoundTrip(t *testing.T) {
 		t.Fatalf("expected endpoint file removed on Close, err=%v", err)
 	}
 }
+
+func TestDefaultEndpointPathBrand(t *testing.T) {
+	for _, key := range []string{
+		"TAMIGO_MCP_SOCKET", "TAMIGO_SOCKET", "TAMIGO_BUNDLE_ID", "TAMIGO_MCP_ENDPOINT",
+		"TAMIO_MCP_SOCKET", "TAMIO_SOCKET", "TAMIO_BUNDLE_ID", "TAMIO_MCP_ENDPOINT",
+	} {
+		t.Setenv(key, "")
+	}
+
+	got, err := DefaultEndpointPath()
+	if err != nil {
+		t.Fatalf("DefaultEndpointPath: %v", err)
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		wantSuffix := filepath.Join("Library", "Application Support", "sb.moe.tamigo", "agent.sock")
+		if !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("darwin DefaultEndpointPath() = %q, want suffix %q", got, wantSuffix)
+		}
+	case "windows":
+		wantSuffix := filepath.Join("Tamigo", "agent.endpoint")
+		if !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("windows DefaultEndpointPath() = %q, want suffix %q", got, wantSuffix)
+		}
+	default:
+		wantSuffix := filepath.Join("tamigo", "agent.sock")
+		if !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("unix DefaultEndpointPath() = %q, want suffix %q", got, wantSuffix)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Setenv("TAMIGO_MCP_SOCKET", "/tmp/custom-tamigo.sock")
+		override, err := DefaultEndpointPath()
+		if err != nil {
+			t.Fatalf("DefaultEndpointPath override: %v", err)
+		}
+		if override != "/tmp/custom-tamigo.sock" {
+			t.Fatalf("DefaultEndpointPath() override = %q, want /tmp/custom-tamigo.sock", override)
+		}
+	}
+}

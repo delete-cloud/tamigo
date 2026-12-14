@@ -68,19 +68,19 @@ jobs:
         include:
           - name: macOS Universal
             os: macos-latest
-            artifact_name: tamio-macos-universal
+            artifact_name: tamigo-macos-universal
             mygo_platform: darwin/universal
             out_dir: build/darwin-universal
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
           - name: Linux x86_64
             os: ubuntu-latest
-            artifact_name: tamio-linux-amd64
+            artifact_name: tamigo-linux-amd64
             mygo_platform: linux/amd64
             out_dir: build/linux-amd64
             rust_targets: x86_64-unknown-linux-gnu
           - name: Windows x86_64
             os: windows-latest
-            artifact_name: tamio-windows-amd64
+            artifact_name: tamigo-windows-amd64
             mygo_platform: windows/amd64
             out_dir: build/windows-amd64
             rust_targets: x86_64-pc-windows-msvc
@@ -107,27 +107,27 @@ jobs:
         shell: bash
         run: go tool mygo build -platform ${{ matrix.mygo_platform }} -skip-installer
 
-      - name: Build tamio-mcp stdio relay (macOS universal)
+      - name: Build tamigo-mcp stdio relay (macOS universal)
         if: runner.os == 'macOS'
         run: |
           mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp-arm64" ./cmd/tamio-mcp
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp-amd64" ./cmd/tamio-mcp
-          lipo -create -output "${{ matrix.out_dir }}/tamio-mcp" "$RUNNER_TEMP/tamio-mcp-arm64" "$RUNNER_TEMP/tamio-mcp-amd64"
-          chmod +x "${{ matrix.out_dir }}/tamio-mcp"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-arm64" ./cmd/tamio-mcp
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-amd64" ./cmd/tamio-mcp
+          lipo -create -output "${{ matrix.out_dir }}/tamigo-mcp" "$RUNNER_TEMP/tamigo-mcp-arm64" "$RUNNER_TEMP/tamigo-mcp-amd64"
+          chmod +x "${{ matrix.out_dir }}/tamigo-mcp"
 
-      - name: Build tamio-mcp stdio relay (Linux)
+      - name: Build tamigo-mcp stdio relay (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamio-mcp" ./cmd/tamio-mcp
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp" ./cmd/tamio-mcp
 
-      - name: Build tamio-mcp stdio relay (Windows)
+      - name: Build tamigo-mcp stdio relay (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamio-mcp.exe" ./cmd/tamio-mcp
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp.exe" ./cmd/tamio-mcp
 
       - name: Upload desktop build artifacts
         uses: actions/upload-artifact@v4
@@ -162,7 +162,7 @@ jobs:
       - name: Upload iOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: tamio-ios
+          name: tamigo-ios
           path: |
             build/ios-arm64
             build/ios-simulator
@@ -178,7 +178,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -220,6 +220,6 @@ jobs:
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: tamio-android-arm64
+          name: tamigo-android-arm64
           path: build/android
           if-no-files-found: error

@@ -10,22 +10,24 @@ import (
 )
 
 // DefaultEndpointPath returns the default Windows loopback endpoint file path.
-// Honors TAMIO_MCP_ENDPOINT override.
+// Honors TAMIGO_MCP_ENDPOINT override (with legacy TAMIO_MCP_ENDPOINT fallback).
 func DefaultEndpointPath() (string, error) {
-	if p := strings.TrimSpace(os.Getenv("TAMIO_MCP_ENDPOINT")); p != "" {
-		return p, nil
+	for _, key := range []string{"TAMIGO_MCP_ENDPOINT", "TAMIO_MCP_ENDPOINT"} {
+		if p := strings.TrimSpace(os.Getenv(key)); p != "" {
+			return p, nil
+		}
 	}
 	if localAppData := strings.TrimSpace(os.Getenv("LocalAppData")); localAppData != "" {
-		return filepath.Join(localAppData, "Tamio", "agent.endpoint"), nil
+		return filepath.Join(localAppData, "Tamigo", "agent.endpoint"), nil
 	}
 	cfgDir, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve user config dir: %w", err)
 	}
-	return filepath.Join(cfgDir, "Tamio", "agent.endpoint"), nil
+	return filepath.Join(cfgDir, "Tamigo", "agent.endpoint"), nil
 }
 
-// Transport serves Tamio's MCP Server on Windows over localhost TCP with a per-session
+// Transport serves Tamigo's MCP Server on Windows over localhost TCP with a per-session
 // random bearer token persisted in a 0600 endpoint file.
 type Transport struct {
 	inner *LoopbackTransport

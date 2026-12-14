@@ -11,11 +11,17 @@ import (
 )
 
 func dialTarget(ctx context.Context, cfg config) (net.Conn, error) {
-	if sock := firstNonEmpty(cfg.socketPath, os.Getenv("TAMIO_MCP_SOCKET"), os.Getenv("TAMIO_SOCKET")); sock != "" {
+	if sock := firstNonEmpty(
+		cfg.socketPath,
+		os.Getenv("TAMIGO_MCP_SOCKET"),
+		os.Getenv("TAMIGO_SOCKET"),
+		os.Getenv("TAMIO_MCP_SOCKET"),
+		os.Getenv("TAMIO_SOCKET"),
+	); sock != "" {
 		var dialer net.Dialer
 		return dialer.DialContext(ctx, "unix", sock)
 	}
-	ep := firstNonEmpty(cfg.endpointPath, os.Getenv("TAMIO_MCP_ENDPOINT"))
+	ep := firstNonEmpty(cfg.endpointPath, os.Getenv("TAMIGO_MCP_ENDPOINT"), os.Getenv("TAMIO_MCP_ENDPOINT"))
 	if ep == "" {
 		var err error
 		ep, err = mcp.DefaultEndpointPath()

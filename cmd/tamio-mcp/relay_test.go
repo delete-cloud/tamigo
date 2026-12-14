@@ -92,14 +92,23 @@ func TestRelayOverUnixSocket(t *testing.T) {
 		t.Fatalf("expected 2 JSON-RPC replies (init + list_hosts), got %d:\n%s", len(lines), stdout.String())
 	}
 	foundHost := false
+	foundServerInfo := false
 	for _, line := range lines {
 		var msg map[string]any
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
 			t.Fatalf("invalid JSON line %q: %v", line, err)
 		}
+		if res, ok := msg["result"].(map[string]any); ok {
+			if info, ok := res["serverInfo"].(map[string]any); ok && info["name"] == mcp.ServerName {
+				foundServerInfo = true
+			}
+		}
 		if strings.Contains(line, "relay-test-box") {
 			foundHost = true
 		}
+	}
+	if !foundServerInfo {
+		t.Fatalf("expected serverInfo.name=%q in relayed output:\n%s", mcp.ServerName, stdout.String())
 	}
 	if !foundHost {
 		t.Fatalf("expected relay-test-box in relayed output:\n%s", stdout.String())
@@ -132,7 +141,7 @@ func TestRelayUnreachableEndpointReturnsClearError(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("expected exit code 1 for missing socket, got %d", code)
 	}
-	if !strings.Contains(stderr.String(), "Tamio's MCP server is not running") {
+	if !strings.Contains(stderr.String(), "Tamigo's MCP server is not running") {
 		t.Fatalf("expected actionable stderr message, got %q", stderr.String())
 	}
 }
