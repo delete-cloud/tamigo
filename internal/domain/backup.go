@@ -11,6 +11,12 @@ import (
 // forbiddenProfileOptionKeys lists keys that must never appear in plaintext BackupProfile.Options.
 var forbiddenProfileOptionKeys = map[string]struct{}{
 	"secret_access_key": {},
+	"access_key_secret": {}, // Aliyun OSS
+	"secret_key":        {}, // Tencent COS
+	"application_key":   {}, // Backblaze B2
+	"session_token":     {}, // STS / S3
+	"security_token":    {}, // STS / OSS / COS
+	"key":               {}, // SFTP private key
 	"secret":            {},
 	"password":          {},
 	"private_key":       {},

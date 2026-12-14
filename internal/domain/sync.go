@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,12 +62,13 @@ type SyncStamp struct {
 
 // SyncState tracks per-item sync history on this device only (never uploaded).
 type SyncState struct {
-	Machines     map[string]SyncStamp `json:"machines"`
-	Identities   map[string]SyncStamp `json:"identities"`
-	Snippets     map[string]SyncStamp `json:"snippets"`
-	PortForwards map[string]SyncStamp `json:"portForwards"`
-	KnownHosts   map[string]SyncStamp `json:"knownHosts"`
-	Preferences  map[string]SyncStamp `json:"preferences"`
+	Machines          map[string]SyncStamp `json:"machines"`
+	Identities        map[string]SyncStamp `json:"identities"`
+	Snippets          map[string]SyncStamp `json:"snippets"`
+	PortForwards      map[string]SyncStamp `json:"portForwards"`
+	KnownHosts        map[string]SyncStamp `json:"knownHosts"`
+	Preferences       map[string]SyncStamp `json:"preferences"`
+	ActivityClearedAt *time.Time           `json:"activityClearedAt,omitempty"`
 }
 
 // NewSyncState allocates an empty SyncState with initialized maps.
@@ -155,6 +157,20 @@ type SyncRepoMetadata struct {
 	CreatedAt     time.Time `json:"createdAt"`
 }
 
+// Validate checks SyncRepoMetadata invariants fail-fast.
+func (m SyncRepoMetadata) Validate() error {
+	if m.SchemaVersion != 3 {
+		return fmt.Errorf("%w: unsupported sync repo schemaVersion %d, want 3", ErrValidation, m.SchemaVersion)
+	}
+	if err := m.KDF.Validate(); err != nil {
+		return err
+	}
+	if len(m.KeyVerifier) == 0 {
+		return fmt.Errorf("%w: sync repo keyVerifier must not be empty", ErrValidation)
+	}
+	return nil
+}
+
 // SyncHead is stored at <root>/tamio-sync/v3/heads/<device_id>.json, written
 // exclusively by its owning device to prevent multi-writer races on object stores.
 type SyncHead struct {
@@ -165,4 +181,21 @@ type SyncHead struct {
 	ParentID   string    `json:"parentId,omitempty"`
 	UpdatedAt  time.Time `json:"updatedAt"`
 	HMAC       string    `json:"hmac"`
+}
+
+// Validate checks SyncHead invariants fail-fast.
+func (h SyncHead) Validate() error {
+	if strings.TrimSpace(h.DeviceID) == "" {
+		return fmt.Errorf("%w: sync head deviceId must not be empty", ErrValidation)
+	}
+	if strings.TrimSpace(h.SnapshotID) == "" {
+		return fmt.Errorf("%w: sync head snapshotId must not be empty", ErrValidation)
+	}
+	if strings.TrimSpace(h.SHA256) == "" {
+		return fmt.Errorf("%w: sync head sha256 must not be empty", ErrValidation)
+	}
+	if strings.TrimSpace(h.HMAC) == "" {
+		return fmt.Errorf("%w: sync head hmac must not be empty", ErrValidation)
+	}
+	return nil
 }

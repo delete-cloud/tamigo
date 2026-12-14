@@ -299,11 +299,26 @@ func TestBackupProfileSecretIsolationAndValidation(t *testing.T) {
 		t.Fatalf("BackupProfile.Validate: %v", err)
 	}
 
-	// Secret keys inside BackupProfile.Options must be rejected fail-fast.
-	badProf := prof
-	badProf.Options = map[string]string{"secret_access_key": "leaked"}
-	if err := badProf.Validate(); !errors.Is(err, ErrSecretInConfig) {
-		t.Fatalf("expected ErrSecretInConfig, got %v", err)
+	// Secret keys inside BackupProfile.Options must be rejected fail-fast,
+	// including OpenDAL Tier-1 provider-specific credential keys.
+	forbiddenKeys := []string{
+		"secret_access_key",
+		"access_key_secret",
+		"secret_key",
+		"application_key",
+		"session_token",
+		"security_token",
+		"key",
+		"password",
+		"private_key",
+		"refresh_token",
+	}
+	for _, fk := range forbiddenKeys {
+		badProf := prof
+		badProf.Options = map[string]string{fk: "leaked"}
+		if err := badProf.Validate(); !errors.Is(err, ErrSecretInConfig) {
+			t.Errorf("option %q: Validate() = %v, want ErrSecretInConfig", fk, err)
+		}
 	}
 
 	sec := BackupSecret{
@@ -338,6 +353,82 @@ func TestSyncEnvelopeMCPApprovalAndStatusHelpers(t *testing.T) {
 	env.Rounds = 50_000
 	if err := env.Validate(); !errors.Is(err, ErrValidation) {
 		t.Fatalf("expected ErrValidation for weak PBKDF2 rounds, got %v", err)
+	}
+
+	// SyncState.ActivityClearedAt JSON round-trip.
+	cleared := time.Date(2026, 12, 14, 10, 30, 0, 0, time.UTC)
+	state := NewSyncState()
+	state.ActivityClearedAt = &cleared
+	rawState, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal SyncState: %v", err)
+	}
+	var decodedState SyncState
+	if err := json.Unmarshal(rawState, &decodedState); err != nil {
+		t.Fatalf("unmarshal SyncState: %v", err)
+	}
+	if decodedState.ActivityClearedAt == nil || !decodedState.ActivityClearedAt.Equal(cleared) {
+		t.Fatalf("ActivityClearedAt = %v, want %v", decodedState.ActivityClearedAt, cleared)
+	}
+
+	// SyncRepoMetadata.Validate() fail-fast checks.
+	meta := SyncRepoMetadata{
+		SchemaVersion: 3,
+		KDF: KDFParams{
+			Algorithm: "argon2id",
+			Time:      3,
+			MemoryKiB: 32 * 1024,
+			Threads:   2,
+			Salt:      make([]byte, 16),
+		},
+		KeyVerifier: []byte("hmac-verifier-bytes"),
+		CreatedAt:   cleared,
+	}
+	if err := meta.Validate(); err != nil {
+		t.Fatalf("SyncRepoMetadata.Validate: %v", err)
+	}
+	badMetaVersion := meta
+	badMetaVersion.SchemaVersion = 2
+	if err := badMetaVersion.Validate(); !errors.Is(err, ErrValidation) {
+		t.Fatalf("bad schemaVersion Validate() = %v, want ErrValidation", err)
+	}
+	badMetaVerifier := meta
+	badMetaVerifier.KeyVerifier = nil
+	if err := badMetaVerifier.Validate(); !errors.Is(err, ErrValidation) {
+		t.Fatalf("empty keyVerifier Validate() = %v, want ErrValidation", err)
+	}
+	badMetaKDF := meta
+	badMetaKDF.KDF.Salt = []byte("short")
+	if err := badMetaKDF.Validate(); !errors.Is(err, ErrValidation) {
+		t.Fatalf("short salt Validate() = %v, want ErrValidation", err)
+	}
+
+	// SyncHead.Validate() fail-fast checks.
+	head := SyncHead{
+		DeviceID:   "dev-1",
+		SnapshotID: "1734172200000_dev-1_01J",
+		Seq:        1,
+		SHA256:     "abc123",
+		UpdatedAt:  cleared,
+		HMAC:       "def456",
+	}
+	if err := head.Validate(); err != nil {
+		t.Fatalf("SyncHead.Validate: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		mod  func(*SyncHead)
+	}{
+		{"empty deviceId", func(h *SyncHead) { h.DeviceID = " " }},
+		{"empty snapshotId", func(h *SyncHead) { h.SnapshotID = "" }},
+		{"empty sha256", func(h *SyncHead) { h.SHA256 = "" }},
+		{"empty hmac", func(h *SyncHead) { h.HMAC = "" }},
+	} {
+		bad := head
+		tc.mod(&bad)
+		if err := bad.Validate(); !errors.Is(err, ErrValidation) {
+			t.Errorf("SyncHead %s: Validate() = %v, want ErrValidation", tc.name, err)
+		}
 	}
 
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
