@@ -1,0 +1,28 @@
+Tamio-Go
+Copyright (c) 2026 Tamio-Go Contributors
+
+This project is a clean-room cross-platform Go + MyGo rewrite inspired by Tamio,
+with encrypted multi-backend backups powered by Apache OpenDAL.
+
+Third-Party Attributions & Licenses:
+
+1. Tamio / catussh / Rayon
+   - Original repositories: https://github.com/missuo/tamio, https://github.com/mizorewww/catussh, https://github.com/Lakr233/Rayon
+   - Copyright (c) 2022 Lakr Aream
+   - Copyright (c) 2026 mizorewww and catussh contributors
+   - Copyright (c) 2026 MOE AI LLC
+   - License: MIT License
+
+2. MyGo
+   - Repository: https://github.com/egoist/mygo
+   - Website: https://mygo.run
+   - License: MIT License
+
+3. Apache OpenDAL
+   - Repository: https://github.com/apache/opendal
+   - Copyright The Apache Software Foundation
+   - License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+4. Ghostty (libghostty-vt, via github.com/egoist/mygo/plugins/terminal)
+   - Repository: https://github.com/ghostty-org/ghostty
+   - License: MIT License

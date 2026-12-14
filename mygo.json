@@ -1,0 +1,21 @@
+{
+  "name": "Tamio",
+  "slug": "tamio",
+  "identifier": "sb.moe.tamio.go",
+  "version": "0.1.0",
+  "license": "MIT",
+  "copyright": "© 2026 Tamio-Go Contributors",
+  "main": "./cmd/tamio",
+  "out": "build",
+  "icon": "resources/icon.png",
+  "macos": {
+    "minimumSystemVersion": "13.0"
+  },
+  "ios": {
+    "minimumSystemVersion": "17.0",
+    "distribution": "unsigned"
+  },
+  "android": {
+    "minSdk": 26
+  }
+}
