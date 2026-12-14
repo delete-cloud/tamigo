@@ -3,6 +3,9 @@ package app_test
 import (
 	"context"
 	"errors"
+	"image/png"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -11,8 +14,11 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/app"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/terminal"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -32,34 +38,67 @@ func newTestAppState(t *testing.T) *state.AppState {
 	if err != nil {
 		t.Fatalf("NewAppState: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		terminal.CloseShared(st)
+		files.CloseShared(st)
+		_ = st.Close()
+	})
 	return st
 }
 
 func stubPages() app.Pages {
 	mk := func(marker string) func(*state.AppState) ui.Element {
 		return func(_ *state.AppState) ui.Element {
-			return ui.Box().Children(func() {
-				ui.Text(marker)
+			return ui.Column().Style(theme.PageStyle).Children(func() {
+				theme.PageTitle(marker, "Tamio-fidelity stub view")
 			})
 		}
 	}
 	return app.Pages{
-		Home:     mk("PAGE_HOME_MARKER"),
-		Servers:  mk("PAGE_SERVERS_MARKER"),
-		Terminal: mk("PAGE_TERMINAL_MARKER"),
-		Files:    mk("PAGE_FILES_MARKER"),
+		Home:        mk("PAGE_HOME_MARKER"),
+		Servers:     mk("PAGE_SERVERS_MARKER"),
+		Identities:  mk("PAGE_IDENTITIES_MARKER"),
+		Snippets:    mk("PAGE_SNIPPETS_MARKER"),
+		PortForward: mk("PAGE_FORWARDS_MARKER"),
+		Terminal:    mk("PAGE_TERMINAL_MARKER"),
+		Files:       mk("PAGE_FILES_MARKER"),
+		Monitor: func(_ *state.AppState, id uuid.UUID) ui.Element {
+			return ui.Column().Style(theme.PageStyle).Children(func() {
+				ui.Text("PAGE_MONITOR_MARKER:" + id.String())
+			})
+		},
 		Vault:    mk("PAGE_VAULT_MARKER"),
 		Settings: mk("PAGE_SETTINGS_MARKER"),
+		EditorHost: func(a *state.AppState) ui.Element {
+			return ui.Box().Style(s.Width(0), s.Height(0)).Children(func() {
+				ui.Show(func() bool { return a.EditorTarget.Get() != nil }, func() {
+					ui.Box().Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.ZIndex(80)).Children(func() {
+						ui.Text("EDITOR_HOST_OPEN_MARKER")
+					})
+				})
+			})
+		},
 	}
 }
 
-func TestShellDesktopRouteSwitchingAndToast(t *testing.T) {
+func TestShellDesktopRouteSwitchingSessionsAndToast(t *testing.T) {
 	st := newTestAppState(t)
 	pages := stubPages()
 
-	tt := ui.NewTester(func() { app.Shell(st, pages) }, 1280, 800)
+	m := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "JP Tokyo-01",
+		RemoteAddress: "10.0.1.10",
+		RemotePort:    "22",
+		Group:         "Production",
+	}
+	if err := st.SaveMachine(m); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+
+	tt := ui.NewTester(func() { app.Shell(st, pages) }, 1280, 820)
 	defer tt.Close()
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 34, ControlsLeft: 20})
 	tt.Frame()
 
 	if !slices.Contains(tt.Texts(), "PAGE_HOME_MARKER") {
@@ -72,9 +111,9 @@ func TestShellDesktopRouteSwitchingAndToast(t *testing.T) {
 		wantMarker string
 	}{
 		{"Servers", state.RouteServers, "PAGE_SERVERS_MARKER"},
-		{"Terminal", state.RouteTerminal, "PAGE_TERMINAL_MARKER"},
-		{"Files", state.RouteFiles, "PAGE_FILES_MARKER"},
-		{"Vault", state.RouteVault, "PAGE_VAULT_MARKER"},
+		{"Identities", state.RouteIdentities, "PAGE_IDENTITIES_MARKER"},
+		{"Snippets", state.RouteSnippets, "PAGE_SNIPPETS_MARKER"},
+		{"Port Forwards", state.RoutePortForward, "PAGE_FORWARDS_MARKER"},
 		{"Settings", state.RouteSettings, "PAGE_SETTINGS_MARKER"},
 		{"Home", state.RouteHome, "PAGE_HOME_MARKER"},
 	}
@@ -91,6 +130,26 @@ func TestShellDesktopRouteSwitchingAndToast(t *testing.T) {
 		}
 	}
 
+	// Open a live Monitor session -> Sessions section appears in sidebar with server row.
+	st.OpenMonitorForMachine(m.ID)
+	tt.Frame()
+	texts := tt.Texts()
+	if !slices.Contains(texts, "Sessions") || !slices.Contains(texts, "🇯🇵 JP Tokyo-01") {
+		t.Fatalf("expected Sessions section with server row, got %v", texts)
+	}
+	if !slices.Contains(texts, "PAGE_MONITOR_MARKER:"+m.ID.String()) {
+		t.Fatalf("expected Monitor page mounted, got %v", texts)
+	}
+
+	// Global Server EditorHost overlay.
+	st.OpenServerEditor(nil)
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "EDITOR_HOST_OPEN_MARKER") {
+		t.Fatalf("expected EditorHost overlay when EditorTarget is set, got %v", tt.Texts())
+	}
+	st.CloseServerEditor()
+	tt.Frame()
+
 	// Global Toast render & dismiss.
 	st.ShowToast("Backup synced to R2", theme.ToneOK)
 	tt.Frame()
@@ -105,6 +164,18 @@ func TestShellDesktopRouteSwitchingAndToast(t *testing.T) {
 		t.Fatal("expected toast to clear after Dismiss")
 	}
 
+	// Optional 2x visual snapshot dump for lead review.
+	if outDir := os.Getenv("TAMIGO_SHELL_SNAP_DIR"); outDir != "" {
+		st.Navigate(state.RouteHome)
+		tt.SetScale(2)
+		tt.Frame()
+		saveSnap(t, outDir, "shell-desktop-light.png", tt)
+		tt.SetDark(true)
+		tt.Frame()
+		saveSnap(t, outDir, "shell-desktop-dark.png", tt)
+		tt.SetDark(false)
+	}
+
 	if untracked := tt.Untracked(); len(untracked) > 0 {
 		t.Fatalf("desktop shell untracked reads: %v", untracked)
 	}
@@ -113,7 +184,7 @@ func TestShellDesktopRouteSwitchingAndToast(t *testing.T) {
 	}
 }
 
-func TestShellMobileCompactBottomTabsAndResize(t *testing.T) {
+func TestShellMobileFiveTabNavigationAndResize(t *testing.T) {
 	st := newTestAppState(t)
 	pages := stubPages()
 
@@ -124,16 +195,15 @@ func TestShellMobileCompactBottomTabsAndResize(t *testing.T) {
 	if !slices.Contains(tt.Texts(), "PAGE_HOME_MARKER") {
 		t.Fatalf("mobile shell should render Home, got %v", tt.Texts())
 	}
+
+	// Direct bottom tabs: Servers, Snippets.
 	for _, tc := range []struct {
 		tab    string
 		route  state.Route
 		marker string
 	}{
 		{"Servers", state.RouteServers, "PAGE_SERVERS_MARKER"},
-		{"Terminal", state.RouteTerminal, "PAGE_TERMINAL_MARKER"},
-		{"Files", state.RouteFiles, "PAGE_FILES_MARKER"},
-		{"Vault", state.RouteVault, "PAGE_VAULT_MARKER"},
-		{"Settings", state.RouteSettings, "PAGE_SETTINGS_MARKER"},
+		{"Snippets", state.RouteSnippets, "PAGE_SNIPPETS_MARKER"},
 	} {
 		if err := tt.Click(tc.tab); err != nil {
 			t.Fatalf("mobile Click(%q): %v", tc.tab, err)
@@ -144,8 +214,39 @@ func TestShellMobileCompactBottomTabsAndResize(t *testing.T) {
 		}
 	}
 
+	// Sessions hub -> Terminal.
+	if err := tt.Click("Sessions"); err != nil {
+		t.Fatalf("mobile Click(Sessions): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Terminal"); err != nil {
+		t.Fatalf("mobile Click(Terminal from Sessions): %v", err)
+	}
+	tt.Frame()
+	if st.ActiveRoute.Peek() != state.RouteTerminal || !slices.Contains(tt.Texts(), "PAGE_TERMINAL_MARKER") {
+		t.Fatalf("mobile Sessions->Terminal failed: route=%q texts=%v", st.ActiveRoute.Peek(), tt.Texts())
+	}
+
+	// More hub -> Identities, Port Forwards, Files, Settings.
+	if err := tt.Click("More"); err != nil {
+		t.Fatalf("mobile Click(More): %v", err)
+	}
+	tt.Frame()
+	if outDir := os.Getenv("TAMIGO_SHELL_SNAP_DIR"); outDir != "" {
+		tt.SetScale(2)
+		tt.Frame()
+		saveSnap(t, outDir, "shell-mobile-more-light.png", tt)
+	}
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatalf("mobile Click(Settings from More): %v", err)
+	}
+	tt.Frame()
+	if st.ActiveRoute.Peek() != state.RouteSettings || !slices.Contains(tt.Texts(), "PAGE_SETTINGS_MARKER") {
+		t.Fatalf("mobile More->Settings failed: route=%q texts=%v", st.ActiveRoute.Peek(), tt.Texts())
+	}
+
 	// Dynamic resize from mobile to desktop keeps active route intact.
-	tt.Resize(1280, 800)
+	tt.Resize(1280, 820)
 	tt.Frame()
 	if !slices.Contains(tt.Texts(), "PAGE_SETTINGS_MARKER") {
 		t.Fatalf("resize to desktop lost active Settings view: %v", tt.Texts())
@@ -167,11 +268,10 @@ func TestShellMCPApprovalModalApproveAndDeny(t *testing.T) {
 		uiCtx := ui.Current()
 		st.SetPostFn(uiCtx.Post)
 		app.Shell(st, pages)
-	}, 1280, 800)
+	}, 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
-	// Case 1: Approve Once.
 	req1 := domain.MCPApprovalRequest{
 		ID:        uuid.New(),
 		Client:    "claude-code",
@@ -192,7 +292,6 @@ func TestShellMCPApprovalModalApproveAndDeny(t *testing.T) {
 		decCh1 <- dec
 	}()
 
-	// Pump frames so uiCtx.Post delivers PendingApproval on the UI thread.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -223,7 +322,6 @@ func TestShellMCPApprovalModalApproveAndDeny(t *testing.T) {
 		t.Fatal("timed out waiting for Approve Once decision")
 	}
 
-	// Case 2: Deny.
 	req2 := domain.MCPApprovalRequest{
 		ID:        uuid.New(),
 		Client:    "codex",
@@ -294,21 +392,18 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 	defer tt.Close()
 	tt.Frame()
 
-	// While locked: lock cover shows and underlying Home content MUST NOT render.
 	texts := tt.Texts()
-	if !slices.Contains(texts, "Tamio Locked") {
-		t.Fatalf("expected Tamio Locked overlay, got %v", texts)
+	if !slices.Contains(texts, "Tamigo Locked") {
+		t.Fatalf("expected Tamigo Locked overlay, got %v", texts)
 	}
 	if slices.Contains(texts, "PAGE_HOME_MARKER") {
 		t.Fatal("locked shell leaked underlying page content!")
 	}
 
-	// Failed biometric auth keeps app locked and surfaces error message.
 	if err := tt.Click("Unlock"); err != nil {
 		t.Fatalf("Click(Unlock) fail attempt: %v", err)
 	}
 	<-authDone
-	// Allow uiCtx.Post to execute on next Frame.
 	for range 10 {
 		tt.Frame()
 		if slices.Contains(tt.Texts(), "Authentication failed: biometric mismatch") {
@@ -323,7 +418,6 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 		t.Fatalf("expected failure badge in %v", tt.Texts())
 	}
 
-	// Successful biometric auth unlocks and reveals Home page.
 	shouldFail.Store(false)
 	if err := tt.Click("Unlock"); err != nil {
 		t.Fatalf("Click(Unlock) success attempt: %v", err)
@@ -344,8 +438,24 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 		t.Fatalf("expected Home page to appear after unlock, got %v", tt.Texts())
 	}
 
-	// Verify desktop BuildLockSupport returns false on host macOS test run.
 	if app.BuildLockSupport() {
 		t.Fatal("BuildLockSupport() must be false on desktop macOS")
 	}
+}
+
+func saveSnap(t *testing.T, dir, name string, tt *ui.Tester) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	p := filepath.Join(dir, name)
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("create %s: %v", p, err)
+	}
+	if err := png.Encode(f, tt.Image()); err != nil {
+		_ = f.Close()
+		t.Fatalf("encode %s: %v", p, err)
+	}
+	_ = f.Close()
 }

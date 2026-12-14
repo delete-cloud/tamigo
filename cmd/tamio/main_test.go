@@ -6,7 +6,10 @@ import (
 
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/terminal"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -16,40 +19,48 @@ func TestFullAppShellDesktopAndMobileNavigation(t *testing.T) {
 		t.Fatalf("bootstrapAppState: %v", err)
 	}
 	defer func() {
+		terminal.CloseShared(st)
+		files.CloseShared(st)
 		if err := st.Close(); err != nil {
 			t.Errorf("AppState.Close: %v", err)
 		}
 	}()
 
-	// Ensure deterministic starting locale.
 	if err := st.SetLocale(i18n.LocaleEN); err != nil {
 		t.Fatalf("SetLocale(en): %v", err)
 	}
 
-	// Desktop viewport: mount full Shell with all 6 real pages.
-	tt := ui.NewTester(buildRootView(st, false), 1280, 800)
+	if vibrancyForGlass(true) != mygo.VibrancySidebar || vibrancyForGlass(false) != mygo.VibrancyNone {
+		t.Fatal("vibrancyForGlass must map true->VibrancySidebar and false->VibrancyNone")
+	}
+
+	// Desktop viewport: mount full Tamigo shell with all wired pages.
+	tt := ui.NewTester(buildRootView(st, false, nil), 1280, 820)
+	defer tt.Close()
 	tt.Frame()
 
 	texts := tt.Texts()
-	if !slices.Contains(texts, "Tamio") || !slices.Contains(texts, "Servers") || !slices.Contains(texts, "Settings") {
-		t.Fatalf("expected desktop shell nav items, got: %v", texts)
+	for _, want := range []string{"Tamigo", "Home", "Manage", "Servers", "Identities", "Snippets", "Port Forwards", "Settings"} {
+		if !slices.Contains(texts, want) {
+			t.Fatalf("expected desktop shell nav item %q, got: %v", want, texts)
+		}
 	}
 
-	// Exercise switching across every route in the wired application.
+	// Exercise switching across every Manage + Settings + Home route.
 	routes := []struct {
 		label string
 		want  state.Route
 	}{
 		{"Servers", state.RouteServers},
-		{"Terminal", state.RouteTerminal},
-		{"Files", state.RouteFiles},
-		{"Vault", state.RouteVault},
+		{"Identities", state.RouteIdentities},
+		{"Snippets", state.RouteSnippets},
+		{"Port Forwards", state.RoutePortForward},
 		{"Settings", state.RouteSettings},
 		{"Home", state.RouteHome},
 	}
 	for _, r := range routes {
 		if err := tt.Click(r.label); err != nil {
-			t.Fatalf("Click(%q): %v", r.label, err)
+			t.Fatalf("Click(%q): %v", r.label, r.label)
 		}
 		tt.Frame()
 		if got := st.ActiveRoute.Peek(); got != r.want {
@@ -63,15 +74,19 @@ func TestFullAppShellDesktopAndMobileNavigation(t *testing.T) {
 	}
 	tt.Frame()
 	zhTexts := tt.Texts()
-	if !slices.Contains(zhTexts, "服务器") || !slices.Contains(zhTexts, "设置") {
+	if !slices.Contains(zhTexts, "服务器") || !slices.Contains(zhTexts, "设置") || !slices.Contains(zhTexts, "管理") {
 		t.Fatalf("expected Chinese labels after locale switch, got: %v", zhTexts)
 	}
 
-	// Mobile compact viewport (390x844): verify all 6 pages & bottom bar render cleanly.
+	// Mobile compact viewport (390x844): verify 5-tab iOS bar + More hub navigation.
 	tt.Resize(390, 844)
 	tt.Frame()
 	if err := st.SetLocale(i18n.LocaleEN); err != nil {
 		t.Fatalf("SetLocale(en) mobile: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("More"); err != nil {
+		t.Fatalf("mobile Click(More): %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("Settings"); err != nil {
