@@ -50,7 +50,7 @@ echo "==> Building libtamio_opendal.so for Android ABIs (${ABIS}, minSdk=${MIN_S
 (
   cd "$CRATE_DIR"
   # shellcheck disable=SC2086
-  $CARGO_CMD ndk "${TARGET_ARGS[@]}" -p "$MIN_SDK" -o "$JNILIBS_DIR" \
+  $CARGO_CMD ndk "${TARGET_ARGS[@]}" --platform "$MIN_SDK" -o "$JNILIBS_DIR" \
     build "${PROFILE_ARGS[@]}"
 )
 
