@@ -31,7 +31,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		t.Fatalf("expected protocolVersion %q, got %v", ProtocolVersion, res["protocolVersion"])
 	}
 	serverInfo := res["serverInfo"].(map[string]any)
-	if serverInfo["name"] != "tamio" || serverInfo["version"] != "1.2.3" {
+	if serverInfo["name"] != "tamigo" || serverInfo["version"] != "1.2.3" {
 		t.Fatalf("unexpected serverInfo: %v", serverInfo)
 	}
 	if !strings.Contains(res["instructions"].(string), "list_hosts") {
@@ -55,7 +55,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		t.Fatalf("ping result should be empty map, got %v", pingResp["result"])
 	}
 
-	// 4. tools/list returns all 23 Tamio tools with proper annotations & task param
+	// 4. tools/list returns all 23 Tamigo tools with proper annotations & task param
 	toolsResp := rpcCall(t, h.server, sess, 2, "tools/list", nil)
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
 	wantTools := []string{
@@ -104,10 +104,15 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 	}
 	resRead := rpcCall(t, h.server, sess, 4, "resources/read", map[string]any{"uri": HostsResourceURI})
 	contents := resRead["result"].(map[string]any)["contents"].([]any)
-	if len(contents) != 1 || contents[0].(map[string]any)["mimeType"] != "application/json" {
+	if len(contents) != 1 || contents[0].(map[string]any)["uri"] != HostsResourceURI || contents[0].(map[string]any)["mimeType"] != "application/json" {
 		t.Fatalf("unexpected resources/read: %v", contents)
 	}
-	unknownRes := rpcCall(t, h.server, sess, 5, "resources/read", map[string]any{"uri": "tamio://unknown"})
+	legacyRead := rpcCall(t, h.server, sess, 41, "resources/read", map[string]any{"uri": LegacyHostsResourceURI})
+	legacyContents := legacyRead["result"].(map[string]any)["contents"].([]any)
+	if len(legacyContents) != 1 || legacyContents[0].(map[string]any)["uri"] != LegacyHostsResourceURI || legacyContents[0].(map[string]any)["mimeType"] != "application/json" {
+		t.Fatalf("unexpected legacy resources/read: %v", legacyContents)
+	}
+	unknownRes := rpcCall(t, h.server, sess, 5, "resources/read", map[string]any{"uri": "tamigo://unknown"})
 	if int(unknownRes["error"].(map[string]any)["code"].(float64)) != rpcCodeUnknownResource {
 		t.Fatalf("expected -32002 for unknown resource, got %v", unknownRes["error"])
 	}
@@ -447,7 +452,7 @@ func TestWrapCommandAndParseExitMarker(t *testing.T) {
 		t.Fatalf("unexpected wrapped command: %s", wrapped)
 	}
 
-	out, code := ParseExitMarker("hi\r\n\n__TAMIO_EXIT__1\r\n")
+	out, code := ParseExitMarker("hi\r\n\n__TAMIGO_EXIT__1\r\n")
 	if code == nil || *code != 1 || out != "hi\n" {
 		t.Fatalf("unexpected parse result: out=%q code=%v", out, code)
 	}

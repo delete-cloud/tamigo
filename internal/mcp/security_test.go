@@ -138,8 +138,11 @@ func TestStrictWriteOnlySecretInvariant(t *testing.T) {
 		t.Fatalf("expected public key material in list_identities output")
 	}
 
-	resReply, _ := h.server.HandleLine(context.Background(), `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"tamio://hosts"}}`, h.session)
+	resReply, _ := h.server.HandleLine(context.Background(), `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"tamigo://hosts"}}`, h.session)
 	assertNoSecret("resources/read", resReply)
+
+	legacyResReply, _ := h.server.HandleLine(context.Background(), `{"jsonrpc":"2.0","id":101,"method":"resources/read","params":{"uri":"tamio://hosts"}}`, h.session)
+	assertNoSecret("resources/read legacy alias", legacyResReply)
 
 	toolsReply, _ := h.server.HandleLine(context.Background(), `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, h.session)
 	assertNoSecret("tools/list", toolsReply)

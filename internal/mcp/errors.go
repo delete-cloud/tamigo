@@ -9,7 +9,7 @@ var (
 	// ErrUnsupportedPlatform is returned when starting an MCP server on mobile platforms (iOS/Android).
 	ErrUnsupportedPlatform = errors.New("mcp: local MCP server is not supported on this platform")
 	// ErrApprovalRequired is returned when a guarded tool is invoked without a configured Approver.
-	ErrApprovalRequired = errors.New("mcp: Tamio is not ready to ask the user")
+	ErrApprovalRequired = errors.New("mcp: Tamigo is not ready to ask the user")
 	// ErrApprovalDenied is returned when the user declines a guarded tool action.
 	ErrApprovalDenied = errors.New("mcp: declined by the user")
 	// ErrApprovalTimeout is returned when an approval prompt expires before the user responds.

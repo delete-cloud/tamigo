@@ -71,7 +71,7 @@ type RunCommandRequest struct {
 }
 
 // RunResult is the per-server execution outcome returned by run_command and run_snippet.
-// It matches Tamio's AgentRunResult JSON schema.
+// It matches Tamigo's AgentRunResult JSON schema.
 type RunResult struct {
 	Host      string  `json:"host"`
 	HostID    string  `json:"hostID"`
@@ -82,7 +82,7 @@ type RunResult struct {
 	Seconds   float64 `json:"seconds"`
 }
 
-// CommandRunner executes shell commands over Tamio's saved SSH credentials.
+// CommandRunner executes shell commands over Tamigo's saved SSH credentials.
 type CommandRunner interface {
 	RunCommand(ctx context.Context, req RunCommandRequest) ([]RunResult, error)
 }
@@ -157,10 +157,10 @@ func (DefaultKeyGenerator) GenerateEd25519(comment string) (string, string, erro
 }
 
 // ExitMarker is printed after wrapped remote commands to extract exit codes reliably.
-const ExitMarker = "__TAMIO_EXIT__"
+const ExitMarker = "__TAMIGO_EXIT__"
 
 // WrapCommand wraps command in single-quoted `sh -c` (with `sudo -n` when requested)
-// and appends Tamio's exit-code marker, matching AgentRunner.wrap.
+// and appends Tamigo's exit-code marker, matching AgentRunner.wrap.
 func WrapCommand(command string, sudo bool) string {
 	quoted := "'" + strings.ReplaceAll(command, "'", `'\''`) + "'"
 	run := "sh -c " + quoted
@@ -170,7 +170,7 @@ func WrapCommand(command string, sudo bool) string {
 	return fmt.Sprintf(`%s 2>&1; printf '\n%s%%d\n' $?`, run, ExitMarker)
 }
 
-// ParseExitMarker splits Tamio's exit-code marker from raw command output,
+// ParseExitMarker splits Tamigo's exit-code marker from raw command output,
 // matching AgentRunner.parse.
 func ParseExitMarker(raw string) (string, *int) {
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
@@ -192,8 +192,8 @@ func ParseExitMarker(raw string) (string, *int) {
 	return output, &code
 }
 
-// FormatAgentMetrics converts domain.ServerStatusInfo to Tamio's MCP metrics JSON shape
-// (matching AgentBridge.metrics in macOS Tamio).
+// FormatAgentMetrics converts domain.ServerStatusInfo to Tamigo's MCP metrics JSON shape
+// (compatible with AgentBridge.metrics in legacy macOS Tamio).
 func FormatAgentMetrics(status *domain.ServerStatusInfo) map[string]any {
 	if status == nil {
 		return nil

@@ -107,18 +107,18 @@ jobs:
             go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ steps.ver.outputs.version }}"
           fi
 
-      - name: Package desktop & tamio-mcp release assets (macOS)
+      - name: Package desktop & tamigo-mcp release assets (macOS)
         if: runner.os == 'macOS'
         run: |
           mkdir -p release-stage
           cp "${{ matrix.out_dir }}"/*.dmg release-stage/
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp-arm64" ./cmd/tamio-mcp
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp-amd64" ./cmd/tamio-mcp
-          lipo -create -output "$RUNNER_TEMP/tamio-mcp" "$RUNNER_TEMP/tamio-mcp-arm64" "$RUNNER_TEMP/tamio-mcp-amd64"
-          chmod +x "$RUNNER_TEMP/tamio-mcp"
-          tar -C "$RUNNER_TEMP" -czf "release-stage/tamio-mcp-${{ steps.ver.outputs.version }}-darwin-universal.tar.gz" tamio-mcp
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-arm64" ./cmd/tamio-mcp
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-amd64" ./cmd/tamio-mcp
+          lipo -create -output "$RUNNER_TEMP/tamigo-mcp" "$RUNNER_TEMP/tamigo-mcp-arm64" "$RUNNER_TEMP/tamigo-mcp-amd64"
+          chmod +x "$RUNNER_TEMP/tamigo-mcp"
+          tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ steps.ver.outputs.version }}-darwin-universal.tar.gz" tamigo-mcp
 
-      - name: Package desktop & tamio-mcp release assets (Linux)
+      - name: Package desktop & tamigo-mcp release assets (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p release-stage
@@ -127,21 +127,21 @@ jobs:
               [ -f "$f" ] && cp "$f" release-stage/
             done
           done
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp" ./cmd/tamio-mcp
-          tar -C "$RUNNER_TEMP" -czf "release-stage/tamio-mcp-${{ steps.ver.outputs.version }}-linux-amd64.tar.gz" tamio-mcp
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp" ./cmd/tamio-mcp
+          tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ steps.ver.outputs.version }}-linux-amd64.tar.gz" tamigo-mcp
 
-      - name: Package desktop & tamio-mcp release assets (Windows)
+      - name: Package desktop & tamigo-mcp release assets (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-stage | Out-Null
           $ver = "${{ steps.ver.outputs.version }}"
-          Compress-Archive -Path "${{ matrix.out_dir }}\*" -DestinationPath "release-stage\tamio-$ver-windows-amd64.zip" -Force
+          Compress-Archive -Path "${{ matrix.out_dir }}\*" -DestinationPath "release-stage\tamigo-$ver-windows-amd64.zip" -Force
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go build -trimpath -ldflags="-s -w" -o "$env:RUNNER_TEMP\tamio-mcp.exe" ./cmd/tamio-mcp
-          Compress-Archive -Path "$env:RUNNER_TEMP\tamio-mcp.exe" -DestinationPath "release-stage\tamio-mcp-$ver-windows-amd64.zip" -Force
+          go build -trimpath -ldflags="-s -w" -o "$env:RUNNER_TEMP\tamigo-mcp.exe" ./cmd/tamio-mcp
+          Compress-Archive -Path "$env:RUNNER_TEMP\tamigo-mcp.exe" -DestinationPath "release-stage\tamigo-mcp-$ver-windows-amd64.zip" -Force
 
       - name: Upload staged desktop assets
         uses: actions/upload-artifact@v4
@@ -180,7 +180,7 @@ jobs:
       - name: Stage unsigned IPA
         run: |
           mkdir -p release-stage
-          cp "build/ios-arm64/tamio-${{ steps.ver.outputs.version }}.ipa" "release-stage/tamio-${{ steps.ver.outputs.version }}-ios-unsigned.ipa"
+          cp "build/ios-arm64/tamigo-${{ steps.ver.outputs.version }}.ipa" "release-stage/tamigo-${{ steps.ver.outputs.version }}-ios-unsigned.ipa"
       - name: Upload staged iOS assets
         uses: actions/upload-artifact@v4
         with:
@@ -199,7 +199,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -246,9 +246,9 @@ jobs:
       - name: Stage Android artifacts
         run: |
           mkdir -p release-stage
-          cp "build/android/tamio-${{ steps.ver.outputs.version }}.apk" "release-stage/tamio-${{ steps.ver.outputs.version }}-android.apk"
-          if [ -f "build/android/tamio-${{ steps.ver.outputs.version }}.aab" ]; then
-            cp "build/android/tamio-${{ steps.ver.outputs.version }}.aab" "release-stage/tamio-${{ steps.ver.outputs.version }}-android.aab"
+          cp "build/android/tamigo-${{ steps.ver.outputs.version }}.apk" "release-stage/tamigo-${{ steps.ver.outputs.version }}-android.apk"
+          if [ -f "build/android/tamigo-${{ steps.ver.outputs.version }}.aab" ]; then
+            cp "build/android/tamigo-${{ steps.ver.outputs.version }}.aab" "release-stage/tamigo-${{ steps.ver.outputs.version }}-android.aab"
           fi
       - name: Upload staged Android assets
         uses: actions/upload-artifact@v4
