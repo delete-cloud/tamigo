@@ -377,7 +377,7 @@ func Page(app *state.AppState) ui.Element {
 								theme.EmptyStateIcon(
 									theme.IconServer,
 									"Save a server to reach it in one click",
-									app.T(i18n.KeyHomeEmpty),
+									func() string { return app.T(i18n.KeyHomeEmpty) },
 									"New Server",
 									func() { app.OpenServerEditor(nil) },
 								)

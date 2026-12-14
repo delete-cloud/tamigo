@@ -465,12 +465,14 @@ func renderProfileRow(app *state.AppState, vm *backupSectionState, prof domain.B
 		})
 
 		ui.Row().Style(rowCenterGapStyle, s.Shrink(0)).Children(func() {
-			theme.SmallButton(trLoc(loc, "Use Active", "设为当前"), theme.ButtonSecondary, func() {
-				if err := app.SetActiveBackupProfile(prof.ID); err != nil {
-					app.ShowToast(err.Error(), theme.ToneDanger)
-					return
-				}
-				app.ShowToast(trNow(app, "Active backend updated", "已切换当前备份后端"), theme.ToneOK)
+			ui.Show(func() bool { return !isActive() }, func() {
+				theme.SmallButton(trLoc(loc, "Use Active", "设为当前"), theme.ButtonSecondary, func() {
+					if err := app.SetActiveBackupProfile(prof.ID); err != nil {
+						app.ShowToast(err.Error(), theme.ToneDanger)
+						return
+					}
+					app.ShowToast(trNow(app, "Active backend updated", "已切换当前备份后端"), theme.ToneOK)
+				})
 			})
 			theme.IconButton(theme.IconPencil, trLoc(loc, "Edit", "编辑"), theme.ButtonGhost, theme.ButtonRegular, func() {
 				vm.openEditWizard(app, prof)

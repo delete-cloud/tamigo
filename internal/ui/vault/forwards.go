@@ -288,7 +288,7 @@ func (c *forwardsController) desktopTable(filteredMemo *ui.Memo[[]domain.PortFor
 			s.Align(s.Center),
 			s.Gap(theme.S2),
 		).Children(func() {
-			ui.Row().Style(s.Width(36), s.Shrink(0)).Children(func() {
+			ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
 				theme.CapsLabel("State", s.Color{})
 			})
 			ui.Row().Style(s.Width(104), s.Shrink(0)).Children(func() {
@@ -360,7 +360,7 @@ func (c *forwardsController) desktopRow(pf domain.PortForward) {
 		c.buildForwardContextMenu(m, rule)
 	}).Children(func() {
 		// StatusDotHalo
-		ui.Row().Style(s.Width(36), s.Shrink(0), s.Align(s.Center)).Children(func() {
+		ui.Row().Style(s.Width(54), s.Shrink(0), s.Align(s.Center)).Children(func() {
 			theme.StatusDotHalo(toneFn)
 		})
 

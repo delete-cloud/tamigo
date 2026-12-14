@@ -524,9 +524,6 @@ func EditorHost(app *state.AppState) ui.Element {
 				s.BorderColor(theme.CHairlineSolid),
 				s.Shadow(s.BoxShadow{Y: 16, Blur: 60, Color: s.RGBA(0, 0, 0, 0.22)}),
 				s.Overflow(s.Clip),
-				ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-				s.Enter(s.Opacity(0), s.Scale(0.96)),
-				s.Exit(s.Opacity(0), s.Scale(0.96)),
 			)
 
 			ec.dialogBody()

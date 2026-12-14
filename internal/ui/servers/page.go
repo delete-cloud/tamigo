@@ -170,14 +170,17 @@ func Page(app *state.AppState) ui.Element {
 			})
 		},
 		Trailing: func() {
-			theme.ButtonWith("Import…", theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
-				Tooltip("Import from SSH Config").
-				Label("Import SSH Config")
-
-			ctrl.redactionMenuButton()
-
-			theme.IconButton(theme.IconLayers, "Open Terminals…", theme.ButtonGhost, theme.ButtonRegular, func() {
-				ctrl.openQuickTerminal()
+			ui.Show(func() bool { return !isCompact.Get() }, func() {
+				theme.ButtonWith("Import…", theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
+					Tooltip("Import from SSH Config").
+					Label("Import SSH Config")
+				ctrl.redactionMenuButton()
+				theme.IconButton(theme.IconLayers, "Open Terminals…", theme.ButtonGhost, theme.ButtonRegular, func() {
+					ctrl.openQuickTerminal()
+				})
+			}, func() {
+				theme.IconButton(theme.IconImport, "Import SSH Config", theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
+					Label("Import SSH Config")
 			})
 		},
 		Primary: &theme.ToolbarAction{
@@ -349,47 +352,54 @@ func (c *controller) openQuickTerminal() {
 }
 
 func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSize ui.Reader[ui.Size]) {
-	showIdentity := ui.NewMemo(func() bool { return winSize.Get().Width >= 820 })
-	showMetrics := ui.NewMemo(func() bool { return winSize.Get().Width >= 980 })
-	showNet := ui.NewMemo(func() bool { return winSize.Get().Width >= 1140 })
-	showLastUsed := ui.NewMemo(func() bool { return winSize.Get().Width >= 1220 })
+	detailWidth := func() float32 {
+		w := winSize.Get().Width
+		if !theme.IsCompact(w) {
+			w -= theme.SidebarSpan
+		}
+		return w
+	}
+	showIdentity := ui.NewMemo(func() bool { return detailWidth() >= 680 })
+	showMetrics := ui.NewMemo(func() bool { return detailWidth() >= 820 })
+	showNet := ui.NewMemo(func() bool { return detailWidth() >= 960 })
+	showLastUsed := ui.NewMemo(func() bool { return detailWidth() >= 1120 })
 
 	theme.CardChrome(func() {
 		// Table Header Row
 		ui.Row().Style(tableHeaderRowStyle).Children(func() {
-			ui.Row().Style(s.Grow(1), s.MinWidth(170)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.MinWidth(180)).Children(func() {
 				theme.CapsLabel("Name", s.Color{})
 			})
-			ui.Row().Style(s.Width(175), s.Shrink(0)).Children(func() {
+			ui.Row().Style(s.Width(162), s.Shrink(0)).Children(func() {
 				theme.CapsLabel("Address", s.Color{})
 			})
 			ui.Show(showIdentity, func() {
-				ui.Row().Style(s.Width(138), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(108), s.Shrink(0)).Children(func() {
 					theme.CapsLabel("Identity", s.Color{})
 				})
 			})
 			ui.Show(showMetrics, func() {
-				ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(44), s.Shrink(0)).Children(func() {
 					theme.CapsLabel("CPU", s.Color{})
 				})
-				ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(44), s.Shrink(0)).Children(func() {
 					theme.CapsLabel("Mem", s.Color{})
 				})
-				ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(44), s.Shrink(0)).Children(func() {
 					theme.CapsLabel("Disk", s.Color{})
 				})
 			})
 			ui.Show(showNet, func() {
-				ui.Row().Style(s.Width(124), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(112), s.Shrink(0)).Children(func() {
 					theme.CapsLabel("Net", s.Color{})
 				})
 			})
 			ui.Show(showLastUsed, func() {
-				ui.Row().Style(s.Width(86), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(74), s.Shrink(0)).Children(func() {
 					theme.CapsLabel("Last used", s.Color{})
 				})
 			})
-			ui.Row().Style(s.Width(134), s.Shrink(0), s.Justify(s.End)).Children(func() {
+			ui.Row().Style(s.Width(136), s.Shrink(0), s.Justify(s.End)).Children(func() {
 				theme.CapsLabel("Actions", s.Color{})
 			})
 		})
@@ -443,9 +453,9 @@ func (c *controller) desktopRow(
 	})
 
 	row.Children(func() {
-		// Name + Flag + Group/Tag Pills + Optional Comment
-		ui.Column().Style(s.Grow(1), s.MinWidth(170), s.Gap(2)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+		// Name + Flag + Group Pill + Second-line Tags/Comment (clipped to prevent column overlap)
+		ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Overflow(s.Clip), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
 				if flag != "" {
 					ui.Text(flag).Style(s.FontSize(14), s.Shrink(0))
 				}
@@ -454,24 +464,33 @@ func (c *controller) desktopRow(
 						return "••••••"
 					}
 					return title
-				}).Style(theme.FBodyStrong, s.SingleLine(true))
+				}).Style(theme.FBodyStrong, s.SingleLine(true), s.MinWidth(0))
 				if g := strings.TrimSpace(machine.Group); g != "" {
-					theme.Tag(g, "", theme.TagAccent)
-				}
-				limit := min(2, len(tags))
-				for _, t := range tags[:limit] {
-					theme.Tag("#"+t, "", theme.TagNeutral)
+					ui.Row().Style(s.Shrink(0)).Children(func() {
+						theme.Tag(g, "", theme.TagAccent)
+					})
 				}
 			})
-			if comment := strings.TrimSpace(machine.Comment); comment != "" {
+			comment := strings.TrimSpace(machine.Comment)
+			if comment != "" || len(tags) > 0 {
 				ui.Show(func() bool { return c.redaction.Get() == domain.RedactedNone }, func() {
-					ui.Text(comment).Style(theme.FHelp, s.SingleLine(true))
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4), s.MinWidth(0)).Children(func() {
+						limit := min(2, len(tags))
+						for _, t := range tags[:limit] {
+							ui.Row().Style(s.Shrink(0)).Children(func() {
+								theme.Tag("#"+t, "", theme.TagNeutral)
+							})
+						}
+						if comment != "" {
+							ui.Text(comment).Style(theme.FHelp, s.SingleLine(true), s.MinWidth(0))
+						}
+					})
 				})
 			}
 		})
 
 		// Address (monospace user@host:port)
-		ui.Column().Style(s.Width(175), s.Shrink(0), s.Gap(1)).Children(func() {
+		ui.Column().Style(s.Width(162), s.Shrink(0), s.Overflow(s.Clip), s.Gap(1)).Children(func() {
 			ui.Text(func() string {
 				if c.redaction.Get() != domain.RedactedNone {
 					return "••••••"
@@ -485,28 +504,28 @@ func (c *controller) desktopRow(
 
 		// Identity / Auth Badge
 		ui.Show(showIdentity, func() {
-			ui.Row().Style(s.Width(138), s.Shrink(0), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Width(108), s.Shrink(0), s.Align(s.Center)).Children(func() {
 				theme.Tag(authLabel, authIcon, authTagStyle)
 			})
 		})
 
 		// Live CPU / Mem / Disk percentages
 		ui.Show(showMetrics, func() {
-			c.metricPercentCell(54, func() (float64, bool) {
+			c.metricPercentCell(44, func() (float64, bool) {
 				info := metricsFn()
 				if info == nil {
 					return 0, false
 				}
 				return float64(info.Processor.Summary.SumUsed), true
 			})
-			c.metricPercentCell(54, func() (float64, bool) {
+			c.metricPercentCell(44, func() (float64, bool) {
 				info := metricsFn()
 				if info == nil || info.Memory.MemTotal <= 0 {
 					return 0, false
 				}
 				return info.Memory.UsedPercent(), true
 			})
-			c.metricPercentCell(54, func() (float64, bool) {
+			c.metricPercentCell(44, func() (float64, bool) {
 				info := metricsFn()
 				if info == nil {
 					return 0, false
@@ -517,7 +536,7 @@ func (c *controller) desktopRow(
 
 		// Live Network Up/Down
 		ui.Show(showNet, func() {
-			ui.Row().Style(s.Width(124), s.Shrink(0), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Width(112), s.Shrink(0), s.Align(s.Center)).Children(func() {
 				ui.Text(func() string {
 					info := metricsFn()
 					if info == nil {
@@ -539,7 +558,7 @@ func (c *controller) desktopRow(
 
 		// Last Used
 		ui.Show(showLastUsed, func() {
-			ui.Row().Style(s.Width(86), s.Shrink(0), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Width(74), s.Shrink(0), s.Align(s.Center)).Children(func() {
 				ui.Text(formatRelativeTime(machine.LastConnection)).Style(
 					theme.FHelp,
 					theme.FTabular,
@@ -549,7 +568,7 @@ func (c *controller) desktopRow(
 		})
 
 		// Round Lucide Quick Actions: Terminal, SFTP, Monitor, Edit, Delete
-		ui.Row().Style(s.Width(134), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(theme.S1)).Children(func() {
+		ui.Row().Style(s.Width(136), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(theme.S1)).Children(func() {
 			c.quickActionButtons(machine)
 		})
 	})
