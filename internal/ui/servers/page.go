@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
@@ -16,42 +17,20 @@ import (
 
 const groupAll = "All"
 
-const (
-	authModeIdentity  = "Identity"
-	authModeSSHAgent  = "SSH Agent"
-	authMode1Password = "1Password Agent"
-	authModeNone      = "None (Tailscale SSH)"
-)
-
 type importCandidate struct {
 	Machine  domain.Machine
 	Selected *ui.Signal[bool]
+	Exists   bool
 }
 
 type controller struct {
 	app           *state.AppState
 	query         *ui.Signal[string]
 	selectedGroup *ui.Signal[string]
+	selectedID    *ui.Signal[uuid.UUID]
+	redaction     *ui.Signal[domain.RedactedLevel]
 
-	// Server editor panel signals.
-	editorOpen       *ui.Signal[bool]
-	editingID        *ui.Signal[uuid.UUID]
-	name             *ui.Signal[string]
-	address          *ui.Signal[string]
-	port             *ui.Signal[string]
-	username         *ui.Signal[string]
-	group            *ui.Signal[string]
-	tags             *ui.Signal[string]
-	authMode         *ui.Signal[string]
-	identityChoice   *ui.Signal[string]
-	proxyCommand     *ui.Signal[string]
-	sftpStartDir     *ui.Signal[string]
-	snippetChoice    *ui.Signal[string]
-	shellIntegration *ui.Signal[bool]
-	comment          *ui.Signal[string]
-	editorErr        *ui.Signal[string]
-
-	// ~/.ssh/config import panel signals.
+	// ~/.ssh/config import sheet signals.
 	importOpen       *ui.Signal[bool]
 	importText       *ui.Signal[string]
 	importErr        *ui.Signal[string]
@@ -63,22 +42,8 @@ func newController(app *state.AppState) *controller {
 		app:              app,
 		query:            ui.NewSignal(""),
 		selectedGroup:    ui.NewSignal(groupAll),
-		editorOpen:       ui.NewSignal(false),
-		editingID:        ui.NewSignal(uuid.Nil),
-		name:             ui.NewSignal(""),
-		address:          ui.NewSignal(""),
-		port:             ui.NewSignal("22"),
-		username:         ui.NewSignal(domain.DefaultSSHUsername),
-		group:            ui.NewSignal(""),
-		tags:             ui.NewSignal(""),
-		authMode:         ui.NewSignal(authModeIdentity),
-		identityChoice:   ui.NewSignal(""),
-		proxyCommand:     ui.NewSignal(""),
-		sftpStartDir:     ui.NewSignal(""),
-		snippetChoice:    ui.NewSignal(""),
-		shellIntegration: ui.NewSignal(false),
-		comment:          ui.NewSignal(""),
-		editorErr:        ui.NewSignal(""),
+		selectedID:       ui.NewSignal(uuid.Nil),
+		redaction:        ui.NewSignal(domain.RedactedNone),
 		importOpen:       ui.NewSignal(false),
 		importText:       ui.NewSignal(""),
 		importErr:        ui.NewSignal(""),
@@ -87,53 +52,47 @@ func newController(app *state.AppState) *controller {
 }
 
 var (
-	toolbarRowStyle = s.Of(
+	tableHeaderRowStyle = s.Of(
 		s.Width(s.Fill),
+		s.Height(theme.TableHeaderHeight),
+		s.PaddingX(theme.S3),
 		s.Align(s.Center),
-		s.Gap(theme.SpaceSM),
+		s.Gap(theme.S2),
 	)
-	pillsRowStyle = s.Of(
+	tableBodyRowStyle = s.Of(
 		s.Width(s.Fill),
+		s.MinHeight(theme.TableRowHeight),
+		s.PaddingX(theme.S3),
+		s.PaddingY(theme.S1),
+		s.Radius(theme.RadiusLG),
 		s.Align(s.Center),
-		s.Gap(theme.SpaceXS),
-		s.Wrap(true),
+		s.Gap(theme.S2),
+		s.Cursor(s.CursorPointer),
 	)
-	listColStyle = s.Of(
+	compactRowStyle = s.Of(
 		s.Width(s.Fill),
-		s.Gap(theme.SpaceSM),
+		s.MinHeight(56),
+		s.PaddingX(theme.S4),
+		s.PaddingY(theme.S3),
+		s.Gap(theme.S2),
 	)
-	rowCardStyle = s.Of(
-		s.Width(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Border),
-		s.Radius(theme.RadiusMD),
-	)
-	tableHeaderStyle = s.Of(
-		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceMD),
-		s.PaddingY(theme.SpaceXS),
-		s.Gap(theme.SpaceMD),
+	redactionBannerStyle = s.Of(
+		s.Height(theme.ControlHeight),
+		s.PaddingX(theme.S3),
+		s.Radius(theme.RadiusPill),
+		s.Background(theme.CPill),
 		s.Align(s.Center),
-	)
-	actionBtnsRowStyle = s.Of(
-		s.Align(s.Center),
-		s.Gap(theme.SpaceXS),
-		s.Wrap(true),
+		s.Gap(theme.S2),
+		s.Shrink(0),
 	)
 	errorBannerStyle = s.Of(
 		s.Width(s.Fill),
-		s.Padding(theme.SpaceSM),
-		s.Radius(theme.RadiusSM),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Danger),
-		s.Background(s.Palette.Surface),
-	)
-	scrollFillStyle = s.Of(
-		s.Width(s.Fill),
-		s.Grow(1),
+		s.PaddingX(theme.S3),
+		s.PaddingY(theme.S2),
+		s.Radius(theme.RadiusLG),
+		s.Background(theme.CDangerFill),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
 	)
 )
 
@@ -145,40 +104,8 @@ func OpenEditor(app *state.AppState, machineID *uuid.UUID) {
 	app.OpenServerEditor(machineID)
 }
 
-// EditorHost renders the global Server Editor scrim dialog whenever app.EditorTarget is non-nil
-// (Phase A contract stub; Phase B ui-manage replaces with Tamio's 540pt ServerEditorDialog).
-func EditorHost(app *state.AppState) ui.Element {
-	if app == nil {
-		return ui.Box().Style(s.Size(0, 0))
-	}
-	return ui.Box().Style(s.Width(0), s.Height(0)).Children(func() {
-		ui.Show(func() bool { return app.EditorTarget.Get() != nil }, func() {
-			ui.ZStack().Style(
-				s.Position(s.Absolute),
-				s.Top(0),
-				s.Right(0),
-				s.Bottom(0),
-				s.Left(0),
-				s.ZIndex(80),
-				s.Background(theme.CScrim),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			).Children(func() {
-				ui.Box().Style(s.Width(theme.EditorWidth)).Children(func() {
-					theme.Sheet("Server Editor", "", func() {
-						ui.Text("Server editor loading…").Style(theme.FBody)
-					}, func() {
-						theme.Button("Close", theme.ButtonSecondary, func() {
-							app.CloseServerEditor()
-						})
-					})
-				})
-			})
-		}, nil)
-	})
-}
-
-// Page renders the Servers directory, editor, and ~/.ssh/config importer.
+// Page renders Tamigo's Servers Manage page with Tamio's toolbar, group filter tabs,
+// server table / compact list, quick actions, and ~/.ssh/config import sheet.
 func Page(app *state.AppState) ui.Element {
 	if app == nil {
 		panic("servers.Page: AppState must not be nil")
@@ -202,9 +129,18 @@ func Page(app *state.AppState) ui.Element {
 		return append(groups, extra...)
 	}, slices.Equal)
 
+	effectiveGroup := ui.NewMemo(func() string {
+		cur := ctrl.selectedGroup.Get()
+		groups := groupsMemo.Get()
+		if cur != groupAll && !slices.Contains(groups, cur) {
+			return groupAll
+		}
+		return cur
+	})
+
 	filteredMemo := ui.NewMemoFunc(func() []domain.Machine {
 		q := strings.TrimSpace(ctrl.query.Get())
-		grp := ctrl.selectedGroup.Get()
+		grp := effectiveGroup.Get()
 		all := app.Machines.Get()
 		out := make([]domain.Machine, 0, len(all))
 		for _, m := range all {
@@ -217,9 +153,6 @@ func Page(app *state.AppState) ui.Element {
 			out = append(out, m)
 		}
 		slices.SortFunc(out, func(a, b domain.Machine) int {
-			if c := strings.Compare(strings.ToLower(a.Group), strings.ToLower(b.Group)); c != 0 {
-				return c
-			}
 			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		})
 		return out
@@ -230,188 +163,544 @@ func Page(app *state.AppState) ui.Element {
 		return theme.IsCompact(winSize.Get().Width)
 	})
 
-	return ui.Column().Style(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-		s.Padding(func() float32 {
-			if isCompact.Get() {
-				return theme.SpaceMD
-			}
-			return theme.SpaceXL
-		}),
-		s.Gap(theme.SpaceMD),
-	).Children(func() {
-		theme.SectionHeader(
-			func() string { return app.T(i18n.KeyNavServers) },
-			func() string {
-				n := len(app.Machines.Get())
-				return fmt.Sprintf("%d saved SSH hosts", n)
-			},
-			func() {
-				theme.Button(func() string { return app.T(i18n.KeyServersImportSSHConfig) }, theme.ButtonSecondary, ctrl.openImport)
-				theme.Button(func() string { return app.T(i18n.KeyServersAdd) }, theme.ButtonPrimary, ctrl.openCreate)
-			},
-		)
-
-		ui.Show(ctrl.editorOpen, func() {
-			ctrl.editorPanel()
-		})
-
-		ui.Show(ctrl.importOpen, func() {
-			ctrl.importPanel()
-		})
-
-		// Search & group filter bar.
-		ui.Row().Style(toolbarRowStyle).Children(func() {
-			ui.SearchField(ctrl.query).Placeholder("Search host, address, group, tag…").Label("Search servers").Style(s.Grow(1))
-		})
-
-		ui.Row().Style(pillsRowStyle).Children(func() {
-			ui.For(groupsMemo, func(g string) string { return g }, func(g string) {
-				groupName := g
-				ui.Button(groupName).Style(
-					s.PaddingX(theme.SpaceMD),
-					s.PaddingY(theme.SpaceXS),
-					s.Radius(theme.RadiusPill),
-					s.FontSize(theme.FontSM),
-					s.BorderWidth(1),
-					s.BorderColor(func() s.Color {
-						if ctrl.selectedGroup.Get() == groupName {
-							return s.Palette.Accent
-						}
-						return s.Palette.Border
-					}),
-					s.Background(func() s.Color {
-						if ctrl.selectedGroup.Get() == groupName {
-							return s.Palette.Accent
-						}
-						return s.Palette.Surface
-					}),
-					s.TextColor(func() s.Color {
-						if ctrl.selectedGroup.Get() == groupName {
-							return s.Palette.AccentText
-						}
-						return s.Palette.TextMuted
-					}),
-				).OnClick(func() {
-					ctrl.selectedGroup.Set(groupName)
-				})
+	tb := theme.ToolbarSpec{
+		Leading: func() {
+			ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && !isCompact.Get() }, func() {
+				ctrl.groupTabs(groupsMemo, effectiveGroup)
 			})
-		})
+		},
+		Trailing: func() {
+			theme.ButtonWith("Import…", theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
+				Tooltip("Import from SSH Config").
+				Label("Import SSH Config")
 
-		ui.ScrollView().Style(scrollFillStyle).Children(func() {
-			ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
-				theme.EmptyState(
-					func() string { return app.T(i18n.KeyNavServers) },
-					func() string { return app.T(i18n.KeyHomeEmpty) },
-					func() {
-						theme.Button(func() string { return app.T(i18n.KeyServersAdd) }, theme.ButtonPrimary, ctrl.openCreate)
-					},
-				)
-			}, func() {
-				ui.Column().Style(listColStyle).Children(func() {
-					ui.Show(func() bool { return !isCompact.Get() }, func() {
-						ui.Row().Style(tableHeaderStyle).Children(func() {
-							ui.Text("SERVER").Style(theme.MutedStyle, s.Width(200), s.FontWeight(s.Semibold))
-							ui.Text("ENDPOINT").Style(theme.MutedStyle, s.Grow(1), s.FontWeight(s.Semibold))
-							ui.Text("AUTH").Style(theme.MutedStyle, s.Width(130), s.FontWeight(s.Semibold))
-							ui.Text("ACTIONS").Style(theme.MutedStyle, s.Width(250), s.FontWeight(s.Semibold))
+			ctrl.redactionMenuButton()
+
+			theme.IconButton(theme.IconLayers, "Open Terminals…", theme.ButtonGhost, theme.ButtonRegular, func() {
+				ctrl.openQuickTerminal()
+			})
+		},
+		Primary: &theme.ToolbarAction{
+			Title:   "New Server",
+			Icon:    theme.IconPlus,
+			Primary: true,
+			OnClick: func() { OpenEditor(app, nil) },
+		},
+		Search:       ctrl.query,
+		SearchPrompt: "Search servers",
+	}
+
+	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		theme.PageScaffold("", tb, true, func() {
+			theme.PageTitle(func() string { return app.T(i18n.KeyNavServers) }, "")
+
+			// Compact mode shows group filter pills below the page title.
+			ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
+				ctrl.groupTabs(groupsMemo, effectiveGroup)
+			})
+
+			ui.Show(func() bool { return ctrl.redaction.Get() != domain.RedactedNone }, func() {
+				ui.Row().Style(s.Width(s.Fill)).Children(func() {
+					ui.Row().Style(redactionBannerStyle).Children(func() {
+						theme.Icon(theme.IconEyeOff, 13, s.Palette.TextMuted)
+						ui.Text(func() string {
+							if ctrl.redaction.Get() == domain.RedactedAll {
+								return "Names and addresses hidden"
+							}
+							return "Addresses hidden"
+						}).Style(theme.FBody, s.TextColor(s.Palette.TextMuted))
+						theme.SmallButton("Show", theme.ButtonSecondary, func() {
+							ctrl.redaction.Set(domain.RedactedNone)
 						})
 					})
-
-					ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
-						ctrl.machineItem(m, isCompact)
+				})
+			})
+		}, func() {
+			ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
+				theme.EmptyStateIcon(
+					theme.IconServer,
+					"No servers yet",
+					func() string { return app.T(i18n.KeyHomeEmpty) },
+					"New Server",
+					func() { OpenEditor(app, nil) },
+				)
+			}, func() {
+				ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+					theme.EmptyStateIcon(
+						theme.IconSearch,
+						"No matches",
+						"Try another search query or switch the group filter.",
+						"",
+						nil,
+					)
+				}, func() {
+					ui.Show(isCompact, func() {
+						ctrl.compactList(filteredMemo)
+					}, func() {
+						ctrl.desktopTable(filteredMemo, winSize)
 					})
 				})
 			})
 		})
+
+		// Mount ~/.ssh/config import modal dialog.
+		ctrl.importDialog()
 	})
 }
 
-func (c *controller) machineItem(m domain.Machine, isCompact *ui.Memo[bool]) {
-	machine := m
-	authLabel, authTone := c.resolveAuthBadge(machine)
-	endpoint := formatEndpoint(machine, c.lookupRedactedIdentity(machine))
-	title := strings.TrimSpace(machine.Name)
-	if title == "" {
-		title = machine.RemoteAddress
-	}
-
-	ui.Column().Style(rowCardStyle).Children(func() {
-		ui.Show(isCompact, func() {
-			// Compact mobile card layout.
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-				ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-					ui.Text(title).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-					ui.Text(endpoint).Style(theme.MutedStyle)
-				})
-				theme.Badge(authLabel, authTone)
-			})
-			c.tagsAndGroupRow(machine)
-			c.actionButtons(machine)
-		}, func() {
-			// Desktop table row layout.
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.SpaceMD)).Children(func() {
-				ui.Column().Style(s.Width(200), s.Gap(2)).Children(func() {
-					ui.Text(title).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-					c.tagsAndGroupRow(machine)
-				})
-				ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-					ui.Text(endpoint).Style(theme.MonoStyle)
-					if pc := machine.ProxyCommand(); pc != "" {
-						ui.Text("Proxy: " + pc).Style(theme.MutedStyle)
+func (c *controller) groupTabs(groupsMemo *ui.Memo[[]string], effectiveGroup *ui.Memo[string]) {
+	ui.Row().Style(
+		s.Align(s.Center),
+		s.Padding(2),
+		s.Gap(2),
+		s.Radius(8),
+		s.Background(theme.CTabTrack),
+		s.Wrap(true),
+	).Children(func() {
+		ui.For(groupsMemo, func(g string) string { return g }, func(g string) {
+			groupName := g
+			ui.ButtonBase().Style(
+				s.MinWidth(44),
+				s.Height(24),
+				s.PaddingX(10),
+				s.Radius(6),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if effectiveGroup.Get() == groupName {
+						return theme.CTabSelected
 					}
-				})
-				ui.Row().Style(s.Width(130), s.Align(s.Center)).Children(func() {
-					theme.Badge(authLabel, authTone)
-				})
-				ui.Row().Style(s.Width(250), s.Justify(s.End)).Children(func() {
-					c.actionButtons(machine)
-				})
+					return s.Transparent
+				}),
+				s.TextColor(s.Palette.Text),
+			).OnClick(func() {
+				c.selectedGroup.Set(groupName)
+			}).Children(func() {
+				ui.Text(groupName).Style(
+					s.FontSize(12.5),
+					s.FontWeight(func() s.Weight {
+						if effectiveGroup.Get() == groupName {
+							return s.Medium
+						}
+						return s.Regular
+					}),
+					s.SingleLine(true),
+				)
 			})
 		})
 	})
 }
 
-func (c *controller) tagsAndGroupRow(m domain.Machine) {
-	tags := m.Tags()
-	if strings.TrimSpace(m.Group) == "" && len(tags) == 0 {
+func (c *controller) redactionMenuButton() {
+	ui.ButtonBase().Style(
+		s.Width(theme.ControlHeight),
+		s.Height(theme.ControlHeight),
+		s.Radius(theme.RadiusPill),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Shrink(0),
+		s.Background(func() s.Color {
+			if c.redaction.Get() != domain.RedactedNone {
+				return theme.CAccentFill
+			}
+			return s.Transparent
+		}),
+		s.TextColor(func() s.Color {
+			if c.redaction.Get() != domain.RedactedNone {
+				return theme.CAccent
+			}
+			return s.Palette.TextMuted
+		}),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CFill7)),
+	).Tooltip("Privacy / Redaction").Label("Privacy").Menu(func(m *ui.Menu) {
+		cur := c.redaction.Peek()
+		m.Item("Show Everything").Icon(theme.MenuIcon(theme.IconEye)).Checked(cur == domain.RedactedNone).OnClick(func() {
+			c.redaction.Set(domain.RedactedNone)
+		})
+		m.Item("Hide Addresses").Icon(theme.MenuIcon(theme.IconEyeOff)).Checked(cur == domain.RedactedSensitive).OnClick(func() {
+			c.redaction.Set(domain.RedactedSensitive)
+		})
+		m.Item("Hide Names and Addresses").Icon(theme.MenuIcon(theme.IconEyeOff)).Checked(cur == domain.RedactedAll).OnClick(func() {
+			c.redaction.Set(domain.RedactedAll)
+		})
+	}).Children(func() {
+		ui.Show(func() bool { return c.redaction.Get() == domain.RedactedNone }, func() {
+			theme.Icon(theme.IconEye, 14, s.Color{})
+		}, func() {
+			theme.Icon(theme.IconEyeOff, 14, s.Color{})
+		})
+	})
+}
+
+func (c *controller) openQuickTerminal() {
+	if id := c.selectedID.Peek(); id != uuid.Nil {
+		if _, ok := c.app.MachineByID(id); ok {
+			c.app.OpenTerminalForMachine(id)
+			return
+		}
+	}
+	if all := c.app.Machines.Peek(); len(all) > 0 {
+		c.app.OpenTerminalForMachine(all[0].ID)
 		return
 	}
-	ui.Row().Style(s.Gap(theme.SpaceXS), s.Wrap(true), s.Align(s.Center)).Children(func() {
-		if g := strings.TrimSpace(m.Group); g != "" {
-			theme.Badge(g, theme.ToneAccent)
+	c.app.ShowToast("Add a server first to open a terminal", theme.ToneWarn)
+}
+
+func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSize ui.Reader[ui.Size]) {
+	showIdentity := ui.NewMemo(func() bool { return winSize.Get().Width >= 820 })
+	showMetrics := ui.NewMemo(func() bool { return winSize.Get().Width >= 980 })
+	showNet := ui.NewMemo(func() bool { return winSize.Get().Width >= 1140 })
+	showLastUsed := ui.NewMemo(func() bool { return winSize.Get().Width >= 1220 })
+
+	theme.CardChrome(func() {
+		// Table Header Row
+		ui.Row().Style(tableHeaderRowStyle).Children(func() {
+			ui.Row().Style(s.Grow(1), s.MinWidth(170)).Children(func() {
+				theme.CapsLabel("Name", s.Color{})
+			})
+			ui.Row().Style(s.Width(175), s.Shrink(0)).Children(func() {
+				theme.CapsLabel("Address", s.Color{})
+			})
+			ui.Show(showIdentity, func() {
+				ui.Row().Style(s.Width(138), s.Shrink(0)).Children(func() {
+					theme.CapsLabel("Identity", s.Color{})
+				})
+			})
+			ui.Show(showMetrics, func() {
+				ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
+					theme.CapsLabel("CPU", s.Color{})
+				})
+				ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
+					theme.CapsLabel("Mem", s.Color{})
+				})
+				ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
+					theme.CapsLabel("Disk", s.Color{})
+				})
+			})
+			ui.Show(showNet, func() {
+				ui.Row().Style(s.Width(124), s.Shrink(0)).Children(func() {
+					theme.CapsLabel("Net", s.Color{})
+				})
+			})
+			ui.Show(showLastUsed, func() {
+				ui.Row().Style(s.Width(86), s.Shrink(0)).Children(func() {
+					theme.CapsLabel("Last used", s.Color{})
+				})
+			})
+			ui.Row().Style(s.Width(134), s.Shrink(0), s.Justify(s.End)).Children(func() {
+				theme.CapsLabel("Actions", s.Color{})
+			})
+		})
+
+		theme.Hairline(false)
+
+		// Table Body Rows
+		ui.Column().Style(s.Width(s.Fill), s.PaddingTop(theme.S1), s.Gap(2)).Children(func() {
+			ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
+				c.desktopRow(m, showIdentity, showMetrics, showNet, showLastUsed)
+			})
+		})
+	}, s.Padding(theme.S2))
+}
+
+func (c *controller) desktopRow(
+	m domain.Machine,
+	showIdentity, showMetrics, showNet, showLastUsed *ui.Memo[bool],
+) {
+	machine := m
+	ident := c.lookupRedactedIdentity(machine)
+	authLabel, authIcon, authTagStyle := c.resolveAuthTag(machine, ident)
+	endpoint := formatEndpoint(machine, ident)
+	title := displayMachineName(machine)
+	flag := theme.Flag(title)
+	tags := machine.Tags()
+
+	metricsFn := func() *domain.ServerStatusInfo {
+		all := c.app.MetricsByMachine.Get()
+		if all == nil {
+			return nil
 		}
-		for _, tag := range tags {
-			theme.Badge("#"+tag, theme.ToneNeutral)
-		}
+		return all[machine.ID]
+	}
+
+	row := ui.Row().Style(
+		tableBodyRowStyle,
+		s.Background(func() s.Color {
+			if c.selectedID.Get() == machine.ID {
+				return theme.CRowSelected
+			}
+			return s.Transparent
+		}),
+		s.Hover(s.Background(theme.CRowHover)),
+	).OnClick(func() {
+		id := machine.ID
+		c.selectedID.Set(id)
+		c.app.SelectMachine(&id)
+	}).ContextMenu(func(menu *ui.Menu) {
+		c.buildContextMenu(menu, machine)
+	})
+
+	row.Children(func() {
+		// Name + Flag + Group/Tag Pills + Optional Comment
+		ui.Column().Style(s.Grow(1), s.MinWidth(170), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+				if flag != "" {
+					ui.Text(flag).Style(s.FontSize(14), s.Shrink(0))
+				}
+				ui.Text(func() string {
+					if c.redaction.Get() == domain.RedactedAll {
+						return "••••••"
+					}
+					return title
+				}).Style(theme.FBodyStrong, s.SingleLine(true))
+				if g := strings.TrimSpace(machine.Group); g != "" {
+					theme.Tag(g, "", theme.TagAccent)
+				}
+				limit := min(2, len(tags))
+				for _, t := range tags[:limit] {
+					theme.Tag("#"+t, "", theme.TagNeutral)
+				}
+			})
+			if comment := strings.TrimSpace(machine.Comment); comment != "" {
+				ui.Show(func() bool { return c.redaction.Get() == domain.RedactedNone }, func() {
+					ui.Text(comment).Style(theme.FHelp, s.SingleLine(true))
+				})
+			}
+		})
+
+		// Address (monospace user@host:port)
+		ui.Column().Style(s.Width(175), s.Shrink(0), s.Gap(1)).Children(func() {
+			ui.Text(func() string {
+				if c.redaction.Get() != domain.RedactedNone {
+					return "••••••"
+				}
+				return endpoint
+			}).Style(theme.FCode, s.SingleLine(true))
+			if pc := machine.ProxyCommand(); pc != "" {
+				ui.Text("via ProxyCommand").Style(theme.FHelp, s.SingleLine(true))
+			}
+		})
+
+		// Identity / Auth Badge
+		ui.Show(showIdentity, func() {
+			ui.Row().Style(s.Width(138), s.Shrink(0), s.Align(s.Center)).Children(func() {
+				theme.Tag(authLabel, authIcon, authTagStyle)
+			})
+		})
+
+		// Live CPU / Mem / Disk percentages
+		ui.Show(showMetrics, func() {
+			c.metricPercentCell(54, func() (float64, bool) {
+				info := metricsFn()
+				if info == nil {
+					return 0, false
+				}
+				return float64(info.Processor.Summary.SumUsed), true
+			})
+			c.metricPercentCell(54, func() (float64, bool) {
+				info := metricsFn()
+				if info == nil || info.Memory.MemTotal <= 0 {
+					return 0, false
+				}
+				return info.Memory.UsedPercent(), true
+			})
+			c.metricPercentCell(54, func() (float64, bool) {
+				info := metricsFn()
+				if info == nil {
+					return 0, false
+				}
+				return maxDiskPercent(info.FileSystem)
+			})
+		})
+
+		// Live Network Up/Down
+		ui.Show(showNet, func() {
+			ui.Row().Style(s.Width(124), s.Shrink(0), s.Align(s.Center)).Children(func() {
+				ui.Text(func() string {
+					info := metricsFn()
+					if info == nil {
+						return "—"
+					}
+					rx, tx, ok := totalNetRates(info.Network)
+					if !ok {
+						return "—"
+					}
+					return fmt.Sprintf("↑%s ↓%s", formatRateShort(tx), formatRateShort(rx))
+				}).Style(
+					s.FontSize(theme.FontCode),
+					theme.FTabular,
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+				)
+			})
+		})
+
+		// Last Used
+		ui.Show(showLastUsed, func() {
+			ui.Row().Style(s.Width(86), s.Shrink(0), s.Align(s.Center)).Children(func() {
+				ui.Text(formatRelativeTime(machine.LastConnection)).Style(
+					theme.FHelp,
+					theme.FTabular,
+					s.SingleLine(true),
+				)
+			})
+		})
+
+		// Round Lucide Quick Actions: Terminal, SFTP, Monitor, Edit, Delete
+		ui.Row().Style(s.Width(134), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(theme.S1)).Children(func() {
+			c.quickActionButtons(machine)
+		})
 	})
 }
 
-func (c *controller) actionButtons(m domain.Machine) {
+func (c *controller) metricPercentCell(width float32, valueFn func() (float64, bool)) {
+	ui.Row().Style(s.Width(width), s.Shrink(0), s.Align(s.Center)).Children(func() {
+		ui.Text(func() string {
+			v, ok := valueFn()
+			if !ok {
+				return "—"
+			}
+			return fmt.Sprintf("%.0f%%", v)
+		}).Style(
+			s.FontSize(theme.FontBody),
+			theme.FTabular,
+			s.SingleLine(true),
+			s.TextColor(func() s.Color {
+				v, ok := valueFn()
+				if !ok {
+					return s.Palette.TextMuted
+				}
+				return theme.UsageColor(v, s.Palette.Text)
+			}),
+		)
+	})
+}
+
+func (c *controller) compactList(filteredMemo *ui.Memo[[]domain.Machine]) {
+	theme.CardChrome(func() {
+		ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
+			machine := m
+			ident := c.lookupRedactedIdentity(machine)
+			authLabel, authIcon, authTagStyle := c.resolveAuthTag(machine, ident)
+			endpoint := formatEndpoint(machine, ident)
+			title := displayMachineName(machine)
+			flag := theme.Flag(title)
+			tags := machine.Tags()
+
+			ui.Column().Style(
+				compactRowStyle,
+				s.BorderWidth(0, 0, 0.5, 0),
+				s.BorderColor(s.Palette.Border),
+			).ContextMenu(func(menu *ui.Menu) {
+				c.buildContextMenu(menu, machine)
+			}).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+							if flag != "" {
+								ui.Text(flag).Style(s.FontSize(15), s.Shrink(0))
+							}
+							ui.Text(func() string {
+								if c.redaction.Get() == domain.RedactedAll {
+									return "••••••"
+								}
+								return title
+							}).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+							if g := strings.TrimSpace(machine.Group); g != "" {
+								theme.Tag(g, "", theme.TagAccent)
+							}
+						})
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+							ui.Text(func() string {
+								if c.redaction.Get() != domain.RedactedNone {
+									return "••••••"
+								}
+								return endpoint
+							}).Style(theme.FCode, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							theme.Tag(authLabel, authIcon, authTagStyle)
+						})
+					})
+					theme.Icon(theme.IconChevronRight, 14, theme.CInkTertiary)
+				})
+
+				if len(tags) > 0 {
+					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1), s.Wrap(true)).Children(func() {
+						for _, t := range tags {
+							theme.Tag("#"+t, "", theme.TagNeutral)
+						}
+					})
+				}
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					c.quickActionButtons(machine)
+				})
+			})
+		})
+	})
+}
+
+func (c *controller) quickActionButtons(machine domain.Machine) {
+	m := machine
+	theme.IconButton(theme.IconSquareTerminal, "Terminal", theme.ButtonSecondary, theme.ButtonSmall, func() {
+		c.app.OpenTerminalForMachine(m.ID)
+	})
+	theme.IconButton(theme.IconFolder, "SFTP", theme.ButtonGhost, theme.ButtonSmall, func() {
+		if startDir := strings.TrimSpace(m.FileTransferLoginPath()); startDir != "" {
+			c.app.OpenSFTPAtPath(m.ID, startDir)
+			return
+		}
+		c.app.OpenSFTPForMachine(m.ID)
+	})
+	theme.IconButton(theme.IconActivity, "Monitor", theme.ButtonGhost, theme.ButtonSmall, func() {
+		c.app.OpenMonitorForMachine(m.ID)
+	})
+	theme.IconButton(theme.IconPencil, "Edit", theme.ButtonGhost, theme.ButtonSmall, func() {
+		id := m.ID
+		OpenEditor(c.app, &id)
+	})
+	theme.IconButton(theme.IconTrash, "Delete", theme.ButtonGhost, theme.ButtonSmall, func() {
+		if err := c.app.DeleteMachine(m.ID); err != nil {
+			c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
+			return
+		}
+		c.app.ShowToast("Deleted server "+displayMachineName(m), theme.ToneOK)
+	})
+}
+
+func (c *controller) buildContextMenu(menu *ui.Menu, m domain.Machine) {
 	machine := m
-	ui.Row().Style(actionBtnsRowStyle).Children(func() {
-		theme.Button("Terminal", theme.ButtonPrimary, func() {
-			c.app.OpenTerminalForMachine(machine.ID)
-		})
-		theme.Button("SFTP", theme.ButtonSecondary, func() {
-			if startDir := strings.TrimSpace(machine.FileTransferLoginPath()); startDir != "" {
-				c.app.OpenSFTPAtPath(machine.ID, startDir)
-				return
-			}
-			c.app.OpenSFTPForMachine(machine.ID)
-		})
-		theme.Button("Edit", theme.ButtonGhost, func() {
-			c.openEdit(machine)
-		})
-		theme.Button("Delete", theme.ButtonDanger, func() {
-			if err := c.app.DeleteMachine(machine.ID); err != nil {
-				c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-				return
-			}
-			c.app.ShowToast("Deleted server "+machine.Name, theme.ToneOK)
-		})
+	menu.Item("Open Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+		c.app.OpenTerminalForMachine(machine.ID)
+	})
+	menu.Item("Open SFTP").Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+		if startDir := strings.TrimSpace(machine.FileTransferLoginPath()); startDir != "" {
+			c.app.OpenSFTPAtPath(machine.ID, startDir)
+			return
+		}
+		c.app.OpenSFTPForMachine(machine.ID)
+	})
+	menu.Item("Open Monitor").Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+		c.app.OpenMonitorForMachine(machine.ID)
+	})
+	menu.Separator()
+	menu.Item("Edit Server…").Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+		id := machine.ID
+		OpenEditor(c.app, &id)
+	})
+	menu.Item("Copy SSH Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		cmd := machine.SSHCommand(nil, true)
+		ui.Current().WriteClipboard(cmd)
+		c.app.ShowToast("Copied SSH command", theme.ToneOK)
+	})
+	menu.Separator()
+	menu.Item("Delete").Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		if err := c.app.DeleteMachine(machine.ID); err != nil {
+			c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
+			return
+		}
+		c.app.ShowToast("Deleted server "+displayMachineName(machine), theme.ToneOK)
 	})
 }
 
@@ -427,30 +716,39 @@ func (c *controller) lookupRedactedIdentity(m domain.Machine) *domain.RedactedId
 	return &ident
 }
 
-func (c *controller) resolveAuthBadge(m domain.Machine) (string, theme.Tone) {
+func (c *controller) resolveAuthTag(m domain.Machine, ident *domain.RedactedIdentity) (string, theme.IconName, theme.TagStyle) {
 	if m.SignsInWithoutCredentials() {
-		return "None (Tailscale)", theme.ToneAccent
+		return "None", theme.IconGlobe, theme.TagAccent
 	}
-	ident := c.lookupRedactedIdentity(m)
 	if ident == nil {
-		return "Missing Auth", theme.ToneWarn
+		return "Missing Auth", theme.IconTriangleAlert, theme.TagWarning
 	}
 	switch ident.AuthKind {
 	case domain.IdentityAuthAgent:
 		if ident.AgentName != "" {
-			return ident.AgentName, theme.ToneAccent
+			return ident.AgentName, theme.IconShieldCheck, theme.TagAccent
 		}
-		return "SSH Agent", theme.ToneAccent
+		return "SSH Agent", theme.IconShieldCheck, theme.TagAccent
 	case domain.IdentityAuthKey:
 		if ident.KeyAlgorithm != "" {
-			return "Key · " + ident.KeyAlgorithm, theme.ToneOK
+			return strings.ToUpper(ident.KeyAlgorithm), theme.IconKeyRound, theme.TagSuccess
 		}
-		return "SSH Key", theme.ToneOK
+		if !ident.IsPrivate && ident.DisplayName != "" {
+			return ident.DisplayName, theme.IconKeyRound, theme.TagSuccess
+		}
+		return "SSH Key", theme.IconKeyRound, theme.TagSuccess
 	case domain.IdentityAuthPassword:
-		return "Password", theme.ToneOK
+		return "Password", theme.IconLock, theme.TagSuccess
 	default:
-		return "Missing Auth", theme.ToneWarn
+		return "Missing Auth", theme.IconTriangleAlert, theme.TagWarning
 	}
+}
+
+func displayMachineName(m domain.Machine) string {
+	if name := strings.TrimSpace(m.Name); name != "" {
+		return name
+	}
+	return strings.TrimSpace(m.RemoteAddress)
 }
 
 func formatEndpoint(m domain.Machine, ident *domain.RedactedIdentity) string {
@@ -466,4 +764,67 @@ func formatEndpoint(m domain.Machine, ident *domain.RedactedIdentity) string {
 		return fmt.Sprintf("%s@%s", user, m.RemoteAddress)
 	}
 	return fmt.Sprintf("%s@%s:%s", user, m.RemoteAddress, port)
+}
+
+func maxDiskPercent(fs domain.FileSystemInfo) (float64, bool) {
+	if len(fs.Mounts) == 0 {
+		return 0, false
+	}
+	var maxPct float64
+	for _, mt := range fs.Mounts {
+		if float64(mt.Percent) > maxPct {
+			maxPct = float64(mt.Percent)
+		}
+	}
+	return maxPct, true
+}
+
+func totalNetRates(net domain.NetworkInfo) (rx, tx int64, ok bool) {
+	for _, iface := range net.Interfaces {
+		if iface.Device == "lo" || iface.Device == "lo0" {
+			continue
+		}
+		rx += iface.RxBytesPerSec
+		tx += iface.TxBytesPerSec
+		ok = true
+	}
+	return rx, tx, ok
+}
+
+func formatRateShort(bytesPerSec int64) string {
+	if bytesPerSec < 0 {
+		bytesPerSec = 0
+	}
+	switch {
+	case bytesPerSec >= 1024*1024*1024:
+		return fmt.Sprintf("%.1fG", float64(bytesPerSec)/(1024*1024*1024))
+	case bytesPerSec >= 1024*1024:
+		return fmt.Sprintf("%.1fM", float64(bytesPerSec)/(1024*1024))
+	case bytesPerSec >= 1024:
+		return fmt.Sprintf("%.0fK", float64(bytesPerSec)/1024)
+	default:
+		return fmt.Sprintf("%dB", bytesPerSec)
+	}
+}
+
+func formatRelativeTime(t time.Time) string {
+	if t.IsZero() || t.Unix() <= 0 {
+		return "Never"
+	}
+	d := time.Since(t)
+	if d < 0 {
+		return "Just now"
+	}
+	switch {
+	case d < time.Minute:
+		return "Just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return t.Format("Jan 2")
+	}
 }

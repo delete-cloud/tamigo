@@ -17,23 +17,47 @@ const (
 var (
 	errorBannerStyle = s.Of(
 		s.Width(s.Fill),
-		s.Padding(theme.SpaceSM),
-		s.Radius(theme.RadiusSM),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Danger),
-		s.Background(s.Palette.Surface),
-	)
-	listColStyle = s.Of(
-		s.Width(s.Fill),
-		s.Gap(theme.SpaceSM),
-	)
-	scrollFillStyle = s.Of(
-		s.Width(s.Fill),
-		s.Grow(1),
+		s.PaddingX(theme.S3),
+		s.PaddingY(theme.S2),
+		s.Radius(theme.RadiusLG),
+		s.Background(theme.CDangerFill),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
 	)
 )
 
-// Page renders the 3-tab Vault & Automation workspace (Identities, Snippets, Port Forwards).
+// IdentitiesPage renders Tamigo's standalone Identities Manage page with a master-detail
+// identity list, write-only secret badges, inline editor, Add/Edit sheet, and Ed25519 keygen sheet.
+func IdentitiesPage(app *state.AppState) ui.Element {
+	if app == nil {
+		panic("vault.IdentitiesPage: AppState must not be nil")
+	}
+	ctrl := newIdentitiesController(app)
+	return ctrl.page()
+}
+
+// SnippetsPage renders Tamigo's standalone Snippets Manage page with group filter tabs,
+// adaptive command tile cards, editor sheet, and multi-host Batch Run sheet.
+func SnippetsPage(app *state.AppState) ui.Element {
+	if app == nil {
+		panic("vault.SnippetsPage: AppState must not be nil")
+	}
+	ctrl := newSnippetsController(app)
+	return ctrl.page()
+}
+
+// ForwardsPage renders Tamigo's standalone Port Forward Manage page with Local (-L) / Remote (-R)
+// tunnel rows, StatusDotHalo, live tabular connection/byte stats, Start/Stop toggles, and editor sheet.
+func ForwardsPage(app *state.AppState) ui.Element {
+	if app == nil {
+		panic("vault.ForwardsPage: AppState must not be nil")
+	}
+	ctrl := newForwardsController(app)
+	return ctrl.page()
+}
+
+// Page renders the backward-compatible 3-tab Vault & Automation workspace
+// (Identities, Snippets, Port Forwards) powered by the Tamio-fidelity Manage pages.
 func Page(app *state.AppState) ui.Element {
 	if app == nil {
 		panic("vault.Page: AppState must not be nil")
@@ -44,83 +68,46 @@ func Page(app *state.AppState) ui.Element {
 	snipCtrl := newSnippetsController(app)
 	fwdCtrl := newForwardsController(app)
 
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
-	})
-
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-		s.Padding(func() float32 {
-			if isCompact.Get() {
-				return theme.SpaceMD
-			}
-			return theme.SpaceXL
-		}),
-		s.Gap(theme.SpaceMD),
+		s.MinWidth(0),
+		s.MinHeight(0),
 	).Children(func() {
-		theme.SectionHeader(
-			"Vault & Automation",
-			"SSH identities (write-only secrets), reusable snippets, and port forwarding tunnels",
-			nil,
-		)
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S6),
+			s.PaddingTop(theme.S3),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(theme.S3),
+			s.Shrink(0),
+		).Children(func() {
+			theme.TabStrip([]theme.TabItem{
+				{ID: tabIdentities, LabelFn: func() string { return app.T(i18n.KeyNavIdentities) }},
+				{ID: tabSnippets, LabelFn: func() string { return app.T(i18n.KeyNavSnippets) }},
+				{ID: tabForwards, LabelFn: func() string { return app.T(i18n.KeyNavPortForwards) }},
+			}, activeTab, nil)
+		})
 
-		theme.TabStrip([]theme.TabItem{
-			{ID: tabIdentities, LabelFn: func() string { return app.T(i18n.KeyNavIdentities) }},
-			{ID: tabSnippets, LabelFn: func() string { return app.T(i18n.KeyNavSnippets) }},
-			{ID: tabForwards, LabelFn: func() string { return app.T(i18n.KeyNavPortForwards) }},
-		}, activeTab, nil)
-
-		ui.DynamicOn(activeTab.Get, func(tab string) {
-			switch tab {
-			case tabSnippets:
-				snipCtrl.view()
-			case tabForwards:
-				fwdCtrl.view()
-			default:
-				identCtrl.view()
-			}
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.DynamicOn(activeTab.Get, func(tab string) {
+				switch tab {
+				case tabSnippets:
+					snipCtrl.page()
+				case tabForwards:
+					fwdCtrl.page()
+				default:
+					identCtrl.page()
+				}
+			})
 		})
 	})
 }
 
-func labeledField(label string, sig *ui.Signal[string], placeholder string, width float32) {
-	ui.Field(label, func() {
-		ui.TextInput(sig).Placeholder(placeholder).Style(s.Width(s.Fill))
-	}).Style(s.MinWidth(width), s.Grow(1))
-}
-
-// IdentitiesPage renders the standalone Identities Manage view (Phase A contract stub).
-func IdentitiesPage(app *state.AppState) ui.Element {
-	if app == nil {
-		panic("vault.IdentitiesPage: AppState must not be nil")
-	}
-	ctrl := newIdentitiesController(app)
-	return ui.Column().Style(theme.PageStyle).Children(func() {
-		ctrl.view()
-	})
-}
-
-// SnippetsPage renders the standalone Snippets Manage view (Phase A contract stub).
-func SnippetsPage(app *state.AppState) ui.Element {
-	if app == nil {
-		panic("vault.SnippetsPage: AppState must not be nil")
-	}
-	ctrl := newSnippetsController(app)
-	return ui.Column().Style(theme.PageStyle).Children(func() {
-		ctrl.view()
-	})
-}
-
-// ForwardsPage renders the standalone Port Forward Manage view (Phase A contract stub).
-func ForwardsPage(app *state.AppState) ui.Element {
-	if app == nil {
-		panic("vault.ForwardsPage: AppState must not be nil")
-	}
-	ctrl := newForwardsController(app)
-	return ui.Column().Style(theme.PageStyle).Children(func() {
-		ctrl.view()
+func fieldBlock(label string, control func()) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S1)).Children(func() {
+		ui.Text(label).Style(theme.FHelp, s.FontWeight(s.Medium))
+		control()
 	})
 }

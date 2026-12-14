@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -13,62 +14,156 @@ import (
 )
 
 func (c *controller) openImport() {
-	c.editorOpen.Set(false)
 	c.importErr.Set("")
 	c.importCandidates.Set([]importCandidate{})
 	c.importOpen.Set(true)
 }
 
-func (c *controller) importPanel() {
-	theme.Card(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-			ui.Text("Import ~/.ssh/config").Style(theme.SectionTitleStyle)
-			theme.Button("Close", theme.ButtonGhost, func() { c.importOpen.Set(false) })
-		})
+func (c *controller) importDialog() {
+	winSize := ui.Current().Size()
+	isCompact := ui.NewMemo(func() bool {
+		return theme.IsCompact(winSize.Get().Width)
+	})
 
-		ui.Text("Paste OpenSSH config entries or load your local ~/.ssh/config file to preview hosts before importing.").Style(theme.MutedStyle)
+	ui.DialogBase(c.importOpen, func(backdrop, panel ui.Element) {
+		backdrop.Style(
+			s.Background(theme.CScrim),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(func() float32 {
+				if isCompact.Get() {
+					return 0
+				}
+				return theme.S5
+			}),
+		)
+		panel.Style(
+			s.Width(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Px(640)
+			}),
+			s.MaxHeight(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Px(720)
+			}),
+			s.Overflow(s.Clip),
+			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
+			s.Enter(s.Opacity(0), s.Scale(0.96)),
+			s.Exit(s.Opacity(0), s.Scale(0.96)),
+		)
 
-		ui.Show(func() bool { return c.importErr.Get() != "" }, func() {
-			ui.Row().Style(errorBannerStyle).Children(func() {
-				ui.Text(c.importErr).Style(s.FontSize(theme.FontSM), s.TextColor(s.Palette.Danger))
-			})
-		})
+		theme.Sheet(
+			"Import from SSH Config",
+			"Discover OpenSSH hosts and choose which entries to import into Tamigo.",
+			func() {
+				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(480)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+						ui.Show(func() bool { return c.importErr.Get() != "" }, func() {
+							ui.Row().Style(errorBannerStyle).Children(func() {
+								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+								ui.Text(c.importErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
+							})
+						})
 
-		ui.TextArea(c.importText).
-			Placeholder("Host prod-web\n  HostName 203.0.113.10\n  User ubuntu\n  Port 22").
-			Lines(4, 10).
-			Label("SSH Config").
-			Style(s.Width(s.Fill))
+						ui.TextArea(c.importText).
+							Placeholder("Host prod-web\n  HostName 203.0.113.10\n  User ubuntu\n  Port 22").
+							Lines(4, 9).
+							Label("SSH Config").
+							Style(
+								s.Width(s.Fill),
+								s.Font("monospace"),
+								s.FontSize(theme.FontCode),
+								s.Radius(theme.RadiusLG),
+								s.Background(theme.CFill6),
+								s.BorderWidth(0.5),
+								s.BorderColor(theme.CFill8),
+							)
 
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Wrap(true)).Children(func() {
-			if canLoadLocalSSHConfig() {
-				theme.Button("Load ~/.ssh/config", theme.ButtonSecondary, c.loadLocalSSHConfig)
-			}
-			theme.Button("Preview Hosts", theme.ButtonSecondary, c.parseImportPreview)
-		})
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+							if canLoadLocalSSHConfig() {
+								theme.ButtonWith("Load ~/.ssh/config", theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, c.loadLocalSSHConfig)
+							}
+							theme.ButtonWith("Preview Hosts", theme.IconSearch, theme.ButtonSecondary, theme.ButtonSmall, c.parseImportPreview)
+						})
 
-		ui.Show(func() bool { return len(c.importCandidates.Get()) > 0 }, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceXS)).Children(func() {
-				ui.Text(func() string {
-					return fmt.Sprintf("Parsed %d host(s) — select which to import:", len(c.importCandidates.Get()))
-				}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
+						theme.HelpText("The original config file is never modified. One-time import, not background sync.", false)
 
-				ui.For(c.importCandidates, func(ic importCandidate) uuid.UUID { return ic.Machine.ID }, func(ic importCandidate) {
-					cand := ic
-					label := fmt.Sprintf("%s (%s)", cand.Machine.Name, formatEndpoint(cand.Machine, nil))
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.SpaceSM)).Children(func() {
-						ui.Checkbox(cand.Selected, label)
-						if pc := cand.Machine.ProxyCommand(); pc != "" {
-							theme.Badge("ProxyCommand", theme.ToneAccent)
-						}
+						ui.Show(func() bool { return len(c.importCandidates.Get()) > 0 }, func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2), s.PaddingTop(theme.S2)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+									ui.Text(func() string {
+										cands := c.importCandidates.Get()
+										selCount := 0
+										for _, ic := range cands {
+											if ic.Selected.Get() {
+												selCount++
+											}
+										}
+										return fmt.Sprintf("Parsed %d host(s) · %d selected", len(cands), selCount)
+									}).Style(theme.FBodyStrong)
+
+									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
+										theme.SmallButton("Select All", theme.ButtonGhost, func() {
+											for _, ic := range c.importCandidates.Peek() {
+												ic.Selected.Set(true)
+											}
+										})
+										theme.SmallButton("Deselect All", theme.ButtonGhost, func() {
+											for _, ic := range c.importCandidates.Peek() {
+												ic.Selected.Set(false)
+											}
+										})
+									})
+								})
+
+								ui.For(c.importCandidates, func(ic importCandidate) uuid.UUID { return ic.Machine.ID }, func(ic importCandidate) {
+									cand := ic
+									title := displayMachineName(cand.Machine)
+									flag := theme.Flag(title)
+									endpoint := formatEndpoint(cand.Machine, nil)
+									theme.Box(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
+												ui.Checkbox(cand.Selected, title)
+												if flag != "" {
+													ui.Text(flag).Style(s.FontSize(13), s.Shrink(0))
+												}
+											})
+											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1), s.Shrink(0)).Children(func() {
+												if cand.Machine.ProxyCommand() != "" {
+													theme.Tag("ProxyCommand", theme.IconLink, theme.TagAccent)
+												}
+												if cand.Exists {
+													theme.Tag("Exists", "", theme.TagWarning)
+												} else {
+													theme.Tag("Ready", theme.IconCheck, theme.TagSuccess)
+												}
+											})
+										})
+										ui.Text(endpoint).Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
+									})
+								})
+							})
+						})
 					})
 				})
-
-				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.SpaceSM), s.MarginTop(theme.SpaceSM)).Children(func() {
-					theme.Button("Import Selected", theme.ButtonPrimary, c.commitImport)
+			},
+			func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+					theme.HelpText("No changes until confirmed", false)
+					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
+							c.importOpen.Set(false)
+						})
+						theme.Button("Import Selected", theme.ButtonPrimary, c.commitImport)
+					})
 				})
-			})
-		})
+			},
+		)
 	})
 }
 
@@ -100,11 +195,21 @@ func (c *controller) parseImportPreview() {
 		c.importCandidates.Set([]importCandidate{})
 		return
 	}
+
+	existing := c.app.Machines.Peek()
 	cands := make([]importCandidate, len(parsed))
 	for i, m := range parsed {
+		exists := false
+		for _, ex := range existing {
+			if strings.EqualFold(ex.Name, m.Name) && strings.EqualFold(ex.RemoteAddress, m.RemoteAddress) {
+				exists = true
+				break
+			}
+		}
 		cands[i] = importCandidate{
 			Machine:  m,
-			Selected: ui.NewSignal(true),
+			Selected: ui.NewSignal(!exists),
+			Exists:   exists,
 		}
 	}
 	c.importErr.Set("")

@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/tunnel"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 	gossh "golang.org/x/crypto/ssh"
@@ -64,7 +64,16 @@ func assertNoSecretInTexts(t *testing.T, tt *ui.Tester, secrets ...string) {
 	}
 }
 
-func TestVaultIdentitiesRedactionAndEd25519Keygen(t *testing.T) {
+func mountPage(app *state.AppState, build func(*state.AppState) ui.Element) func() {
+	return func() {
+		app.SetPostFn(ui.Current().Post)
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			build(app)
+		})
+	}
+}
+
+func TestIdentitiesPageMasterDetailRedactionKeygenAndMobile(t *testing.T) {
 	app := newTestApp(t, nil)
 
 	const (
@@ -84,61 +93,45 @@ func TestVaultIdentitiesRedactionAndEd25519Keygen(t *testing.T) {
 		t.Fatalf("SaveIdentity: %v", err)
 	}
 
-	view := func() {
-		app.SetPostFn(ui.Current().Post)
-		ui.Themed(theme.Dark()).Style(theme.PageStyle).Children(func() {
-			Page(app)
-		})
-	}
-	tt := ui.NewTester(view, 1200, 800)
+	tt := ui.NewTester(mountPage(app, IdentitiesPage), 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
-	// Redacted badges and metadata must appear; secrets MUST NEVER appear.
-	for _, want := range []string{"Prod Root Key", "user: ops", "Password Stored", "Primary prod credential"} {
+	// Master-detail renders write-only badges and sealed private key row; secrets NEVER appear.
+	for _, want := range []string{"Prod Root Key", "user: ops", "Key · ED25519", "Password Stored", "ED25519 private key (write-only)"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing expected identity text %q in %v", want, tt.Texts())
 		}
 	}
 	assertNoSecretInTexts(t, tt, rawPassword, rawKeyBody, "BEGIN OPENSSH PRIVATE KEY")
 
-	// Opening Edit on existing identity MUST NOT populate or leak secrets into the UI tree.
-	if err := tt.Click("Edit"); err != nil {
-		t.Fatalf("Click(Edit): %v", err)
+	// Open Edit sheet and verify write-only non-leakage.
+	if err := tt.Click("Edit in Sheet"); err != nil {
+		t.Fatalf("Click(Edit in Sheet): %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Edit Identity (Secrets Write-Only)") {
-		t.Fatalf("expected Edit Identity panel, got: %v", tt.Texts())
+	if !tt.HasText("Edit Identity") {
+		t.Fatalf("expected Edit Identity sheet, got: %v", tt.Texts())
 	}
 	assertNoSecretInTexts(t, tt, rawPassword, rawKeyBody, "BEGIN OPENSSH PRIVATE KEY")
 
-	if err := tt.Click("Close"); err != nil {
-		t.Fatalf("Click(Close): %v", err)
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("Click(Cancel): %v", err)
 	}
 	tt.Frame()
 
-	// Generate Ed25519 key pair in New Identity form: public key shown & copyable, private key write-only.
-	if err := tt.Click("Add Identity"); err != nil {
-		t.Fatalf("Click(Add Identity): %v", err)
+	// Dedicated Generate Ed25519 Key sheet: public key shown & copyable, private key strictly NEVER rendered.
+	if err := tt.Click("Generate Ed25519"); err != nil {
+		t.Fatalf("Click(Generate Ed25519): %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("Name"); err != nil {
-		t.Fatalf("Click(Name): %v", err)
-	}
-	tt.Type("CI Ed25519 Key")
-	if err := tt.Click("Generate Ed25519 Key"); err != nil {
-		t.Fatalf("Click(Generate Ed25519 Key): %v", err)
-	}
-	tt.Frame()
-
-	if !tt.HasText("ssh-ed25519 ") {
-		t.Fatalf("expected generated ssh-ed25519 public key in UI, got: %v", tt.Texts())
+	if !tt.HasText("Private key sealed (write-only)") || !tt.HasText("ssh-ed25519 ") {
+		t.Fatalf("expected sealed Ed25519 keygen sheet with public key, got: %v", tt.Texts())
 	}
 	assertNoSecretInTexts(t, tt, "BEGIN OPENSSH PRIVATE KEY", "END OPENSSH PRIVATE KEY")
 
-	// Save generated identity and verify private key is persisted in encrypted vault while never rendered.
-	if err := tt.Click("Save"); err != nil {
-		t.Fatalf("Click(Save generated): %v", err)
+	if err := tt.Click("Save to Identities"); err != nil {
+		t.Fatalf("Click(Save to Identities): %v", err)
 	}
 	tt.Frame()
 
@@ -148,7 +141,7 @@ func TestVaultIdentitiesRedactionAndEd25519Keygen(t *testing.T) {
 	}
 	var genRed domain.RedactedIdentity
 	for _, r := range reds {
-		if r.Name == "CI Ed25519 Key" {
+		if r.Name == "Ed25519 Key" {
 			genRed = r
 		}
 	}
@@ -163,6 +156,36 @@ func TestVaultIdentitiesRedactionAndEd25519Keygen(t *testing.T) {
 		t.Fatalf("vault did not persist generated key pair properly")
 	}
 	assertNoSecretInTexts(t, tt, stored.PrivateKey, "BEGIN OPENSSH PRIVATE KEY")
+
+	// Also verify New Key sheet + Generate Ed25519 Key inline flow.
+	if err := tt.Click("New Key"); err != nil {
+		t.Fatalf("Click(New Key): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Focus("Sheet Identity Name"); err != nil {
+		t.Fatalf("Focus(Sheet Identity Name): %v", err)
+	}
+	tt.Type("CI Deploy Key")
+	if err := tt.Click("Generate Ed25519 Key"); err != nil {
+		t.Fatalf("Click(Generate Ed25519 Key): %v", err)
+	}
+	tt.Frame()
+	assertNoSecretInTexts(t, tt, "BEGIN OPENSSH PRIVATE KEY", "END OPENSSH PRIVATE KEY")
+	if err := tt.Click("Save"); err != nil {
+		t.Fatalf("Click(Save new key): %v", err)
+	}
+	tt.Frame()
+	if len(app.Identities.Peek()) != 3 {
+		t.Fatalf("expected 3 identities after New Key save, got %d", len(app.Identities.Peek()))
+	}
+
+	// Verify Mobile (390x844) compact list renders cleanly without leaking secrets.
+	tt.Resize(390, 844)
+	tt.Frame()
+	if !tt.HasText("Prod Root Key") || !tt.HasText("CI Deploy Key") {
+		t.Fatalf("mobile identities list missing items: %v", tt.Texts())
+	}
+	assertNoSecretInTexts(t, tt, rawPassword, rawKeyBody, stored.PrivateKey, "BEGIN OPENSSH PRIVATE KEY")
 
 	assertHealthy(t, tt)
 }
@@ -251,7 +274,7 @@ func startMockSSHExecServer(t *testing.T, handler func(cmd string) (stdout, stde
 	return h, p, hostSigner
 }
 
-func TestVaultSnippetsCRUDAndBatchRun(t *testing.T) {
+func TestSnippetsPageGridGroupFilterBatchRunAndMobile(t *testing.T) {
 	host, port, _ := startMockSSHExecServer(t, func(cmd string) (string, string, uint32) {
 		return "BATCH-OUT:" + strings.TrimSpace(cmd) + "\n", "", 0
 	})
@@ -269,37 +292,29 @@ func TestVaultSnippetsCRUDAndBatchRun(t *testing.T) {
 		t.Fatalf("SaveMachine: %v", err)
 	}
 
-	view := func() {
-		app.SetPostFn(ui.Current().Post)
-		ui.Themed(theme.Dark()).Style(theme.PageStyle).Children(func() {
-			Page(app)
-		})
-	}
-	tt := ui.NewTester(view, 1200, 800)
+	tt := ui.NewTester(mountPage(app, SnippetsPage), 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
-	// Switch to Snippets tab.
-	if err := tt.Click("Snippets"); err != nil {
-		t.Fatalf("Click(Snippets): %v", err)
+	if !tt.HasText("No snippets yet") {
+		t.Fatalf("expected empty snippets state, got: %v", tt.Texts())
 	}
-	tt.Frame()
 
-	// Create snippet via editor.
-	if err := tt.Click("Add Snippet"); err != nil {
-		t.Fatalf("Click(Add Snippet): %v", err)
+	// Create snippet via New Snippet sheet.
+	if err := tt.Click("New Snippet"); err != nil {
+		t.Fatalf("Click(New Snippet): %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("Name"); err != nil {
-		t.Fatalf("Click(Name): %v", err)
+	if err := tt.Focus("Snippet name"); err != nil {
+		t.Fatalf("Focus(Snippet name): %v", err)
 	}
 	tt.Type("Kernel Info")
-	if err := tt.Click("Group"); err != nil {
-		t.Fatalf("Click(Group): %v", err)
+	if err := tt.Focus("Snippet group"); err != nil {
+		t.Fatalf("Focus(Snippet group): %v", err)
 	}
 	tt.Type("Ops")
-	if err := tt.Click("Command"); err != nil {
-		t.Fatalf("Click(Command): %v", err)
+	if err := tt.Focus("Snippet command"); err != nil {
+		t.Fatalf("Focus(Snippet command): %v", err)
 	}
 	tt.Type("uname -r")
 	if err := tt.Click("Save"); err != nil {
@@ -321,7 +336,7 @@ func TestVaultSnippetsCRUDAndBatchRun(t *testing.T) {
 		t.Fatalf("unexpected TerminalRequests: %+v", reqs)
 	}
 
-	// Open Batch Run and execute against loopback SSH server.
+	// Open Batch Run sheet and execute against loopback SSH server.
 	if err := tt.Click("Batch Run"); err != nil {
 		t.Fatalf("Click(Batch Run): %v", err)
 	}
@@ -338,14 +353,25 @@ func TestVaultSnippetsCRUDAndBatchRun(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("BATCH-OUT:uname -r") || !tt.HasText("Exit 0") {
+	if !tt.HasText("BATCH-OUT:uname -r") || !tt.HasText("Exit 0") || !tt.HasText("1 of 1 succeeded") {
 		t.Fatalf("batch output did not appear in UI; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Close"); err != nil {
+		t.Fatalf("Click(Close batch): %v", err)
+	}
+	tt.Frame()
+
+	// Verify Mobile layout (390x844) renders snippet tile cleanly.
+	tt.Resize(390, 844)
+	tt.Frame()
+	if !tt.HasText("Kernel Info") || !tt.HasText("uname -r") {
+		t.Fatalf("mobile snippets view missing tile: %v", tt.Texts())
 	}
 
 	assertHealthy(t, tt)
 }
 
-func TestVaultPortForwardsCRUDAndLiveStatus(t *testing.T) {
+func TestForwardsPageCRUDLiveStatsAndMobile(t *testing.T) {
 	app := newTestApp(t, nil)
 
 	m := domain.Machine{
@@ -358,30 +384,22 @@ func TestVaultPortForwardsCRUDAndLiveStatus(t *testing.T) {
 		t.Fatalf("SaveMachine: %v", err)
 	}
 
-	view := func() {
-		app.SetPostFn(ui.Current().Post)
-		ui.Themed(theme.Dark()).Style(theme.PageStyle).Children(func() {
-			Page(app)
-		})
-	}
-	tt := ui.NewTester(view, 1200, 800)
+	tt := ui.NewTester(mountPage(app, ForwardsPage), 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
-	// Switch to Port Forwards tab.
-	if err := tt.Click("Port Forwards"); err != nil {
-		t.Fatalf("Click(Port Forwards): %v", err)
-	}
-	tt.Frame()
 	if !tt.HasText("No port forwards yet") {
 		t.Fatalf("expected empty port forwards state, got: %v", tt.Texts())
 	}
 
-	// Create a Local (-L) port forward rule using default prefilled ports/host.
-	if err := tt.Click("Add Port Forward"); err != nil {
-		t.Fatalf("Click(Add Port Forward): %v", err)
+	// Create Local (-L) port forward via sheet and verify live equivalent command preview.
+	if err := tt.Click("New Port Forward"); err != nil {
+		t.Fatalf("Click(New Port Forward): %v", err)
 	}
 	tt.Frame()
+	if !tt.HasText("This device :port → server → target") || !tt.HasText("ssh -N -L 8080:127.0.0.1:80") {
+		t.Fatalf("expected forward sheet lead & ssh command preview, got: %v", tt.Texts())
+	}
 	if err := tt.Click("Save"); err != nil {
 		t.Fatalf("Click(Save forward): %v", err)
 	}
@@ -395,11 +413,11 @@ func TestVaultPortForwardsCRUDAndLiveStatus(t *testing.T) {
 	if rule.BindPort != 8080 || rule.TargetPort != 80 || rule.TargetHost != "127.0.0.1" {
 		t.Fatalf("unexpected port forward rule: %+v", rule)
 	}
-	if !tt.HasText("Stopped") || !tt.HasExactText("Start") {
-		t.Fatalf("expected Stopped status and Start button, got: %v", tt.Texts())
+	if !tt.HasText("Stopped") || !tt.HasExactText("Start") || !tt.HasText("→ pg-bastion → 127.0.0.1:80") {
+		t.Fatalf("expected Stopped status, route, and Start button, got: %v", tt.Texts())
 	}
 
-	// Simulate tunnel becoming Active and assert reactive UI updates button to Stop + shows telemetry.
+	// Simulate tunnel becoming Active and verify live tabular stats + Stop toggle.
 	app.ForwardStatuses.Set(map[uuid.UUID]tunnel.TunnelStatus{
 		rule.ID: {
 			ID:          rule.ID,
@@ -411,18 +429,54 @@ func TestVaultPortForwardsCRUDAndLiveStatus(t *testing.T) {
 		},
 	})
 	tt.Frame()
-	wantStats := fmt.Sprintf("Active (127.0.0.1:8080) · 2 active conns · 1024 B in / 2048 B out")
-	if !tt.HasText(wantStats) || !tt.HasExactText("Stop") {
+	if !tt.HasText("Active · 2 conns · 1.0 KB ↓ / 2.0 KB ↑") || !tt.HasExactText("Stop") {
 		t.Fatalf("expected active tunnel stats and Stop button, got: %v", tt.Texts())
 	}
 
-	// Delete the rule.
+	// Verify Mobile compact layout renders cleanly.
+	tt.Resize(390, 844)
+	tt.Frame()
+	if !tt.HasText("→ pg-bastion → 127.0.0.1:80") || !tt.HasExactText("Stop") {
+		t.Fatalf("mobile port forward card missing route or Stop button: %v", tt.Texts())
+	}
+	if tt.HasExactText("DIRECTION") {
+		t.Fatalf("desktop table header DIRECTION should be hidden on compact width")
+	}
+
+	// Delete rule.
 	if err := tt.Click("Delete"); err != nil {
 		t.Fatalf("Click(Delete forward): %v", err)
 	}
 	tt.Frame()
 	if len(app.PortForwards.Peek()) != 0 {
 		t.Fatalf("expected port forward to be deleted")
+	}
+
+	assertHealthy(t, tt)
+}
+
+func TestVaultLegacyPageBackwardCompat(t *testing.T) {
+	app := newTestApp(t, nil)
+	tt := ui.NewTester(mountPage(app, Page), 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	if !tt.HasText("No identities yet") {
+		t.Fatalf("expected Identities tab by default, got: %v", tt.Texts())
+	}
+	if err := tt.Click("Snippets"); err != nil {
+		t.Fatalf("Click(Snippets tab): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("No snippets yet") {
+		t.Fatalf("expected Snippets tab content, got: %v", tt.Texts())
+	}
+	if err := tt.Click("Port Forwards"); err != nil {
+		t.Fatalf("Click(Port Forwards tab): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("No port forwards yet") {
+		t.Fatalf("expected Port Forwards tab content, got: %v", tt.Texts())
 	}
 
 	assertHealthy(t, tt)
