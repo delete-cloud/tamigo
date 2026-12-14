@@ -1,0 +1,239 @@
+//go:build !ios && !android
+
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/delete-cloud/tamio-go/internal/domain"
+)
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	// macOS sockaddr_un.sun_path has a 104-byte cap; os.MkdirTemp("", "tm-*") stays well under it.
+	dir, err := os.MkdirTemp("", "tm-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestUnixSocketRoundTripAndSecurity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket peercred test runs on unix platforms")
+	}
+
+	h := newTestHarness(t)
+	// Gate approvals via channel to test concurrent non-blocking ping during approval wait.
+	approvalStarted := make(chan struct{}, 1)
+	approvalRelease := make(chan struct{})
+	h.approver.fn = func(_ context.Context, req domain.MCPApprovalRequest) (domain.MCPApprovalDecision, error) {
+		select {
+		case approvalStarted <- struct{}{}:
+		default:
+		}
+		<-approvalRelease
+		return domain.MCPApprovalDecision{RequestID: req.ID, Approved: true, Scope: domain.ApprovalOnce}, nil
+	}
+
+	sockPath := filepath.Join(shortTempDir(t), "agent.sock")
+
+	// Refuse to overwrite an existing regular file
+	regularFile := filepath.Join(shortTempDir(t), "not-a-socket")
+	if err := os.WriteFile(regularFile, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+	if _, err := StartTransport(h.server, regularFile); err == nil {
+		t.Fatalf("expected error when socketPath points to an existing regular file")
+	}
+
+	tr, err := StartTransport(h.server, sockPath)
+	if err != nil {
+		t.Fatalf("StartTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	if !tr.IsRunning() || tr.Endpoint() != sockPath {
+		t.Fatalf("unexpected transport state: running=%v endpoint=%q", tr.IsRunning(), tr.Endpoint())
+	}
+
+	// Verify strict 0600 permissions on socket
+	info, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat socket: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected socket mode 0600, got %04o", perm)
+	}
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial unix socket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	reader := bufio.NewReader(conn)
+	send := func(msg string) {
+		t.Helper()
+		if _, err := io.WriteString(conn, msg+"\n"); err != nil {
+			t.Fatalf("write message: %v", err)
+		}
+	}
+	recv := func() map[string]any {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read reply: %v", err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(line), &out); err != nil {
+			t.Fatalf("unmarshal reply %q: %v", line, err)
+		}
+		return out
+	}
+
+	// 1. initialize + notification + list_hosts
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"socket-client"}}}`)
+	initResp := recv()
+	if initResp["result"].(map[string]any)["protocolVersion"] != ProtocolVersion {
+		t.Fatalf("unexpected init response: %v", initResp)
+	}
+	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	// 2. Send guarded add_host (blocks on approval) AND pipeline a ping behind it;
+	// ping MUST answer while add_host is still waiting for approval!
+	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_host","arguments":{"address":"10.1.2.3","name":"sock-host","auth":"none"}}}`)
+	select {
+	case <-approvalStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for add_host approval prompt")
+	}
+
+	send(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	pingResp := recv()
+	if int(pingResp["id"].(float64)) != 3 {
+		t.Fatalf("expected ping id=3 before blocked add_host, got %v", pingResp)
+	}
+
+	// Release approval and receive add_host response
+	close(approvalRelease)
+	addResp := recv()
+	if int(addResp["id"].(float64)) != 2 {
+		t.Fatalf("expected add_host id=2, got %v", addResp)
+	}
+	res := addResp["result"].(map[string]any)
+	if res["isError"].(bool) {
+		t.Fatalf("add_host over socket returned error: %v", res)
+	}
+	if !strings.Contains(res["content"].([]any)[0].(map[string]any)["text"].(string), "sock-host") {
+		t.Fatalf("expected sock-host in add_host reply: %v", res)
+	}
+
+	// Close removes socket file
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if tr.IsRunning() {
+		t.Fatalf("transport should not be running after Close")
+	}
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected socket file to be removed on Close, stat err=%v", err)
+	}
+}
+
+func TestLoopbackTokenTransportAuthAndRoundTrip(t *testing.T) {
+	h := newTestHarness(t)
+	epPath := filepath.Join(t.TempDir(), "agent.endpoint")
+
+	tr, err := StartLoopbackTransport(h.server, epPath)
+	if err != nil {
+		t.Fatalf("StartLoopbackTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// Verify 0600 permissions on endpoint file (on Unix)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(epPath)
+		if err != nil {
+			t.Fatalf("stat endpoint: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected endpoint file mode 0600, got %04o", perm)
+		}
+	}
+
+	ep, err := ReadLoopbackEndpoint(epPath)
+	if err != nil {
+		t.Fatalf("ReadLoopbackEndpoint: %v", err)
+	}
+	if len(ep.Token) != 64 || !strings.HasPrefix(ep.Address, "127.0.0.1:") {
+		t.Fatalf("unexpected loopback endpoint: %+v", ep)
+	}
+
+	// 1. Unauthenticated JSON-RPC without AUTH must be closed without replying
+	rawConn, err := net.Dial("tcp", ep.Address)
+	if err != nil {
+		t.Fatalf("dial raw tcp: %v", err)
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(rawConn, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
+	buf := make([]byte, 64)
+	n, readErr := rawConn.Read(buf)
+	_ = rawConn.Close()
+	if n > 0 || readErr == nil {
+		t.Fatalf("unauthenticated client should be rejected immediately, got n=%d err=%v", n, readErr)
+	}
+
+	// 2. Wrong bearer token must be rejected
+	badConn, err := net.Dial("tcp", ep.Address)
+	if err != nil {
+		t.Fatalf("dial raw tcp bad token: %v", err)
+	}
+	_ = badConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(badConn, "AUTH 0000000000000000000000000000000000000000000000000000000000000000\n")
+	n, readErr = badConn.Read(buf)
+	_ = badConn.Close()
+	if n > 0 || readErr == nil {
+		t.Fatalf("wrong bearer token should be rejected immediately, got n=%d err=%v", n, readErr)
+	}
+
+	// 3. Valid DialLoopbackEndpoint completes full JSON-RPC round-trip
+	authConn, err := DialLoopbackEndpoint(context.Background(), epPath)
+	if err != nil {
+		t.Fatalf("DialLoopbackEndpoint: %v", err)
+	}
+	defer func() { _ = authConn.Close() }()
+
+	_, err = io.WriteString(authConn, `{"jsonrpc":"2.0","id":7,"method":"ping"}`+"\n")
+	if err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	_ = authConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	line, err := bufio.NewReader(authConn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read ping reply: %v", err)
+	}
+	if !strings.Contains(line, `"id":7`) || !strings.Contains(line, `"result":{}`) {
+		t.Fatalf("unexpected loopback ping reply: %q", line)
+	}
+
+	// Close deletes endpoint file
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(epPath); !os.IsNotExist(err) {
+		t.Fatalf("expected endpoint file removed on Close, err=%v", err)
+	}
+}
