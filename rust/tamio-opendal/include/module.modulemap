@@ -1,0 +1,4 @@
+module CTamioOpenDAL {
+    header "tamio_opendal.h"
+    export *
+}
