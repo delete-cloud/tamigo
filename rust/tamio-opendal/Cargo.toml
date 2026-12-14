@@ -1,0 +1,61 @@
+[package]
+name = "tamio-opendal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Thin cross-platform C FFI wrapper over Apache OpenDAL 0.60 for Tamio"
+
+[lib]
+name = "tamio_opendal"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+futures = "0.3"
+opendal = { version = "0.60", default-features = false, features = [
+  "http-transport-reqwest-rustls-no-provider",
+  "reqsign-rustcrypto",
+  "layers-retry",
+  "layers-timeout",
+  "services-fs",
+  "services-s3",
+  "services-webdav",
+  "services-sftp",
+  "services-oss",
+  "services-cos",
+  "services-b2",
+  "services-gdrive",
+  "services-dropbox",
+  "services-onedrive",
+] }
+opendal-http-transport-reqwest = { version = "0.60", default-features = false, features = [
+  "rustls-no-provider",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "stream",
+  "rustls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+  "fs",
+  "io-util",
+  "net",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+strip = "debuginfo"
