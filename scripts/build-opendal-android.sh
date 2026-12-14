@@ -46,9 +46,13 @@ mkdir -p "$JNILIBS_DIR"
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 
 echo "==> Building libtamio_opendal.so for Android ABIs (${ABIS}, minSdk=${MIN_SDK})"
-# shellcheck disable=SC2086
-$CARGO_CMD ndk "${TARGET_ARGS[@]}" -p "$MIN_SDK" -o "$JNILIBS_DIR" \
-  build --manifest-path "$CRATE_DIR/Cargo.toml" "${PROFILE_ARGS[@]}"
+# cargo-ndk inspects Cargo.toml in CWD before forwarding flags to cargo.
+(
+  cd "$CRATE_DIR"
+  # shellcheck disable=SC2086
+  $CARGO_CMD ndk "${TARGET_ARGS[@]}" -p "$MIN_SDK" -o "$JNILIBS_DIR" \
+    build "${PROFILE_ARGS[@]}"
+)
 
 echo "==> Staged Android shared libraries under $JNILIBS_DIR"
 find "$JNILIBS_DIR" -name "libtamio_opendal.so" -exec ls -lh {} +
