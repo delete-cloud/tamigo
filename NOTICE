@@ -1,5 +1,5 @@
-Tamio-MyGo
-Copyright (c) 2026 Tamio-MyGo Contributors
+Tamigo (github.com/delete-cloud/tamio-mygo)
+Copyright (c) 2026 Tamigo Contributors
 
 This project is a clean-room cross-platform Go + MyGo rewrite inspired by Tamio,
 with encrypted multi-backend backups powered by Apache OpenDAL.
@@ -26,3 +26,8 @@ Third-Party Attributions & Licenses:
 4. Ghostty (libghostty-vt, via github.com/egoist/mygo/plugins/terminal)
    - Repository: https://github.com/ghostty-org/ghostty
    - License: MIT License
+
+5. Lucide Icons
+   - Repository: https://github.com/lucide-icons/lucide
+   - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2026.
+   - License: ISC License

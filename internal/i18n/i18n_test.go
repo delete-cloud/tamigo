@@ -26,8 +26,10 @@ func TestCatalogParityAndTypedKeys(t *testing.T) {
 
 	allTypedKeys := []Key{
 		KeyAppName, KeyAppTagline,
-		KeyNavHome, KeyNavServers, KeyNavTerminal, KeyNavFiles,
-		KeyNavIdentities, KeyNavSnippets, KeyNavPortForwards, KeyNavSettings,
+		KeyNavHome, KeyNavManage, KeyNavSessions, KeyNavServers,
+		KeyNavTerminal, KeyNavFiles, KeyNavMonitor,
+		KeyNavIdentities, KeyNavSnippets, KeyNavPortForwards,
+		KeyNavSettings, KeyNavMore,
 		KeyHomeTitle, KeyHomeEmpty,
 		KeyServersAdd, KeyServersImportSSHConfig,
 		KeyBackupTitle, KeyBackupSyncNow,
@@ -53,6 +55,9 @@ func TestCatalogParityAndTypedKeys(t *testing.T) {
 		t.Fatalf("SetLocale(fr-FR) = %v, want ErrUnsupportedLocale", err)
 	}
 
+	if got := cat.T(KeyAppName); got != "Tamigo" {
+		t.Fatalf("T(KeyAppName) = %q, want Tamigo", got)
+	}
 	// Verify formatting and locale switching.
 	if err := cat.SetLocale(LocaleZHCN); err != nil {
 		t.Fatalf("SetLocale(zh-CN): %v", err)

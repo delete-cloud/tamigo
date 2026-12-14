@@ -9,7 +9,9 @@ import (
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/terminal"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -34,172 +36,237 @@ type Pages struct {
 // LockAuthFunc authenticates an unlock attempt (defaults to AuthenticateLock).
 type LockAuthFunc func(ctx context.Context, reason string) error
 
-type routeEntry struct {
+type sidebarItemSpec struct {
 	route state.Route
+	icon  theme.IconName
 	label func(*state.AppState) string
+	badge func(*state.AppState) int
 }
 
-var navRoutes = []routeEntry{
-	{route: state.RouteHome, label: func(a *state.AppState) string { return a.T(i18n.KeyNavHome) }},
-	{route: state.RouteServers, label: func(a *state.AppState) string { return a.T(i18n.KeyNavServers) }},
-	{route: state.RouteTerminal, label: func(a *state.AppState) string { return a.T(i18n.KeyNavTerminal) }},
-	{route: state.RouteFiles, label: func(a *state.AppState) string { return a.T(i18n.KeyNavFiles) }},
-	{route: state.RouteVault, label: func(a *state.AppState) string {
-		if a.Locale.Get() == i18n.LocaleZHCN {
-			return "保险库"
-		}
-		return "Vault"
-	}},
-	{route: state.RouteSettings, label: func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) }},
+var manageNavItems = []sidebarItemSpec{
+	{
+		route: state.RouteServers,
+		icon:  theme.IconServer,
+		label: func(a *state.AppState) string { return a.T(i18n.KeyNavServers) },
+		badge: func(a *state.AppState) int { return len(a.Machines.Get()) },
+	},
+	{
+		route: state.RouteIdentities,
+		icon:  theme.IconKeyRound,
+		label: func(a *state.AppState) string { return a.T(i18n.KeyNavIdentities) },
+		badge: func(a *state.AppState) int { return len(a.Identities.Get()) },
+	},
+	{
+		route: state.RouteSnippets,
+		icon:  theme.IconCodeXML,
+		label: func(a *state.AppState) string { return a.T(i18n.KeyNavSnippets) },
+		badge: func(a *state.AppState) int { return len(a.Snippets.Get()) },
+	},
+	{
+		route: state.RoutePortForward,
+		icon:  theme.IconArrowLeftRight,
+		label: func(a *state.AppState) string { return a.T(i18n.KeyNavPortForwards) },
+		badge: func(a *state.AppState) int { return len(a.PortForwards.Get()) },
+	},
 }
+
+type sessionOwner struct {
+	machineID uuid.UUID
+	title     string
+	flag      string
+	terminals []*terminal.Tab
+	hasFiles  bool
+	hasMon    bool
+}
+
+type mobileMode string
+
+const (
+	mobileModeRoute    mobileMode = "route"
+	mobileModeSessions mobileMode = "sessions"
+	mobileModeMore     mobileMode = "more"
+)
 
 var (
 	shellRootStyle = s.Of(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 	)
-	sidebarBaseStyle = s.Of(
-		s.Width(220),
-		s.Height(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.BorderWidth(0, 1, 0, 0),
-		s.BorderColor(s.Palette.Border),
-	)
-	sidebarNavBtnStyle = s.Of(
+	sidebarRowBaseStyle = s.Of(
 		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceMD),
-		s.PaddingY(theme.SpaceSM),
-		s.Radius(theme.RadiusMD),
-		s.Justify(s.SpaceBetween),
+		s.Height(theme.DenseRowHeight),
+		s.Radius(8),
+		s.Direction(s.Horizontal),
 		s.Align(s.Center),
-		s.FontSize(theme.FontBase),
-		s.FontWeight(s.Medium),
+		s.Cursor(s.CursorPointer),
+		s.BorderWidth(0),
+		s.Padding(0),
 	)
-	mobileTopBarStyle = s.Of(
+	sidebarHeaderStyle = s.Of(
 		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceMD),
-		s.PaddingY(theme.SpaceSM),
-		s.Justify(s.SpaceBetween),
+		s.Height(32),
+		s.PaddingLeft(4),
+		s.PaddingBottom(3),
+		s.Align(s.Start),
+		s.Justify(s.End),
+	)
+	toastOverlayStyle = s.Of(
+		s.Position(s.Absolute),
+		s.Bottom(theme.S5),
+		s.Left(theme.S6),
+		s.Right(theme.S6),
+		s.ZIndex(60),
+		s.Justify(s.Center),
 		s.Align(s.Center),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
+	)
+	toastPillStyle = s.Of(
+		s.MaxWidth(460),
+		s.PaddingLeft(theme.S4),
+		s.PaddingRight(theme.S2),
+		s.PaddingY(theme.S2),
+		s.Gap(theme.S2),
+		s.Align(s.Center),
+		s.Radius(theme.RadiusPill),
+		s.Background(theme.CSurfaceSolid),
+		s.BorderWidth(0.5),
+		s.BorderColor(theme.CHairlineSolid),
+		s.Shadow(s.BoxShadow{Y: 8, Blur: 28, Color: s.RGBA(0, 0, 0, 0.18)}),
+	)
+	modalBackdropStyle = s.Of(
+		s.Position(s.Absolute),
+		s.Top(0),
+		s.Right(0),
+		s.Bottom(0),
+		s.Left(0),
+		s.ZIndex(85),
+		s.Background(theme.CScrim),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Padding(theme.S5),
+	)
+	lockCoverStyle = s.Of(
+		s.Position(s.Absolute),
+		s.Top(0),
+		s.Right(0),
+		s.Bottom(0),
+		s.Left(0),
+		s.ZIndex(100),
+		s.Background(theme.CWindow),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Padding(theme.S5),
 	)
 	mobileBottomBarStyle = s.Of(
 		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceXS),
-		s.PaddingY(theme.SpaceXS),
-		s.Gap(theme.SpaceXS),
-		s.Justify(s.SpaceBetween),
-		s.Align(s.Center),
 		s.Background(s.Palette.Surface),
-		s.BorderWidth(1, 0, 0, 0),
+		s.BorderWidth(0.5, 0, 0, 0),
 		s.BorderColor(s.Palette.Border),
+		s.PaddingTop(6),
+		s.PaddingX(theme.S1),
+		s.Align(s.Center),
+		s.Justify(s.SpaceAround),
 	)
 	mobileTabBtnStyle = s.Of(
 		s.Grow(1),
 		s.MinHeight(48),
-		s.PaddingX(theme.SpaceXS),
-		s.PaddingY(theme.SpaceSM),
+		s.Direction(s.Vertical),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Gap(3),
 		s.Radius(theme.RadiusMD),
-		s.Justify(s.Center),
-		s.Align(s.Center),
-		s.FontSize(theme.FontXS),
-		s.FontWeight(s.Semibold),
-	)
-	modalBackdropStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.RGBA(15, 23, 42, 0.72)),
-		s.Justify(s.Center),
-		s.Align(s.Center),
-		s.Padding(theme.SpaceXL),
-	)
-	modalCardStyle = s.Of(
-		s.Width(s.Fill),
-		s.MaxWidth(520),
-		s.Padding(theme.SpaceXL),
-		s.Gap(theme.SpaceMD),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.BorderStrong),
-		s.Radius(theme.RadiusLG),
-	)
-	lockCoverStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-		s.Justify(s.Center),
-		s.Align(s.Center),
-		s.Padding(theme.SpaceXL),
-	)
-	toastOverlayStyle = s.Of(
-		s.Position(s.Absolute),
-		s.Top(theme.SpaceMD),
-		s.Right(theme.SpaceMD),
-		s.MaxWidth(420),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Align(s.Center),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1),
-		s.Radius(theme.RadiusMD),
+		s.Background(s.Transparent),
+		s.BorderWidth(0),
+		s.Cursor(s.CursorPointer),
 	)
 )
 
-// Shell renders Tamio's top-level responsive navigation shell (Desktop left sidebar
-// vs Mobile top bar + bottom tab bar), global MCP approval modal, dismissible toast
-// banner, and platform-gated Biometric App Lock overlay.
+// Shell renders Tamigo's responsive root application shell (Desktop floating glass
+// sidebar + Mobile iOS-style 5-tab navigation) with Theme reactivity, Server Editor
+// host, Toast capsule, MCP Approval sheet, and Biometric Lock overlay.
 func Shell(app *state.AppState, pages Pages) ui.Element {
 	return ShellWithAuth(app, pages, AuthenticateLock)
 }
 
-// ShellWithAuth behaves like Shell with an injectable LockAuthFunc for deterministic testing.
+// ShellWithAuth renders Shell using a custom LockAuthFunc (enabling deterministic tests).
 func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Element {
 	if authFn == nil {
 		authFn = AuthenticateLock
 	}
+
 	lockErr := ui.NewSignal("")
 	unlocking := ui.NewSignal(false)
+	mMode := ui.NewSignal(mobileModeRoute)
+	mBackOrigin := ui.NewSignal(mobileModeRoute)
 
+	uiCtx := ui.Current()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(ui.Current().Size().Get().Width)
+		return theme.IsCompact(uiCtx.Size().Get().Width)
+	})
+	glassActive := ui.NewMemo(func() bool {
+		prefs := app.Preferences.Get()
+		return prefs.FrostedGlass && !uiCtx.Preferences().ReduceTransparency && uiCtx.Vibrancy().Get()
+	})
+	ui.Effect(func() {
+		if glassActive.Get() {
+			uiCtx.SetThemes(theme.LightGlass(), theme.DarkGlass())
+		} else {
+			uiCtx.SetThemes(theme.Light(), theme.Dark())
+		}
 	})
 
 	return ui.Themed(func() *ui.Theme {
+		glass := glassActive.Get()
 		switch app.Preferences.Get().Appearance {
 		case domain.AppearanceLight:
+			if glass {
+				return theme.LightGlass()
+			}
 			return theme.Light()
 		case domain.AppearanceDark:
+			if glass {
+				return theme.DarkGlass()
+			}
 			return theme.Dark()
 		default:
 			return nil
 		}
-	}).Style(shellRootStyle).Children(func() {
+	}).Style(
+		shellRootStyle,
+		s.Background(func() s.Color {
+			if glassActive.Get() && !isCompact.Get() {
+				return s.Transparent
+			}
+			return theme.CWindow
+		}),
+	).Children(func() {
 		ui.ZStack().Style(shellRootStyle).Children(func() {
-			// Primary workspace shell (hidden completely while Locked == true so no data shows).
+			// Gate all app content behind Biometric / App Lock overlay when locked.
 			ui.Show(func() bool { return !app.Locked.Get() }, func() {
-				ui.DynamicOn(isCompact.Get, func(compact bool) {
-					if compact {
-						renderMobileShell(app, pages)
-					} else {
-						renderDesktopShell(app, pages)
-					}
+				ui.Show(isCompact.Get, func() {
+					renderMobileShell(app, pages, mMode, mBackOrigin)
+				}, func() {
+					renderDesktopShell(app, pages, glassActive)
 				})
 			})
 
-			// Global dismissible Toast banner.
+			// Global Server Editor modal overlay (mounted over the full window).
+			if pages.EditorHost != nil {
+				ui.Show(func() bool { return !app.Locked.Get() }, func() {
+					pages.EditorHost(app)
+				})
+			}
+
+			// Global dismissible Toast capsule.
 			ui.Show(func() bool { return !app.Locked.Get() && app.Toast.Get() != nil }, func() {
 				renderToastBanner(app)
 			})
 
-			// Global MCP Approval modal when an agent requests permission.
+			// Global MCP Approval sheet.
 			ui.Show(func() bool { return !app.Locked.Get() && app.PendingApproval.Get() != nil }, func() {
 				renderMCPApprovalModal(app)
 			})
 
-			// Opaque Biometric / App Lock overlay when app.Locked is true.
+			// Opaque Biometric / App Lock overlay.
 			ui.Show(app.Locked.Get, func() {
 				renderLockOverlay(app, authFn, lockErr, unlocking)
 			})
@@ -207,186 +274,854 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 	})
 }
 
-func renderDesktopShell(app *state.AppState, pages Pages) {
-	ui.Row().Style(shellRootStyle).Children(func() {
-		// Left sidebar.
-		ui.Column().Style(
-			sidebarBaseStyle,
-			s.Background(func() s.Color {
-				prefs := app.Preferences.Get()
-				if prefs.FrostedGlass && !ui.Current().Preferences().ReduceTransparency {
-					if prefs.Appearance == domain.AppearanceDark {
-						return s.RGBA(17, 25, 39, 0.88)
-					}
-					return s.RGBA(255, 255, 255, 0.88)
-				}
-				return s.Palette.Surface
-			}),
+func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[bool]) {
+	termCtrl := terminal.Shared(app)
+	filesCtrl := files.Shared(app)
+
+	ui.ZStack().Style(shellRootStyle).Children(func() {
+		// Detail content column sits to the right of the floating sidebar card (SidebarSpan = 232pt).
+		// Always uses opaque CWindow fill so only the floating sidebar area reveals native VibrancySidebar.
+		ui.Box().Style(
+			s.Position(s.Absolute),
+			s.Top(0),
+			s.Right(0),
+			s.Bottom(0),
+			s.Left(theme.SidebarSpan),
+			s.Background(theme.CWindow),
+			s.Overflow(s.Clip),
 		).Children(func() {
-			// Brand header.
-			ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.SpaceXS), s.PaddingY(theme.SpaceSM), s.Gap(2)).Children(func() {
-				ui.Text(func() string { return app.T(i18n.KeyAppName) }).Style(theme.TitleStyle)
-				ui.Text(func() string { return app.T(i18n.KeyAppTagline) }).Style(theme.SubtitleStyle)
-			})
-
-			// 6 route navigation items.
-			ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Gap(theme.SpaceXS)).Children(func() {
-				for _, entry := range navRoutes {
-					item := entry
-					ui.Button(func() string {
-						label := item.label(app)
-						switch item.route {
-						case state.RouteServers:
-							if n := len(app.Machines.Get()); n > 0 {
-								return fmt.Sprintf("%s (%d)", label, n)
-							}
-						case state.RouteVault:
-							if n := len(app.Identities.Get()); n > 0 {
-								return fmt.Sprintf("%s (%d)", label, n)
-							}
-						}
-						return label
-					}).Style(
-						sidebarNavBtnStyle,
-						s.Background(func() s.Color {
-							if app.ActiveRoute.Get() == item.route {
-								return s.Palette.Selection
-							}
-							return s.Transparent
-						}),
-						s.TextColor(func() s.Color {
-							if app.ActiveRoute.Get() == item.route {
-								return s.Palette.Accent
-							}
-							return s.Palette.Text
-						}),
-					).OnClick(func() {
-						app.Navigate(item.route)
-					})
-				}
-			})
-
-			ui.Divider().Style(theme.DividerStyle)
-
-			// Footer status cluster: Sync status indicator + MCP badge.
-			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.PaddingTop(theme.SpaceSM)).Children(func() {
-				ui.Button(func() string {
-					return "Sync: " + syncStatusLabel(app, app.SyncStatus.Get().Status)
-				}).Style(
-					sidebarNavBtnStyle,
-					s.Background(s.Palette.SurfaceHover),
-					s.TextColor(s.Palette.Text),
-					s.FontSize(theme.FontSM),
-				).OnClick(func() {
-					app.Navigate(state.RouteSettings)
-				})
-
-				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.PaddingX(theme.SpaceXS)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
-						theme.DynamicStatusDot(func() theme.Tone {
-							return syncStatusTone(app.SyncStatus.Get().Status)
-						}, 8)
-						ui.Text(func() string {
-							return syncStatusLabel(app, app.SyncStatus.Get().Status)
-						}).Style(theme.MutedStyle)
-					})
-					theme.Badge(func() string {
-						if app.PendingApproval.Get() != nil {
-							return "MCP Approval"
-						}
-						st := app.MCPStatus()
-						if st.Running {
-							return "MCP Live"
-						}
-						if st.Supported {
-							return "MCP Idle"
-						}
-						return "MCP Off"
-					}, theme.ToneAccent)
-				})
-			})
+			renderActivePage(app, pages)
 		})
 
-		// Main content area.
-		ui.Box().Style(s.Grow(1), s.Height(s.Fill), s.Background(s.Palette.Background)).Children(func() {
-			renderActivePage(app, pages)
+		// Floating 216pt rounded-18 glass sidebar card (inset 8pt on top, left, bottom).
+		sidebarAttrs := []s.Attr{
+			s.Position(s.Absolute),
+			s.Top(theme.SidebarInset),
+			s.Left(theme.SidebarInset),
+			s.Bottom(theme.SidebarInset),
+			s.Width(theme.SidebarWidth),
+			s.Radius(theme.RadiusCard),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(0.5),
+			s.BorderColor(s.Palette.Border),
+			s.Overflow(s.Clip),
+			s.When(func() bool { return !glassActive.Get() }, s.Shadow(s.BoxShadow{Y: 3, Blur: 16, Color: theme.CCardShadow})),
+		}
+		ui.Column().Style(sidebarAttrs...).Children(func() {
+			// Traffic-light safe drag header inside the top of the floating sidebar card.
+			ui.Row().DragWindow().Style(
+				s.Width(s.Fill),
+				s.Shrink(0),
+				s.Height(func() float32 {
+					b := ui.Current().TitleBar().Get().Bottom
+					if b > 36 {
+						return b + 4
+					}
+					return 44
+				}),
+				s.PaddingX(14),
+				s.Align(s.Center),
+				s.Justify(s.End),
+			).Children(func() {
+				ui.Show(func() bool { return ui.Current().TitleBar().Get().Left == 0 }, func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						theme.SymbolTile(theme.IconSquareTerminal, 22, true)
+						ui.Text(func() string { return app.T(i18n.KeyAppName) }).Style(
+							s.FontSize(theme.FontBody),
+							s.FontWeight(s.Bold),
+							s.TextColor(s.Palette.Text),
+						)
+					})
+				})
+			})
+
+			// Scrollable main navigation list: Home · Manage · Sessions.
+			ui.ScrollView().Scrollbars(false).Style(
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinHeight(0),
+			).Children(func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.PaddingX(10),
+					s.PaddingBottom(theme.S3),
+				).Children(func() {
+					// Home.
+					renderSidebarPlaceRow(app, sidebarItemSpec{
+						route: state.RouteHome,
+						icon:  theme.IconHouse,
+						label: func(a *state.AppState) string { return a.T(i18n.KeyNavHome) },
+					})
+
+					// Manage section.
+					renderSidebarHeader(func() string { return app.T(i18n.KeyNavManage) })
+					for _, entry := range manageNavItems {
+						renderSidebarPlaceRow(app, entry)
+					}
+
+					// Sessions section (shown dynamically whenever any server has open Terminal/Files/Monitor).
+					owners := ui.NewMemoFunc(func() []sessionOwner {
+						return collectSessionOwners(app, termCtrl, filesCtrl)
+					}, nil)
+					ownersKey := ui.NewMemo(func() string {
+						return sessionOwnersKey(owners.Get())
+					})
+
+					ui.Show(func() bool { return ownersKey.Get() != "" }, func() {
+						renderSidebarHeader(func() string { return app.T(i18n.KeyNavSessions) })
+						ui.DynamicOn(ownersKey.Get, func(_ string) {
+							list := owners.Peek()
+							ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+								for _, owner := range list {
+									renderSidebarOwnerRows(app, termCtrl, filesCtrl, owner)
+								}
+							})
+						})
+					})
+				})
+			})
+
+			// Bottom-pinned footer: compact sync/MCP status pill + Settings row.
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Shrink(0),
+				s.PaddingX(10),
+				s.PaddingTop(theme.S2),
+				s.PaddingBottom(10),
+				s.Gap(6),
+			).Children(func() {
+				renderSidebarStatusFooter(app)
+				renderSidebarPlaceRow(app, sidebarItemSpec{
+					route: state.RouteSettings,
+					icon:  theme.IconSettings,
+					label: func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) },
+				})
+			})
 		})
 	})
 }
 
-func renderMobileShell(app *state.AppState, pages Pages) {
-	ui.Column().Style(shellRootStyle).Children(func() {
-		// Mobile top bar with safe-area top inset.
-		ui.Row().Style(
-			mobileTopBarStyle,
-			s.PaddingTop(func() float32 {
-				top := ui.Current().SafeArea().Get().Top
-				if top > theme.SpaceSM {
-					return top
-				}
-				return theme.SpaceSM
-			}),
+func renderSidebarHeader(titleFn func() string) {
+	ui.Column().Style(sidebarHeaderStyle).Children(func() {
+		ui.Text(titleFn).Style(
+			s.FontSize(theme.FontCaption),
+			s.FontWeight(s.Semibold),
+			s.TextColor(theme.CSidebarHeader),
+			s.SingleLine(true),
+		)
+	})
+}
+
+func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
+	isSelected := func() bool {
+		return app.ActiveRoute.Get() == item.route
+	}
+	ui.ButtonBase().Style(
+		sidebarRowBaseStyle,
+		s.Background(func() s.Color {
+			if isSelected() {
+				return theme.CSidebarSelect
+			}
+			return s.Transparent
+		}),
+		s.When(func() bool { return !isSelected() }, s.Hover(s.Background(theme.CFill6))),
+	).OnClick(func() {
+		app.Navigate(item.route)
+	}).Children(func() {
+		// 36.5pt icon column matching Tamio SidebarMetrics.medium (icon 15.5pt).
+		ui.Box().Style(
+			s.Width(36.5),
+			s.Height(theme.DenseRowHeight),
+			s.Shrink(0),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-				ui.Text(func() string { return app.T(i18n.KeyAppName) }).Style(theme.SectionTitleStyle)
-				ui.Text(func() string {
-					cur := app.ActiveRoute.Get()
-					for _, r := range navRoutes {
-						if r.route == cur {
-							return "· " + r.label(app)
-						}
+			ui.Icon(theme.IconSVG(item.icon)).Style(
+				s.Width(15.5),
+				s.Height(15.5),
+				s.Shrink(0),
+				s.TextColor(func() s.Color {
+					if isSelected() {
+						return s.Palette.Text
 					}
-					return ""
-				}).Style(theme.SubtitleStyle)
+					return theme.CSidebarIcon
+				}),
+			)
+		})
+
+		ui.Text(func() string { return item.label(app) }).Style(
+			s.FontSize(theme.FontBody),
+			s.FontWeight(func() s.Weight {
+				if isSelected() {
+					return s.Semibold
+				}
+				return s.Regular
+			}),
+			s.TextColor(s.Palette.Text),
+			s.SingleLine(true),
+			s.Grow(1),
+			s.MinWidth(0),
+		)
+
+		if item.badge != nil {
+			ui.Show(func() bool { return item.badge(app) > 0 }, func() {
+				ui.Text(func() string {
+					return fmt.Sprintf("%d", item.badge(app))
+				}).Style(
+					s.FontSize(theme.FontCaption),
+					theme.FTabular,
+					s.FontWeight(func() s.Weight {
+						if isSelected() {
+							return s.Semibold
+						}
+						return s.Regular
+					}),
+					s.TextColor(func() s.Color {
+						if isSelected() {
+							return theme.CSidebarCountOn
+						}
+						return theme.CSidebarCount
+					}),
+					s.PaddingRight(10),
+					s.Shrink(0),
+				)
 			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-				theme.DynamicStatusDot(func() theme.Tone {
-					return syncStatusTone(app.SyncStatus.Get().Status)
-				}, 8)
-				ui.Show(func() bool { return app.PendingApproval.Get() != nil }, func() {
-					theme.Badge("MCP!", theme.ToneWarn)
+		}
+	})
+}
+
+func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, filesCtrl *files.Controller, owner sessionOwner) {
+	multiTerm := len(owner.terminals) > 1
+	isOwnerSelected := func() bool {
+		r := app.ActiveRoute.Get()
+		if !r.IsSession() {
+			return false
+		}
+		if multiTerm && r == state.RouteTerminal {
+			return false
+		}
+		cur := app.ActiveSessionMachineID.Get()
+		return cur != nil && *cur == owner.machineID
+	}
+
+	displayName := owner.title
+	if owner.flag != "" {
+		displayName = owner.flag + " " + owner.title
+	}
+
+	activateOwner := func() {
+		id := owner.machineID
+		app.SetActiveSessionMachine(&id)
+		switch {
+		case len(owner.terminals) > 0:
+			termCtrl.SelectTab(owner.terminals[0].ID)
+			app.Navigate(state.RouteTerminal)
+		case owner.hasFiles:
+			app.Navigate(state.RouteFiles)
+		case owner.hasMon:
+			app.Navigate(state.RouteMonitor)
+		}
+	}
+
+	row := ui.ButtonBase().Style(
+		sidebarRowBaseStyle,
+		s.PaddingLeft(11),
+		s.PaddingRight(10),
+		s.Gap(theme.S2),
+		s.Background(func() s.Color {
+			if isOwnerSelected() {
+				return theme.CSidebarSelect
+			}
+			return s.Transparent
+		}),
+		s.When(func() bool { return !isOwnerSelected() }, s.Hover(s.Background(theme.CFill6))),
+	).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
+		m.Item("Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+			app.SwitchServerTool(owner.machineID, state.ToolTerminal)
+		})
+		m.Item("Files").Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+			app.SwitchServerTool(owner.machineID, state.ToolFiles)
+		})
+		m.Item("Monitor").Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+			app.SwitchServerTool(owner.machineID, state.ToolMonitor)
+		})
+		m.Separator()
+		m.Item("Close All Sessions").Danger().OnClick(func() {
+			for _, tab := range owner.terminals {
+				termCtrl.CloseTab(tab.ID)
+			}
+			if owner.hasMon {
+				app.CloseMonitorForMachine(owner.machineID)
+			}
+			if filesCtrl != nil && filesCtrl.Right != nil && filesCtrl.Right.MachineID.Peek() == owner.machineID {
+				filesCtrl.Right.MachineID.Set(uuid.Nil)
+			}
+			if cur := app.ActiveSessionMachineID.Peek(); cur != nil && *cur == owner.machineID {
+				app.SetActiveSessionMachine(nil)
+				app.Navigate(state.RouteHome)
+			}
+		})
+	})
+
+	row.Children(func() {
+		ui.Text(displayName).TruncateMiddle().Style(
+			s.FontSize(theme.FontBody),
+			s.FontWeight(func() s.Weight {
+				if isOwnerSelected() {
+					return s.Semibold
+				}
+				return s.Regular
+			}),
+			s.TextColor(s.Palette.Text),
+			s.SingleLine(true),
+			s.Grow(1),
+			s.MinWidth(0),
+		)
+		ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+			if len(owner.terminals) > 0 {
+				theme.Icon(theme.IconSquareTerminal, 11, s.Palette.TextMuted)
+			}
+			if owner.hasFiles {
+				theme.Icon(theme.IconFolder, 11, s.Palette.TextMuted)
+			}
+			if owner.hasMon {
+				theme.Icon(theme.IconActivity, 11, s.Palette.TextMuted)
+			}
+		})
+	})
+
+	// Sub-rows when a server has multiple open terminals.
+	if multiTerm {
+		for _, t := range owner.terminals {
+			tab := t
+			isTabSelected := func() bool {
+				return app.ActiveRoute.Get() == state.RouteTerminal && termCtrl.ActiveTabID.Get() == tab.ID
+			}
+			ui.ButtonBase().Style(
+				sidebarRowBaseStyle,
+				s.PaddingLeft(23),
+				s.PaddingRight(10),
+				s.Gap(6),
+				s.Background(func() s.Color {
+					if isTabSelected() {
+						return theme.CSidebarSelect
+					}
+					return s.Transparent
+				}),
+				s.When(func() bool { return !isTabSelected() }, s.Hover(s.Background(theme.CFill6))),
+			).OnClick(func() {
+				id := owner.machineID
+				app.SetActiveSessionMachine(&id)
+				termCtrl.SelectTab(tab.ID)
+				app.Navigate(state.RouteTerminal)
+			}).ContextMenu(func(m *ui.Menu) {
+				m.Item("Reconnect").Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
+					termCtrl.ReconnectTab(tab.ID)
 				})
+				m.Separator()
+				m.Item("Close Terminal").Danger().OnClick(func() {
+					termCtrl.CloseTab(tab.ID)
+				})
+			}).Children(func() {
+				theme.DynamicStatusDot(func() theme.Tone {
+					if tab.Status.Get() == terminal.StatusConnected {
+						return theme.ToneOK
+					}
+					return theme.ToneNeutral
+				}, 6)
+				ui.Text(func() string {
+					if title := strings.TrimSpace(tab.Title.Get()); title != "" {
+						return title
+					}
+					return tab.HostLabel
+				}).Style(
+					s.FontSize(theme.FontCode),
+					s.FontWeight(func() s.Weight {
+						if isTabSelected() {
+							return s.Semibold
+						}
+						return s.Regular
+					}),
+					s.TextColor(s.Palette.Text),
+					s.SingleLine(true),
+					s.Grow(1),
+					s.MinWidth(0),
+				)
+			})
+		}
+	}
+}
+
+func renderSidebarStatusFooter(app *state.AppState) {
+	ui.ButtonBase().Style(
+		s.Width(s.Fill),
+		s.Height(28),
+		s.PaddingX(theme.S2),
+		s.Radius(8),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(theme.S2),
+		s.Background(s.Transparent),
+		s.BorderWidth(0),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CFill6)),
+	).OnClick(func() {
+		app.Navigate(state.RouteSettings)
+	}).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0), s.Grow(1)).Children(func() {
+			theme.DynamicStatusDot(func() theme.Tone {
+				return syncStatusTone(app.SyncStatus.Get().Status)
+			}, 7)
+			ui.Text(func() string {
+				return syncStatusLabel(app, app.SyncStatus.Get().Status)
+			}).Style(theme.FHelp, s.SingleLine(true))
+		})
+		theme.Tag(func() string {
+			if app.PendingApproval.Get() != nil {
+				return "Approval"
+			}
+			st := app.MCPStatus()
+			if st.Running {
+				return "MCP"
+			}
+			return "MCP Off"
+		}, theme.IconSparkles, theme.TagAccent)
+	})
+}
+
+func collectSessionOwners(app *state.AppState, termCtrl *terminal.Controller, filesCtrl *files.Controller) []sessionOwner {
+	machines := app.Machines.Get()
+	machineByID := make(map[uuid.UUID]domain.Machine, len(machines))
+	for _, m := range machines {
+		machineByID[m.ID] = m
+	}
+
+	var order []uuid.UUID
+	byID := map[uuid.UUID]*sessionOwner{}
+	ensure := func(id uuid.UUID, fallback string) *sessionOwner {
+		if existing, ok := byID[id]; ok {
+			return existing
+		}
+		title := fallback
+		flag := ""
+		if m, ok := machineByID[id]; ok {
+			title = m.Name
+			if strings.TrimSpace(title) == "" {
+				title = m.RemoteAddress
+			}
+			flag = theme.Flag(title)
+		}
+		if title == "" {
+			title = "Session"
+		}
+		so := &sessionOwner{
+			machineID: id,
+			title:     title,
+			flag:      flag,
+		}
+		byID[id] = so
+		order = append(order, id)
+		return so
+	}
+
+	if termCtrl != nil {
+		for _, tab := range termCtrl.Tabs.Get() {
+			so := ensure(tab.MachineID, tab.HostLabel)
+			so.terminals = append(so.terminals, tab)
+		}
+	}
+	if filesCtrl != nil {
+		for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
+			if pane == nil {
+				continue
+			}
+			if pane.Kind.Get() == files.PaneRemote {
+				if id := pane.MachineID.Get(); id != uuid.Nil {
+					ensure(id, "Files").hasFiles = true
+				}
+			}
+		}
+	}
+	for _, id := range app.OpenMonitorIDs.Get() {
+		if id != uuid.Nil {
+			ensure(id, "Monitor").hasMon = true
+		}
+	}
+
+	out := make([]sessionOwner, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out
+}
+
+func sessionOwnersKey(owners []sessionOwner) string {
+	if len(owners) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, o := range owners {
+		b.WriteString(o.machineID.String())
+		b.WriteByte(':')
+		b.WriteString(o.title)
+		b.WriteByte(':')
+		for _, t := range o.terminals {
+			b.WriteString(t.ID)
+			b.WriteByte(',')
+		}
+		if o.hasFiles {
+			b.WriteByte('F')
+		}
+		if o.hasMon {
+			b.WriteByte('M')
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobileMode], mBackOrigin *ui.Signal[mobileMode]) {
+	termCtrl := terminal.Shared(app)
+	filesCtrl := files.Shared(app)
+
+	ui.Column().Style(shellRootStyle, s.Background(theme.CWindow)).Children(func() {
+		// Safe-area top inset spacer.
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Shrink(0),
+			s.Height(func() float32 {
+				return ui.Current().SafeArea().Get().Top
+			}),
+		)
+
+		// Compact back bar when viewing a pushed sub-page from More or Sessions.
+		showBackBar := ui.NewMemo(func() bool {
+			if mMode.Get() != mobileModeRoute {
+				return false
+			}
+			r := app.ActiveRoute.Get()
+			return r == state.RouteIdentities || r == state.RoutePortForward || r == state.RouteSettings ||
+				r == state.RouteTerminal || r == state.RouteFiles || r == state.RouteMonitor
+		})
+		ui.Show(showBackBar.Get, func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(40),
+				s.Shrink(0),
+				s.PaddingX(theme.S3),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(0, 0, 0.5, 0),
+				s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				theme.ButtonWith(func() string {
+					if mBackOrigin.Get() == mobileModeSessions {
+						return app.T(i18n.KeyNavSessions)
+					}
+					return app.T(i18n.KeyNavMore)
+				}, theme.IconChevronLeft, theme.ButtonGhost, theme.ButtonSmall, func() {
+					origin := mBackOrigin.Peek()
+					if origin == mobileModeSessions {
+						mMode.Set(mobileModeSessions)
+					} else {
+						mMode.Set(mobileModeMore)
+					}
+				})
+				ui.Text(func() string { return mobileRouteTitle(app, app.ActiveRoute.Get()) }).Style(theme.FBodyStrong)
+				ui.Box().Style(s.Width(48), s.Height(1))
 			})
 		})
 
-		// Main route viewport.
-		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Palette.Background)).Children(func() {
-			renderActivePage(app, pages)
+		// Main mobile viewport.
+		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.DynamicOn(mMode.Get, func(mode mobileMode) {
+				switch mode {
+				case mobileModeSessions:
+					renderMobileSessionsHub(app, termCtrl, filesCtrl, mMode, mBackOrigin)
+				case mobileModeMore:
+					renderMobileMoreHub(app, mMode, mBackOrigin)
+				default:
+					renderActivePage(app, pages)
+				}
+			})
 		})
 
-		// Mobile bottom tab bar with safe-area bottom inset and touch-safe targets.
+		// Tamio iOS 5-tab bottom bar: Home · Servers · Sessions · Snippets · More.
 		ui.Row().Style(
 			mobileBottomBarStyle,
 			s.PaddingBottom(func() float32 {
 				bottom := ui.Current().SafeArea().Get().Bottom
-				if bottom > theme.SpaceXS {
+				if bottom > 6 {
 					return bottom
 				}
-				return theme.SpaceXS
+				return 6
 			}),
 		).Children(func() {
-			for _, entry := range navRoutes {
-				item := entry
-				ui.Button(func() string { return item.label(app) }).Style(
-					mobileTabBtnStyle,
-					s.Background(func() s.Color {
-						if app.ActiveRoute.Get() == item.route {
-							return s.Palette.Selection
-						}
-						return s.Transparent
-					}),
-					s.TextColor(func() s.Color {
-						if app.ActiveRoute.Get() == item.route {
-							return s.Palette.Accent
-						}
-						return s.Palette.TextMuted
-					}),
-				).OnClick(func() {
-					app.Navigate(item.route)
+			renderMobileTab := func(icon theme.IconName, labelFn func() string, activeFn func() bool, onTap func()) {
+				ui.ButtonBase().Style(mobileTabBtnStyle).OnClick(onTap).Children(func() {
+					ui.Icon(theme.IconSVG(icon)).Style(
+						s.Width(20),
+						s.Height(20),
+						s.Shrink(0),
+						s.TextColor(func() s.Color {
+							if activeFn() {
+								return theme.CAccent
+							}
+							return s.Palette.TextMuted
+						}),
+					)
+					ui.Text(labelFn).Style(
+						s.FontSize(theme.FontAxis),
+						s.FontWeight(s.Medium),
+						s.SingleLine(true),
+						s.TextColor(func() s.Color {
+							if activeFn() {
+								return theme.CAccent
+							}
+							return s.Palette.TextMuted
+						}),
+					)
 				})
 			}
+
+			renderMobileTab(
+				theme.IconHouse,
+				func() string { return app.T(i18n.KeyNavHome) },
+				func() bool { return mMode.Get() == mobileModeRoute && app.ActiveRoute.Get() == state.RouteHome },
+				func() {
+					mMode.Set(mobileModeRoute)
+					app.Navigate(state.RouteHome)
+				},
+			)
+			renderMobileTab(
+				theme.IconServer,
+				func() string { return app.T(i18n.KeyNavServers) },
+				func() bool { return mMode.Get() == mobileModeRoute && app.ActiveRoute.Get() == state.RouteServers },
+				func() {
+					mMode.Set(mobileModeRoute)
+					app.Navigate(state.RouteServers)
+				},
+			)
+			renderMobileTab(
+				theme.IconSquareTerminal,
+				func() string { return app.T(i18n.KeyNavSessions) },
+				func() bool {
+					if mMode.Get() == mobileModeSessions {
+						return true
+					}
+					return mMode.Get() == mobileModeRoute && app.ActiveRoute.Get().IsSession()
+				},
+				func() {
+					mMode.Set(mobileModeSessions)
+				},
+			)
+			renderMobileTab(
+				theme.IconCodeXML,
+				func() string { return app.T(i18n.KeyNavSnippets) },
+				func() bool { return mMode.Get() == mobileModeRoute && app.ActiveRoute.Get() == state.RouteSnippets },
+				func() {
+					mMode.Set(mobileModeRoute)
+					app.Navigate(state.RouteSnippets)
+				},
+			)
+			renderMobileTab(
+				theme.IconEllipsis,
+				func() string { return app.T(i18n.KeyNavMore) },
+				func() bool {
+					if mMode.Get() == mobileModeMore {
+						return true
+					}
+					if mMode.Get() == mobileModeRoute {
+						r := app.ActiveRoute.Get()
+						return r == state.RouteIdentities || r == state.RoutePortForward || r == state.RouteSettings
+					}
+					return false
+				},
+				func() {
+					mMode.Set(mobileModeMore)
+				},
+			)
 		})
 	})
+}
+
+func renderMobileSessionsHub(app *state.AppState, termCtrl *terminal.Controller, filesCtrl *files.Controller, mMode, mBackOrigin *ui.Signal[mobileMode]) {
+	owners := ui.NewMemoFunc(func() []sessionOwner {
+		return collectSessionOwners(app, termCtrl, filesCtrl)
+	}, nil)
+	ownersKey := ui.NewMemo(func() string {
+		return sessionOwnersKey(owners.Get())
+	})
+
+	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S4), s.Gap(theme.S4)).Children(func() {
+			theme.PageTitle(func() string { return app.T(i18n.KeyNavSessions) }, "")
+
+			ui.Show(func() bool { return ownersKey.Get() == "" }, func() {
+				theme.EmptyStateIcon(
+					theme.IconSquareTerminal,
+					"No active sessions",
+					"Connect to a server from Home or Servers, or open Terminal / Files below.",
+					"",
+					nil,
+				)
+			}, func() {
+				ui.DynamicOn(ownersKey.Get, func(_ string) {
+					list := owners.Peek()
+					theme.Card(func() {
+						rows := make([]func(), 0, len(list))
+						for _, o := range list {
+							owner := o
+							rows = append(rows, func() {
+								renderMobileGroupedRow(theme.IconSquareTerminal, func() string { return owner.title }, nil, func() {
+									id := owner.machineID
+									app.SetActiveSessionMachine(&id)
+									mBackOrigin.Set(mobileModeSessions)
+									mMode.Set(mobileModeRoute)
+									switch {
+									case len(owner.terminals) > 0:
+										termCtrl.SelectTab(owner.terminals[0].ID)
+										app.Navigate(state.RouteTerminal)
+									case owner.hasFiles:
+										app.Navigate(state.RouteFiles)
+									default:
+										app.Navigate(state.RouteMonitor)
+									}
+								})
+							})
+						}
+						theme.DividedStack(rows...)
+					}, s.PaddingY(theme.S1), s.PaddingX(theme.S3))
+				})
+			})
+
+			// Quick open tools.
+			theme.Card(func() {
+				theme.DividedStack(
+					func() {
+						renderMobileGroupedRow(theme.IconSquareTerminal, func() string { return app.T(i18n.KeyNavTerminal) }, nil, func() {
+							mBackOrigin.Set(mobileModeSessions)
+							mMode.Set(mobileModeRoute)
+							app.Navigate(state.RouteTerminal)
+						})
+					},
+					func() {
+						renderMobileGroupedRow(theme.IconFolder, func() string { return app.T(i18n.KeyNavFiles) }, nil, func() {
+							mBackOrigin.Set(mobileModeSessions)
+							mMode.Set(mobileModeRoute)
+							app.Navigate(state.RouteFiles)
+						})
+					},
+				)
+			}, s.PaddingY(theme.S1), s.PaddingX(theme.S3))
+		})
+	})
+}
+
+func renderMobileMoreHub(app *state.AppState, mMode, mBackOrigin *ui.Signal[mobileMode]) {
+	openFromMore := func(route state.Route) {
+		mBackOrigin.Set(mobileModeMore)
+		mMode.Set(mobileModeRoute)
+		app.Navigate(route)
+	}
+
+	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S4), s.Gap(theme.S4)).Children(func() {
+			theme.PageTitle(func() string { return app.T(i18n.KeyNavMore) }, "")
+
+			theme.Card(func() {
+				theme.DividedStack(
+					func() {
+						renderMobileGroupedRow(
+							theme.IconKeyRound,
+							func() string { return app.T(i18n.KeyNavIdentities) },
+							func() string {
+								if n := len(app.Identities.Get()); n > 0 {
+									return fmt.Sprintf("%d", n)
+								}
+								return ""
+							},
+							func() { openFromMore(state.RouteIdentities) },
+						)
+					},
+					func() {
+						renderMobileGroupedRow(
+							theme.IconArrowLeftRight,
+							func() string { return app.T(i18n.KeyNavPortForwards) },
+							func() string {
+								if n := len(app.PortForwards.Get()); n > 0 {
+									return fmt.Sprintf("%d", n)
+								}
+								return ""
+							},
+							func() { openFromMore(state.RoutePortForward) },
+						)
+					},
+					func() {
+						renderMobileGroupedRow(
+							theme.IconFolder,
+							func() string { return app.T(i18n.KeyNavFiles) },
+							nil,
+							func() { openFromMore(state.RouteFiles) },
+						)
+					},
+				)
+			}, s.PaddingY(theme.S1), s.PaddingX(theme.S3))
+
+			theme.Card(func() {
+				renderMobileGroupedRow(
+					theme.IconSettings,
+					func() string { return app.T(i18n.KeyNavSettings) },
+					func() string { return syncStatusLabel(app, app.SyncStatus.Get().Status) },
+					func() { openFromMore(state.RouteSettings) },
+				)
+			}, s.PaddingY(theme.S1), s.PaddingX(theme.S3))
+		})
+	})
+}
+
+func renderMobileGroupedRow(icon theme.IconName, titleFn, detailFn func() string, onClick func()) {
+	ui.ButtonBase().Style(
+		s.Width(s.Fill),
+		s.MinHeight(44),
+		s.PaddingY(6),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(theme.S3),
+		s.Background(s.Transparent),
+		s.BorderWidth(0),
+		s.Cursor(s.CursorPointer),
+	).OnClick(onClick).Children(func() {
+		theme.SymbolTile(icon, 28, true)
+		ui.Text(titleFn).Style(theme.FBody, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+		if detailFn != nil {
+			ui.Show(func() bool { return detailFn() != "" }, func() {
+				ui.Text(detailFn).Style(theme.FHelp, theme.FTabular, s.Shrink(0))
+			})
+		}
+		theme.Icon(theme.IconChevronRight, 14, theme.CInkTertiary)
+	})
+}
+
+func mobileRouteTitle(app *state.AppState, route state.Route) string {
+	switch route {
+	case state.RouteIdentities:
+		return app.T(i18n.KeyNavIdentities)
+	case state.RoutePortForward:
+		return app.T(i18n.KeyNavPortForwards)
+	case state.RouteSettings:
+		return app.T(i18n.KeyNavSettings)
+	case state.RouteTerminal:
+		return app.T(i18n.KeyNavTerminal)
+	case state.RouteFiles:
+		return app.T(i18n.KeyNavFiles)
+	case state.RouteMonitor:
+		return app.T(i18n.KeyNavMonitor)
+	default:
+		return app.T(i18n.KeyAppName)
+	}
 }
 
 func renderActivePage(app *state.AppState, pages Pages) {
@@ -427,11 +1162,20 @@ func renderActivePage(app *state.AppState, pages Pages) {
 			}
 		case state.RouteVault:
 			builder = pages.Vault
+			if builder == nil {
+				builder = pages.Identities
+			}
 		case state.RouteSettings:
 			builder = pages.Settings
 		}
 		if builder == nil {
-			theme.EmptyState("Page unavailable", fmt.Sprintf("No view registered for route %q.", route), nil)
+			theme.EmptyStateIcon(
+				theme.IconCircleHelp,
+				"Page unavailable",
+				fmt.Sprintf("No view registered for route %q.", route),
+				"",
+				nil,
+			)
 			return
 		}
 		builder(app)
@@ -439,164 +1183,162 @@ func renderActivePage(app *state.AppState, pages Pages) {
 }
 
 func renderToastBanner(app *state.AppState) {
-	ui.Row().Style(
-		toastOverlayStyle,
-		s.BorderColor(func() s.Color {
-			if t := app.Toast.Get(); t != nil {
-				return theme.ToneColor(t.Tone)
-			}
-			return s.Palette.Border
-		}),
-	).Children(func() {
-		theme.DynamicStatusDot(func() theme.Tone {
-			if t := app.Toast.Get(); t != nil {
-				return t.Tone
-			}
-			return theme.ToneNeutral
-		}, 8)
-		ui.Text(func() string {
-			if t := app.Toast.Get(); t != nil {
-				return t.Text
-			}
-			return ""
-		}).Style(theme.BodyStyle, s.Grow(1))
-		theme.Button("Dismiss", theme.ButtonGhost, func() {
-			app.DismissToast()
+	ui.Row().Style(toastOverlayStyle).Children(func() {
+		ui.Row().Style(toastPillStyle).Children(func() {
+			theme.DynamicStatusDot(func() theme.Tone {
+				if t := app.Toast.Get(); t != nil {
+					return t.Tone
+				}
+				return theme.ToneNeutral
+			}, 8)
+			ui.Text(func() string {
+				if t := app.Toast.Get(); t != nil {
+					return t.Text
+				}
+				return ""
+			}).Style(theme.FBody, s.Grow(1), s.MinWidth(0))
+			theme.SmallButton("Dismiss", theme.ButtonGhost, func() {
+				app.DismissToast()
+			})
 		})
 	})
 }
 
 func renderMCPApprovalModal(app *state.AppState) {
 	ui.Box().Style(modalBackdropStyle).Children(func() {
-		ui.Column().Style(modalCardStyle).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-				ui.Text("MCP Approval Required").Style(theme.SectionTitleStyle)
-				theme.Badge(func() string {
-					if req := app.PendingApproval.Get(); req != nil {
-						return req.Tool
-					}
-					return ""
-				}, theme.ToneWarn)
-			})
+		ui.Box().Style(s.Width(s.Fill), s.MaxWidth(520)).Children(func() {
+			theme.Sheet(
+				"MCP Approval Required",
+				"",
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+							theme.SymbolTile(theme.IconShield, 28, true)
+							ui.Text(func() string {
+								if req := app.PendingApproval.Get(); req != nil {
+									return app.Tf(i18n.KeyMCPApprovalPrompt, req.Client, req.Tool)
+								}
+								return ""
+							}).Style(theme.FBodyStrong, s.Grow(1), s.MinWidth(0))
+							theme.Tag(func() string {
+								if req := app.PendingApproval.Get(); req != nil {
+									return req.Tool
+								}
+								return ""
+							}, theme.IconSparkles, theme.TagWarning)
+						})
 
-			ui.Text(func() string {
-				if req := app.PendingApproval.Get(); req != nil {
-					return app.Tf(i18n.KeyMCPApprovalPrompt, req.Client, req.Tool)
-				}
-				return ""
-			}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
+						ui.Text(func() string {
+							if req := app.PendingApproval.Get(); req != nil {
+								return req.Summary
+							}
+							return ""
+						}).Style(theme.SubtitleStyle)
 
-			ui.Text(func() string {
-				if req := app.PendingApproval.Get(); req != nil {
-					return req.Summary
-				}
-				return ""
-			}).Style(theme.SubtitleStyle)
+						ui.Show(func() bool {
+							req := app.PendingApproval.Get()
+							return req != nil && len(req.HostNames) > 0
+						}, func() {
+							theme.KeyValueRow("Targets", func() string {
+								if req := app.PendingApproval.Get(); req != nil {
+									return strings.Join(req.HostNames, ", ")
+								}
+								return ""
+							})
+						})
 
-			ui.Show(func() bool {
-				req := app.PendingApproval.Get()
-				return req != nil && len(req.HostNames) > 0
-			}, func() {
-				theme.KeyValueRow("Targets", func() string {
-					if req := app.PendingApproval.Get(); req != nil {
-						return strings.Join(req.HostNames, ", ")
-					}
-					return ""
-				})
-			})
-
-			ui.Show(func() bool {
-				req := app.PendingApproval.Get()
-				return req != nil && strings.TrimSpace(req.Detail) != ""
-			}, func() {
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Padding(theme.SpaceMD),
-					s.Background(s.Palette.Background),
-					s.BorderWidth(1),
-					s.BorderColor(s.Palette.Border),
-					s.Radius(theme.RadiusMD),
-				).Children(func() {
-					ui.Text(func() string {
-						if req := app.PendingApproval.Get(); req != nil {
-							return req.Detail
+						ui.Show(func() bool {
+							req := app.PendingApproval.Get()
+							return req != nil && strings.TrimSpace(req.Detail) != ""
+						}, func() {
+							theme.Box(func() {
+								ui.Text(func() string {
+									if req := app.PendingApproval.Get(); req != nil {
+										return req.Detail
+									}
+									return ""
+								}).Style(theme.FCode)
+							})
+						})
+					})
+				},
+				func() {
+					resolve := func(approved bool, scope domain.ApprovalScope) {
+						req := app.PendingApproval.Peek()
+						if req == nil {
+							return
 						}
-						return ""
-					}).Style(theme.MonoStyle)
-				})
-			})
-
-			ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Wrap(true), s.Justify(s.End)).Children(func() {
-				resolve := func(approved bool, scope domain.ApprovalScope) {
-					req := app.PendingApproval.Peek()
-					if req == nil {
-						return
+						if err := app.ResolveMCPApproval(domain.MCPApprovalDecision{
+							RequestID: req.ID,
+							Approved:  approved,
+							Scope:     scope,
+						}); err != nil {
+							app.ShowToast("Approval failed: "+err.Error(), theme.ToneDanger)
+						}
 					}
-					if err := app.ResolveMCPApproval(domain.MCPApprovalDecision{
-						RequestID: req.ID,
-						Approved:  approved,
-						Scope:     scope,
-					}); err != nil {
-						app.ShowToast("Approval failed: "+err.Error(), theme.ToneDanger)
-					}
-				}
-				theme.Button("Deny", theme.ButtonDanger, func() {
-					resolve(false, "")
-				})
-				theme.Button("Approve Once", theme.ButtonPrimary, func() {
-					resolve(true, domain.ApprovalOnce)
-				})
-				theme.Button("Approve 1 Hour", theme.ButtonSecondary, func() {
-					resolve(true, domain.ApprovalHour)
-				})
-				theme.Button("Always Allow", theme.ButtonGhost, func() {
-					resolve(true, domain.ApprovalAlways)
-				})
-			})
+					theme.Button("Deny", theme.ButtonDanger, func() {
+						resolve(false, "")
+					})
+					theme.Button("Always Allow", theme.ButtonGhost, func() {
+						resolve(true, domain.ApprovalAlways)
+					})
+					theme.Button("Approve 1 Hour", theme.ButtonSecondary, func() {
+						resolve(true, domain.ApprovalHour)
+					})
+					theme.Button("Approve Once", theme.ButtonPrimary, func() {
+						resolve(true, domain.ApprovalOnce)
+					})
+				},
+			)
 		})
 	})
 }
 
 func renderLockOverlay(app *state.AppState, authFn LockAuthFunc, lockErr *ui.Signal[string], unlocking *ui.Signal[bool]) {
 	ui.Box().Style(lockCoverStyle).Children(func() {
-		ui.Column().Style(modalCardStyle, s.Align(s.Center)).Children(func() {
-			ui.Text("Tamio Locked").Style(theme.TitleStyle)
-			subtitle := "Unlock to access your SSH servers and encrypted vault."
-			if BuildLockSupport() {
-				subtitle = "Authenticate with Face ID, Touch ID, or device biometrics to unlock Tamio."
-			}
-			ui.Text(subtitle).Style(theme.SubtitleStyle, s.TextAlign(s.Center))
+		ui.Box().Style(s.Width(s.Fill), s.MaxWidth(400)).Children(func() {
+			theme.Card(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3), s.PaddingY(theme.S3)).Children(func() {
+					theme.SymbolTile(theme.IconLock, 44, true)
+					ui.Text("Tamigo Locked").Style(theme.FSheetTitle)
+					subtitle := "Unlock to access your SSH servers and encrypted vault."
+					if BuildLockSupport() {
+						subtitle = "Authenticate with Face ID, Touch ID, or device biometrics to unlock Tamigo."
+					}
+					ui.Text(subtitle).Style(theme.SubtitleStyle, s.TextAlign(s.Center))
 
-			ui.Show(func() bool { return lockErr.Get() != "" }, func() {
-				theme.Badge(lockErr.Get, theme.ToneDanger)
-			})
+					ui.Show(func() bool { return lockErr.Get() != "" }, func() {
+						theme.Tag(lockErr.Get, theme.IconTriangleAlert, theme.TagDanger)
+					})
 
-			theme.Button(func() string {
-				if unlocking.Get() {
-					return "Unlocking…"
-				}
-				return "Unlock"
-			}, theme.ButtonPrimary, func() {
-				if unlocking.Peek() {
-					return
-				}
-				uiCtx := ui.Current()
-				unlocking.Set(true)
-				lockErr.Set("")
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-					defer cancel()
-					err := authFn(ctx, "Unlock Tamio encrypted SSH vault")
-					uiCtx.Post(func() {
-						unlocking.Set(false)
-						if err != nil && !errors.Is(err, errors.ErrUnsupported) {
-							lockErr.Set("Authentication failed: " + err.Error())
+					theme.ButtonWith(func() string {
+						if unlocking.Get() {
+							return "Unlocking…"
+						}
+						return "Unlock"
+					}, theme.IconFingerprint, theme.ButtonPrimary, theme.ButtonRegular, func() {
+						if unlocking.Peek() {
 							return
 						}
+						uiCtx := ui.Current()
+						unlocking.Set(true)
 						lockErr.Set("")
-						app.SetLocked(false)
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+							defer cancel()
+							err := authFn(ctx, "Unlock Tamigo encrypted SSH vault")
+							uiCtx.Post(func() {
+								unlocking.Set(false)
+								if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+									lockErr.Set("Authentication failed: " + err.Error())
+									return
+								}
+								lockErr.Set("")
+								app.SetLocked(false)
+							})
+						}()
 					})
-				}()
+				})
 			})
 		})
 	})
@@ -610,7 +1352,7 @@ func syncStatusTone(status domain.BackupSyncStatus) theme.Tone {
 		return theme.ToneAccent
 	case domain.BackupStatusLocked:
 		return theme.ToneWarn
-	case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
+	case domain.BackupStatusFailed:
 		return theme.ToneDanger
 	default:
 		return theme.ToneNeutral
@@ -627,7 +1369,7 @@ func syncStatusLabel(app *state.AppState, status domain.BackupSyncStatus) string
 		return app.T(i18n.KeyBackupStatusSynced)
 	case domain.BackupStatusLocked:
 		return app.T(i18n.KeyBackupStatusLocked)
-	case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
+	case domain.BackupStatusFailed:
 		return app.T(i18n.KeyBackupStatusFailed)
 	default:
 		return app.T(i18n.KeyBackupStatusOff)
