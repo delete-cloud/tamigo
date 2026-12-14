@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(tamio_opendal_jni C)
 
-set(RUST_HEADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../rust/tamio-opendal/include")
+set(RUST_HEADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../desktopffi/rust/include")
 set(PREBUILT_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libtamio_opendal.so")
 
 add_library(tamio_opendal SHARED IMPORTED)

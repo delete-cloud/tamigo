@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CRATE_DIR="$ROOT_DIR/rust/tamio-opendal"
+CRATE_DIR="$ROOT_DIR/internal/opendalnative/desktopffi/rust"
 SWIFT_DIR="$ROOT_DIR/internal/opendalnative/mobilebridge/swift"
 OUT_XCF="${OUT_XCF:-$SWIFT_DIR/TamioOpenDAL.xcframework}"
 PROFILE="${PROFILE:-release}"

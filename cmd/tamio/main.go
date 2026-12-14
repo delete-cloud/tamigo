@@ -1,136 +1,144 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
+	"time"
 
+	"github.com/delete-cloud/tamio-go/internal/domain"
 	"github.com/delete-cloud/tamio-go/internal/i18n"
+	"github.com/delete-cloud/tamio-go/internal/mcp"
+	"github.com/delete-cloud/tamio-go/internal/store"
+	"github.com/delete-cloud/tamio-go/internal/ui/app"
+	"github.com/delete-cloud/tamio-go/internal/ui/files"
+	"github.com/delete-cloud/tamio-go/internal/ui/home"
+	"github.com/delete-cloud/tamio-go/internal/ui/servers"
+	"github.com/delete-cloud/tamio-go/internal/ui/settings"
+	"github.com/delete-cloud/tamio-go/internal/ui/state"
+	"github.com/delete-cloud/tamio-go/internal/ui/terminal"
+	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/delete-cloud/tamio-go/internal/ui/vault"
 	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-type navSection string
+const appVersion = "0.1.0"
 
-const (
-	sectionHome         navSection = "home"
-	sectionServers      navSection = "servers"
-	sectionTerminal     navSection = "terminal"
-	sectionFiles        navSection = "files"
-	sectionIdentities   navSection = "identities"
-	sectionSnippets     navSection = "snippets"
-	sectionPortForwards navSection = "port_forwards"
-	sectionSettings     navSection = "settings"
-)
-
-type navItem struct {
-	id  navSection
-	key i18n.Key
-}
-
-var navItems = []navItem{
-	{id: sectionHome, key: i18n.KeyNavHome},
-	{id: sectionServers, key: i18n.KeyNavServers},
-	{id: sectionTerminal, key: i18n.KeyNavTerminal},
-	{id: sectionFiles, key: i18n.KeyNavFiles},
-	{id: sectionIdentities, key: i18n.KeyNavIdentities},
-	{id: sectionSnippets, key: i18n.KeyNavSnippets},
-	{id: sectionPortForwards, key: i18n.KeyNavPortForwards},
-	{id: sectionSettings, key: i18n.KeyNavSettings},
-}
-
-type shellState struct {
-	catalog *i18n.Catalog
-	locale  *ui.Signal[i18n.Locale]
-	section *ui.Signal[navSection]
-}
-
-func newShellState() *shellState {
-	cat := i18n.Default()
-	return &shellState{
-		catalog: cat,
-		locale:  ui.NewSignal(cat.Locale()),
-		section: ui.NewSignal(sectionHome),
+func buildPages() app.Pages {
+	return app.Pages{
+		Home:     home.Page,
+		Servers:  servers.Page,
+		Terminal: terminal.Page,
+		Files:    files.Page,
+		Vault:    vault.Page,
+		Settings: settings.Page,
 	}
 }
 
-func (st *shellState) msg(key i18n.Key) string {
-	loc := st.locale.Get()
-	text, err := st.catalog.Lookup(loc, key)
+func bootstrapAppState(dataDir string, ks store.KeyStore, startMCP bool) (*state.AppState, error) {
+	v, err := store.OpenVault(dataDir, ks)
 	if err != nil {
-		panic(err.Error())
+		return nil, fmt.Errorf("tamio: open encrypted vault: %w", err)
 	}
-	return text
-}
-
-func (st *shellState) toggleLocale() {
-	next := i18n.LocaleZHCN
-	if st.locale.Peek() == i18n.LocaleZHCN {
-		next = i18n.LocaleEN
-	}
-	if err := st.catalog.SetLocale(next); err != nil {
-		log.Printf("tamio: set locale %q: %v", next, err)
-		return
-	}
-	st.locale.Set(next)
-}
-
-var (
-	rootStyle    = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch))
-	sidebarStyle = s.Of(s.Width(210), s.Padding(14), s.Gap(6), s.Background(s.Palette.Surface), s.BorderWidth(0, 1, 0, 0), s.BorderColor(s.Palette.Border))
-	brandStyle   = s.Of(s.FontSize(18), s.FontWeight(s.Bold))
-	mainStyle    = s.Of(s.Grow(1), s.Padding(28), s.Gap(12))
-	headingStyle = s.Of(s.FontSize(24), s.FontWeight(s.Bold))
-	mutedStyle   = s.Of(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-	navBtnStyle  = s.Of(s.Width(s.Fill), s.Justify(s.Start))
-)
-
-func (st *shellState) view() {
-	ui.Row().Style(rootStyle).Children(func() {
-		ui.Column().Style(sidebarStyle).Children(func() {
-			ui.Text(func() string { return st.msg(i18n.KeyAppName) }).Style(brandStyle)
-			ui.Text(func() string { return st.msg(i18n.KeyAppTagline) }).Style(mutedStyle)
-			for _, item := range navItems {
-				it := item
-				ui.Button(func() string { return st.msg(it.key) }).
-					Style(navBtnStyle).
-					OnClick(func() { st.section.Set(it.id) })
-			}
-			ui.Button(func() string {
-				if st.locale.Get() == i18n.LocaleZHCN {
-					return "English"
-				}
-				return "简体中文"
-			}).Style(navBtnStyle).OnClick(st.toggleLocale)
-		})
-
-		ui.Column().Style(mainStyle).Children(func() {
-			ui.Text(func() string {
-				cur := st.section.Get()
-				for _, item := range navItems {
-					if item.id == cur {
-						return st.msg(item.key)
-					}
-				}
-				return st.msg(i18n.KeyHomeTitle)
-			}).Style(headingStyle)
-			ui.Text(func() string { return st.msg(i18n.KeyHomeEmpty) }).Style(mutedStyle)
-		})
+	st, err := state.NewAppState(state.Options{
+		Vault:         v,
+		Catalog:       i18n.Default(),
+		ServerVersion: appVersion,
 	})
+	if err != nil {
+		_ = v.Close()
+		return nil, fmt.Errorf("tamio: initialize app state: %w", err)
+	}
+	if startMCP {
+		if err := st.StartMCPServer(); err != nil && !errors.Is(err, mcp.ErrUnsupportedPlatform) {
+			log.Printf("tamio: MCP server did not auto-start: %v", err)
+		}
+	}
+	return st, nil
+}
+
+func applyAppearanceToMyGo(mode domain.AppearanceMode) {
+	switch mode {
+	case domain.AppearanceLight:
+		mygo.Theme.SetSource(mygo.ThemeLight)
+	case domain.AppearanceDark:
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	default:
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	}
+}
+
+func buildRootView(st *state.AppState, syncSystemTheme bool) func() {
+	pages := buildPages()
+	return func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			st.SetPostFn(uiCtx.Post)
+			uiCtx.SetThemes(theme.Light(), theme.Dark())
+		}
+		if syncSystemTheme {
+			ui.Effect(func() {
+				prefs := st.Preferences.Get()
+				applyAppearanceToMyGo(prefs.Appearance)
+			})
+		}
+		app.Shell(st, pages)
+	}
 }
 
 func main() {
-	st := newShellState()
+	var appState *state.AppState
+
 	mygo.App.WhenReady(func() {
+		dataDir, err := mygo.App.Path(mygo.PathUserData)
+		if err != nil {
+			log.Fatalf("tamio: resolve user data directory: %v", err)
+		}
+
+		st, err := bootstrapAppState(dataDir, store.NewMyGoKeyStore(), true)
+		if err != nil {
+			log.Fatalf("tamio: bootstrap failed: %v", err)
+		}
+		appState = st
+
+		mygo.App.OnDidResignActive(func() {
+			if err := st.Vault().Flush(); err != nil && !errors.Is(err, store.ErrReadOnly) {
+				log.Printf("tamio: flush on resign active: %v", err)
+			}
+		})
+
+		mygo.App.OnDidBecomeActive(func() {
+			prof := st.ActiveBackupProfile()
+			if prof == nil || !prof.AutoSync || !st.HasSyncPassphrase() {
+				return
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer cancel()
+				_, _ = st.TriggerSync(ctx)
+			}()
+		})
+
+		mygo.App.OnQuit(func() {
+			if appState != nil {
+				if err := appState.Close(); err != nil {
+					log.Printf("tamio: close app state: %v", err)
+				}
+			}
+		})
+
 		mygo.NewWindow(mygo.WindowOptions{
 			Title:     "Tamio",
-			Width:     1080,
-			Height:    720,
+			Width:     1200,
+			Height:    780,
 			MinWidth:  360,
 			MinHeight: 540,
 			StateKey:  "main",
-			Content:   ui.View(st.view),
+			Content:   ui.View(buildRootView(st, true)),
 		})
 	})
+
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}

@@ -5,46 +5,81 @@ import (
 	"testing"
 
 	"github.com/delete-cloud/tamio-go/internal/i18n"
+	"github.com/delete-cloud/tamio-go/internal/store"
+	"github.com/delete-cloud/tamio-go/internal/ui/state"
 	"github.com/egoist/mygo/ui"
 )
 
-func TestShellNavigationAndLocaleSwitch(t *testing.T) {
-	cat, err := i18n.NewCatalog()
+func TestFullAppShellDesktopAndMobileNavigation(t *testing.T) {
+	st, err := bootstrapAppState(t.TempDir(), store.NewMemoryKeyStore(), false)
 	if err != nil {
-		t.Fatalf("NewCatalog: %v", err)
+		t.Fatalf("bootstrapAppState: %v", err)
 	}
-	st := &shellState{
-		catalog: cat,
-		locale:  ui.NewSignal(i18n.LocaleEN),
-		section: ui.NewSignal(sectionHome),
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("AppState.Close: %v", err)
+		}
+	}()
+
+	// Ensure deterministic starting locale.
+	if err := st.SetLocale(i18n.LocaleEN); err != nil {
+		t.Fatalf("SetLocale(en): %v", err)
 	}
 
-	tt := ui.NewTester(st.view, 960, 640)
+	// Desktop viewport: mount full Shell with all 6 real pages.
+	tt := ui.NewTester(buildRootView(st, false), 1280, 800)
 	tt.Frame()
 
 	texts := tt.Texts()
-	if !slices.Contains(texts, "Tamio") || !slices.Contains(texts, "Servers") {
-		t.Fatalf("expected initial English UI texts, got: %v", texts)
+	if !slices.Contains(texts, "Tamio") || !slices.Contains(texts, "Servers") || !slices.Contains(texts, "Settings") {
+		t.Fatalf("expected desktop shell nav items, got: %v", texts)
 	}
 
-	if err := tt.Click("Servers"); err != nil {
-		t.Fatalf("Click(Servers): %v", err)
+	// Exercise switching across every route in the wired application.
+	routes := []struct {
+		label string
+		want  state.Route
+	}{
+		{"Servers", state.RouteServers},
+		{"Terminal", state.RouteTerminal},
+		{"Files", state.RouteFiles},
+		{"Vault", state.RouteVault},
+		{"Settings", state.RouteSettings},
+		{"Home", state.RouteHome},
 	}
-	tt.Frame()
-	if got := st.section.Peek(); got != sectionServers {
-		t.Fatalf("section after clicking Servers = %q, want %q", got, sectionServers)
+	for _, r := range routes {
+		if err := tt.Click(r.label); err != nil {
+			t.Fatalf("Click(%q): %v", r.label, err)
+		}
+		tt.Frame()
+		if got := st.ActiveRoute.Peek(); got != r.want {
+			t.Fatalf("after clicking %q: ActiveRoute = %q, want %q", r.label, got, r.want)
+		}
 	}
 
-	if err := tt.Click("简体中文"); err != nil {
-		t.Fatalf("Click(简体中文): %v", err)
+	// Verify live locale switching updates wired shell.
+	if err := st.SetLocale(i18n.LocaleZHCN); err != nil {
+		t.Fatalf("SetLocale(zh-CN): %v", err)
 	}
 	tt.Frame()
-	if got := st.locale.Peek(); got != i18n.LocaleZHCN {
-		t.Fatalf("locale after toggle = %q, want %q", got, i18n.LocaleZHCN)
-	}
 	zhTexts := tt.Texts()
-	if !slices.Contains(zhTexts, "服务器") || !slices.Contains(zhTexts, "概览") {
-		t.Fatalf("expected Chinese UI texts after toggle, got: %v", zhTexts)
+	if !slices.Contains(zhTexts, "服务器") || !slices.Contains(zhTexts, "设置") {
+		t.Fatalf("expected Chinese labels after locale switch, got: %v", zhTexts)
+	}
+
+	// Mobile compact viewport (390x844): verify all 6 pages & bottom bar render cleanly.
+	tt.Resize(390, 844)
+	tt.Frame()
+	if err := st.SetLocale(i18n.LocaleEN); err != nil {
+		t.Fatalf("SetLocale(en) mobile: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatalf("mobile Click(Settings): %v", err)
+	}
+	tt.Frame()
+	if got := st.ActiveRoute.Peek(); got != state.RouteSettings {
+		t.Fatalf("mobile ActiveRoute = %q, want %q", got, state.RouteSettings)
 	}
 
 	if untracked := tt.Untracked(); len(untracked) > 0 {

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CRATE_DIR="$ROOT_DIR/rust/tamio-opendal"
+CRATE_DIR="$ROOT_DIR/internal/opendalnative/desktopffi/rust"
 JNILIBS_DIR="$ROOT_DIR/internal/opendalnative/mobilebridge/kotlin/src/main/jniLibs"
 MIN_SDK="${ANDROID_MIN_SDK:-26}"
 PROFILE="${PROFILE:-release}"

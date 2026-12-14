@@ -34,9 +34,9 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust/tamio-opendal
+          workspaces: internal/opendalnative/desktopffi/rust
       - name: Run Rust OpenDAL tests
-        working-directory: rust/tamio-opendal
+        working-directory: internal/opendalnative/desktopffi/rust
         run: cargo test --locked --all-targets
       - name: Build libtamio_opendal.so
         run: ./scripts/build-opendal.sh
@@ -74,7 +74,7 @@ jobs:
             id: windows-amd64
             mygo_platform: windows/amd64
             out_dir: build/windows-amd64
-            rust_targets: x86_64-pc-windows-gnu
+            rust_targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -86,7 +86,7 @@ jobs:
           targets: ${{ matrix.rust_targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust/tamio-opendal
+          workspaces: internal/opendalnative/desktopffi/rust
           key: release-${{ matrix.id }}
 
       - name: Resolve release version
@@ -97,38 +97,6 @@ jobs:
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure MinGW-w64 toolchain on PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          if [ -d "/c/msys64/mingw64/bin" ]; then
-            echo "C:\msys64\mingw64\bin" >> "$GITHUB_PATH"
-            export PATH="/c/msys64/mingw64/bin:$PATH"
-          fi
-          if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
-            choco install -y mingw
-          fi
-
-      - name: Build OpenDAL cdylib (macOS arm64 + amd64)
-        if: runner.os == 'macOS'
-        run: |
-          GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
-          GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-
-      - name: Build OpenDAL cdylib (Linux amd64)
-        if: runner.os == 'Linux'
-        run: GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-
-      - name: Build OpenDAL cdylib (Windows amd64)
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          GOOS_TARGET: windows
-          GOARCH_TARGET: amd64
-          RUST_TARGET: x86_64-pc-windows-gnu
-          RUSTFLAGS: -C link-arg=-static-libgcc
-        run: ./scripts/build-opendal.sh
 
       - name: Build desktop application
         shell: bash
@@ -198,7 +166,7 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust/tamio-opendal
+          workspaces: internal/opendalnative/desktopffi/rust
           key: release-ios
       - name: Resolve release version
         id: ver
@@ -212,7 +180,7 @@ jobs:
       - name: Stage unsigned IPA
         run: |
           mkdir -p release-stage
-          cp "build/ios/tamio-${{ steps.ver.outputs.version }}.ipa" "release-stage/tamio-${{ steps.ver.outputs.version }}-ios-unsigned.ipa"
+          cp "build/ios-arm64/tamio-${{ steps.ver.outputs.version }}.ipa" "release-stage/tamio-${{ steps.ver.outputs.version }}-ios-unsigned.ipa"
       - name: Upload staged iOS assets
         uses: actions/upload-artifact@v4
         with:
@@ -244,7 +212,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-ndk
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust/tamio-opendal
+          workspaces: internal/opendalnative/desktopffi/rust
           key: release-android-all
       - name: Cache Gradle modules
         uses: actions/cache@v4

@@ -1,7 +1,0 @@
-{
-  "libraries": [
-    {
-      "name": "tamio_opendal"
-    }
-  ]
-}

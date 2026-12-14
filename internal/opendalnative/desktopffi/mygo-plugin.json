@@ -1,0 +1,10 @@
+{
+  "libraries": [
+    {
+      "name": "tamio_opendal",
+      "build": {
+        "cargo": "./rust"
+      }
+    }
+  ]
+}

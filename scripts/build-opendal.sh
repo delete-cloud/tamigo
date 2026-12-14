@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CRATE_DIR="$ROOT_DIR/rust/tamio-opendal"
+CRATE_DIR="$ROOT_DIR/internal/opendalnative/desktopffi/rust"
 PROFILE="${PROFILE:-release}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 

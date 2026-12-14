@@ -127,7 +127,7 @@ command = "/path/to/tamio-mcp"
 
 ```bash
 # 1. Run Rust OpenDAL FFI crate tests
-cargo test --manifest-path rust/tamio-opendal/Cargo.toml
+cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
 
 # 2. Build & stage host OpenDAL cdylib into .mygo/native/<goos>-<goarch>/
 RUST_TOOLCHAIN=stable ./scripts/build-opendal.sh
@@ -189,7 +189,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/tamio-mcp ./cmd/tamio
 
 ```bash
 # 运行 Rust OpenDAL 测试并构建本机动态库
-cargo test --manifest-path rust/tamio-opendal/Cargo.toml
+cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
 RUST_TOOLCHAIN=stable ./scripts/build-opendal.sh
 
 # 运行完整 Go 竞态测试与 MyGo 静态检查

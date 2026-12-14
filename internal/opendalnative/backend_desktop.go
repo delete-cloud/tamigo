@@ -3,7 +3,6 @@
 package opendalnative
 
 import (
-	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,11 +10,9 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/delete-cloud/tamio-go/internal/opendalnative/desktopffi"
 	"github.com/egoist/mygo/ffi"
 )
-
-//go:embed mygo-plugin.json
-var pluginManifest []byte
 
 const envOverrideVar = "TAMIO_OPENDAL_LIB"
 
@@ -41,14 +38,6 @@ var (
 	desktopBe  *desktopBackend
 	desktopSrc string
 )
-
-func packageDir() string {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return ""
-	}
-	return filepath.Dir(file)
-}
 
 func loadBackend() (nativeBackend, error) {
 	override := os.Getenv(envOverrideVar)
@@ -78,7 +67,7 @@ func loadBackend() (nativeBackend, error) {
 		}
 	}
 
-	lib := ffi.New("tamio_opendal", pluginManifest).From(packageDir())
+	lib := ffi.New("tamio_opendal", desktopffi.Manifest).From(desktopffi.Dir())
 	be := &desktopBackend{}
 	if err := lib.Bind(&be.fns); err != nil {
 		return nil, err

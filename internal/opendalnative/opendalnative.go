@@ -18,7 +18,7 @@ import (
 	"github.com/delete-cloud/tamio-go/internal/backup"
 )
 
-// C ABI status codes matching rust/tamio-opendal/include/tamio_opendal.h.
+// C ABI status codes matching internal/opendalnative/desktopffi/rust/include/tamio_opendal.h.
 const (
 	codeOK                int32 = 0
 	codeNotFound          int32 = 1
