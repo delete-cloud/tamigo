@@ -1,10 +1,10 @@
 {
   "name": "Tamio",
   "slug": "tamio",
-  "identifier": "sb.moe.tamio.go",
+  "identifier": "sb.moe.tamio.mygo",
   "version": "0.1.0",
   "license": "MIT",
-  "copyright": "© 2026 Tamio-Go Contributors",
+  "copyright": "© 2026 Tamio-MyGo Contributors",
   "main": "./cmd/tamio",
   "out": "build",
   "icon": "resources/icon.png",

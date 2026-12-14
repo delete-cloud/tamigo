@@ -1,4 +1,4 @@
-module github.com/delete-cloud/tamio-go
+module github.com/delete-cloud/tamio-mygo
 
 go 1.27.3
 

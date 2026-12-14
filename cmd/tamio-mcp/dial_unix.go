@@ -7,7 +7,7 @@ import (
 	"net"
 	"os"
 
-	"github.com/delete-cloud/tamio-go/internal/mcp"
+	"github.com/delete-cloud/tamio-mygo/internal/mcp"
 )
 
 func dialTarget(ctx context.Context, cfg config) (net.Conn, error) {

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/google/uuid"
 )
 

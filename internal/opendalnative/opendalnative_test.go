@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/delete-cloud/tamio-go/internal/backup"
-	"github.com/delete-cloud/tamio-go/internal/opendalnative"
+	"github.com/delete-cloud/tamio-mygo/internal/backup"
+	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
 )
 
 func requireNativeAvailable(t *testing.T) {

@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	"github.com/delete-cloud/tamio-go/internal/store"
-	"github.com/delete-cloud/tamio-go/internal/ui/home"
-	"github.com/delete-cloud/tamio-go/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/store"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/home"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )

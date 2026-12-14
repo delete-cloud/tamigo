@@ -15,7 +15,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/delete-cloud/tamio-go/internal/backup"
+	"github.com/delete-cloud/tamio-mygo/internal/backup"
 )
 
 // C ABI status codes matching internal/opendalnative/desktopffi/rust/include/tamio_opendal.h.

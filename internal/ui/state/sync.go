@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/delete-cloud/tamio-go/internal/backup"
-	"github.com/delete-cloud/tamio-go/internal/crypto"
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	"github.com/delete-cloud/tamio-go/internal/opendalnative"
-	"github.com/delete-cloud/tamio-go/internal/store"
-	"github.com/delete-cloud/tamio-go/internal/syncengine"
+	"github.com/delete-cloud/tamio-mygo/internal/backup"
+	"github.com/delete-cloud/tamio-mygo/internal/crypto"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
+	"github.com/delete-cloud/tamio-mygo/internal/store"
+	"github.com/delete-cloud/tamio-mygo/internal/syncengine"
 	"github.com/google/uuid"
 )
 

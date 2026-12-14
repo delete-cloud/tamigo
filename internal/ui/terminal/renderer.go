@@ -3,7 +3,7 @@ package terminal
 import (
 	"io"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/egoist/mygo/ui"
 )
 

@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	"github.com/delete-cloud/tamio-go/internal/mcp"
-	"github.com/delete-cloud/tamio-go/internal/store"
-	"github.com/delete-cloud/tamio-go/internal/tunnel"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/mcp"
+	"github.com/delete-cloud/tamio-mygo/internal/store"
+	"github.com/delete-cloud/tamio-mygo/internal/tunnel"
 	"github.com/google/uuid"
 )
 

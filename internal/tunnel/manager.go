@@ -15,8 +15,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	tssh "github.com/delete-cloud/tamio-go/internal/ssh"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 )
 
 const (

@@ -14,7 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
 )
 
 // DefaultConcurrentTransfers matches Tamio's TransferQueue.concurrent = 2.

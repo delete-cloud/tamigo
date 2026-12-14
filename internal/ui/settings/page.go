@@ -5,9 +5,9 @@
 package settings
 
 import (
-	"github.com/delete-cloud/tamio-go/internal/i18n"
-	"github.com/delete-cloud/tamio-go/internal/ui/state"
-	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )

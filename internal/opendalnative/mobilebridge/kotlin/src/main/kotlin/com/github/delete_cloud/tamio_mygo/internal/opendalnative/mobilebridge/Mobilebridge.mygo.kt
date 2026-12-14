@@ -6,7 +6,7 @@
 
 @file:Suppress("unused", "UNUSED_PARAMETER", "UNUSED_VARIABLE", "RedundantVisibilityModifier", "FunctionName", "ClassName", "LocalVariableName")
 
-package com.github.delete_cloud.tamio_go.internal.opendalnative.mobilebridge
+package com.github.delete_cloud.tamio_mygo.internal.opendalnative.mobilebridge
 
 import dev.mygo.GoFunc
 import dev.mygo.NativeBuffer

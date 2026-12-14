@@ -15,8 +15,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/delete-cloud/tamio-go/internal/crypto"
-	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/crypto"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
 )
 
 func fastTestKDFParams() domain.KDFParams {

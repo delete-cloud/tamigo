@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )

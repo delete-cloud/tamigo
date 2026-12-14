@@ -1,5 +1,5 @@
-Tamio-Go
-Copyright (c) 2026 Tamio-Go Contributors
+Tamio-MyGo
+Copyright (c) 2026 Tamio-MyGo Contributors
 
 This project is a clean-room cross-platform Go + MyGo rewrite inspired by Tamio,
 with encrypted multi-backend backups powered by Apache OpenDAL.

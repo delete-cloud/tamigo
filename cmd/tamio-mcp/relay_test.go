@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	"github.com/delete-cloud/tamio-go/internal/mcp"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/mcp"
 	"github.com/google/uuid"
 )
 

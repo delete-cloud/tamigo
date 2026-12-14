@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
 )
 
 // ProcessesScript collects the top 100 processes sorted by CPU usage across

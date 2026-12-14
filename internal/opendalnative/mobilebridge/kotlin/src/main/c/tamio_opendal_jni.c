@@ -5,7 +5,7 @@
 
 #include "tamio_opendal.h"
 
-#define JNI_FN(name) Java_com_github_delete_1cloud_tamio_1go_internal_opendalnative_mobilebridge_TamioOpenDAL_##name
+#define JNI_FN(name) Java_com_github_delete_1cloud_tamio_1mygo_internal_opendalnative_mobilebridge_TamioOpenDAL_##name
 
 static void set_out_err(JNIEnv *env, jobjectArray out_err, char *err_ptr) {
     if (out_err != NULL && (*env)->GetArrayLength(env, out_err) > 0) {

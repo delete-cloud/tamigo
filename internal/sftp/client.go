@@ -13,7 +13,7 @@ import (
 	pkgsftp "github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
-	tssh "github.com/delete-cloud/tamio-go/internal/ssh"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 )
 
 // DefaultMaxEditFileBytes is the default 2 MiB safety cap when loading a remote

@@ -5,11 +5,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	"github.com/delete-cloud/tamio-go/internal/i18n"
-	"github.com/delete-cloud/tamio-go/internal/opendalnative"
-	"github.com/delete-cloud/tamio-go/internal/ui/state"
-	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
+	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -462,7 +462,7 @@ func renderAboutSection(app *state.AppState) {
 			}
 			return tr(app, "Local FS fallback (build libtamio_opendal for remote backends)", "本地目录回退（编译 libtamio_opendal 可启用全部远程后端）")
 		})
-		theme.KeyValueRow(func() string { return tr(app, "Repository", "代码仓库") }, "https://github.com/delete-cloud/tamio-go")
+		theme.KeyValueRow(func() string { return tr(app, "Repository", "代码仓库") }, "https://github.com/delete-cloud/tamio-mygo")
 
 		ui.Box().Style(theme.DividerStyle)
 		ui.Text(func() string { return tr(app, "Third-Party Attributions", "第三方开源致谢") }).Style(theme.BodyStyle, s.FontWeight(s.Semibold))

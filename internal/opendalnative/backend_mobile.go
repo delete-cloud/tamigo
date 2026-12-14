@@ -6,7 +6,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/delete-cloud/tamio-go/internal/opendalnative/mobilebridge"
+	"github.com/delete-cloud/tamio-mygo/internal/opendalnative/mobilebridge"
 	"github.com/egoist/mygo/native"
 )
 

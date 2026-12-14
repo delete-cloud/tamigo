@@ -11,7 +11,7 @@ import (
 )
 
 // _module describes the module to the runtime.
-var _module = &_native.Module{Name: "Mobilebridge", Symbol: "mobilebridge", Langs: []string{"swift", "kotlin"}, SwiftOS: []string{"ios"}, MinMacOS: "", MinIOS: "17", Kotlin: "com.github.delete_cloud.tamio_go.internal.opendalnative.mobilebridge.MygoModule", Dir: _dir(), Errors: []*_native.Error{}, Deps: []string{}}
+var _module = &_native.Module{Name: "Mobilebridge", Symbol: "mobilebridge", Langs: []string{"swift", "kotlin"}, SwiftOS: []string{"ios"}, MinMacOS: "", MinIOS: "17", Kotlin: "com.github.delete_cloud.tamio_mygo.internal.opendalnative.mobilebridge.MygoModule", Dir: _dir(), Errors: []*_native.Error{}, Deps: []string{}}
 
 // _dir returns the package's directory when the binary knows it, where
 // mygo dev builds the implementation for go test and go run.

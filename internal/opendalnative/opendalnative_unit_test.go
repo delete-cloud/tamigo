@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/delete-cloud/tamio-go/internal/backup"
+	"github.com/delete-cloud/tamio-mygo/internal/backup"
 )
 
 func TestMapStatusErrorAllCodes(t *testing.T) {

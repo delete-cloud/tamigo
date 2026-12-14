@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/delete-cloud/tamio-go/internal/domain"
-	tssh "github.com/delete-cloud/tamio-go/internal/ssh"
-	"github.com/delete-cloud/tamio-go/internal/ui/theme"
+	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"

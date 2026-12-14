@@ -1,4 +1,4 @@
-# Tamio-Go
+# Tamio-MyGo
 
 Cross-platform native SSH client, live server monitor, dual-pane SFTP workspace, AI-agent MCP server, and end-to-end encrypted multi-backend backup workspace — built in **Go + [MyGo](https://mygo.run)** and powered by **[Apache OpenDAL](https://opendal.apache.org/)**.
 
@@ -30,7 +30,7 @@ Cross-platform native SSH client, live server monitor, dual-pane SFTP workspace,
 ## Architecture Overview
 
 ```text
-tamio-go/
+tamio-mygo/
 ├── cmd/
 │   ├── tamio/                  # MyGo native cross-platform GUI entrypoint
 │   └── tamio-mcp/              # Cross-platform stdio <-> Tamio MCP socket/token relay
@@ -93,7 +93,7 @@ All backup data is encrypted **client-side** before leaving the device; backend 
 
 ## Built-in MCP Server & `tamio-mcp` Relay
 
-Tamio-Go implements MCP JSON-RPC 2.0 (`2025-06-18`) with all **23 Tamio tools** and the `tamio://hosts` resource:
+Tamio-MyGo implements MCP JSON-RPC 2.0 (`2025-06-18`) with all **23 Tamio tools** and the `tamio://hosts` resource:
 
 - **Read tools**: `list_hosts`, `get_host`, `get_metrics`, `export_ssh_config`, `list_identities`, `list_snippets`, `list_port_forwards`, `get_activity`
 - **Action & write tools (user-approved)**: `run_command`, `run_snippet`, `add_host`, `update_host`, `remove_host`, `add_identity`, `remove_identity`, `add_snippet`, `update_snippet`, `remove_snippet`, `add_port_forward`, `start_port_forward`, `stop_port_forward`, `remove_port_forward`, `log_activity`
@@ -174,7 +174,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/tamio-mcp ./cmd/tamio
 
 ## 中文简介与快速开始
 
-**Tamio-Go** 是使用 **Go + MyGo** 原生跨平台框架重写的 SSH 客户端与 AI Agent 运维工作台，通过精简的 Rust **Apache OpenDAL 0.60** 桥接层提供端到端加密（E2EE）多后端备份与多端同步能力，原生支持 **macOS、Windows、Linux、iOS、Android** 五大平台。
+**Tamio-MyGo** 是使用 **Go + MyGo** 原生跨平台框架重写的 SSH 客户端与 AI Agent 运维工作台，通过精简的 Rust **Apache OpenDAL 0.60** 桥接层提供端到端加密（E2EE）多后端备份与多端同步能力，原生支持 **macOS、Windows、Linux、iOS、Android** 五大平台。
 
 ### 核心特性
 

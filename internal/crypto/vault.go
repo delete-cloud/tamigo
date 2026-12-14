@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// VaultMagic identifies Tamio-Go's local encrypted vault binary format.
+	// VaultMagic identifies Tamio-MyGo's local encrypted vault binary format.
 	VaultMagic = "TMV1"
 	// VaultAAD is the explicit additional authenticated data bound to local vault ciphertexts.
 	VaultAAD = "tamio.vault.v1"
