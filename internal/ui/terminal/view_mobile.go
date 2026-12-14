@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -89,7 +90,7 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 	var wv *mygo.WebView
 	if wins := mygo.Windows(); len(wins) > 0 {
 		created, err := wins[0].NewWebView(mygo.WebViewOptions{
-			BackgroundColor: "#0b111b",
+			BackgroundColor: "#121316",
 		})
 		if err != nil {
 			return nil, fmt.Errorf("terminal: create mobile WebView: %w", err)
@@ -114,6 +115,9 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 	if wv != nil {
 		wv.Page().LoadHTML(mobileTerminalHTML, "mygo://localhost")
 		_, _ = wv.Page().Eval(fmt.Sprintf("window.__tamioTermInit && window.__tamioTermInit(%q)", r.id))
+		if cb.Prefs.TerminalFontSize > 0 {
+			r.SetFontSize(float32(cb.Prefs.TerminalFontSize))
+		}
 	}
 
 	go r.readLoop()
@@ -162,7 +166,7 @@ func (r *mobileWebViewRenderer) Render() ui.Element {
 		if r.wv != nil {
 			ui.WebView(r.wv).Style(s.Width(s.Fill), s.Grow(1))
 		} else {
-			ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Hex("#0b111b")))
+			ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(theme.CTerminalBg))
 		}
 		ExtraKeyBar(r.ctrlSig, r.altSig, func(seq []byte) {
 			_ = r.Write(seq)
@@ -187,6 +191,13 @@ func (r *mobileWebViewRenderer) Resize(cols, rows int) error {
 		return fmt.Errorf("terminal: invalid size %dx%d", cols, rows)
 	}
 	return r.conn.Resize(cols, rows)
+}
+
+func (r *mobileWebViewRenderer) SetFontSize(size float32) {
+	if r.wv == nil || r.wv.IsDestroyed() || size <= 0 {
+		return
+	}
+	_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermSetFontSize && window.__tamioTermSetFontSize(%d)", int(size)))
 }
 
 func (r *mobileWebViewRenderer) Close() error {

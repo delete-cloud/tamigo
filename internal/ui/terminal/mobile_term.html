@@ -3,14 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Tamio Terminal</title>
+<title>Tamigo Terminal</title>
 <style>
   :root {
     color-scheme: dark;
-    --bg: #0b111b;
-    --fg: #f1f5f9;
-    --cursor: #38bdf8;
-    --muted: #64748b;
+    --bg: #121316;
+    --fg: #E6E7EA;
+    --cursor: #A9A7FF;
+    --muted: #8B8E96;
+    --selection: rgba(133, 131, 255, 0.32);
+    --font-size: 13px;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -21,10 +23,13 @@
     overflow: hidden;
     background: var(--bg);
     color: var(--fg);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 13px;
-    line-height: 1.35;
+    font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: var(--font-size);
+    line-height: 1.38;
     -webkit-text-size-adjust: 100%;
+  }
+  ::selection {
+    background: var(--selection);
   }
   #wrap {
     position: relative;
@@ -32,13 +37,14 @@
     height: 100%;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
-    padding: 8px;
+    padding: 10px 12px;
   }
   #screen {
     margin: 0;
     white-space: pre-wrap;
     word-break: break-all;
     min-height: 100%;
+    font-variant-numeric: tabular-nums;
   }
   #ime {
     position: fixed;
@@ -47,17 +53,17 @@
     width: 1px;
     height: 1px;
     opacity: 0;
-    autocapitalize: off;
   }
   .cursor {
     display: inline-block;
     width: 7px;
-    height: 1.1em;
+    height: 1.12em;
+    border-radius: 1.5px;
     background: var(--cursor);
     vertical-align: text-bottom;
     animation: blink 1.1s step-end infinite;
   }
-  @keyframes blink { 50% { opacity: 0.15; } }
+  @keyframes blink { 50% { opacity: 0.18; } }
 </style>
 </head>
 <body>
@@ -83,12 +89,14 @@
   var fgColor = "";
   var bgColor = "";
   var bold = false;
+  var fontSize = 13;
 
+  // Tamigo dark-indigo terminal ANSI palette.
   var ansiPalette = [
-    "#1e293b", "#ef4444", "#22c55e", "#eab308",
-    "#3b82f6", "#a855f7", "#06b6d4", "#e2e8f0",
-    "#64748b", "#f87171", "#4ade80", "#facc15",
-    "#60a5fa", "#c084fc", "#22d3ee", "#ffffff"
+    "#16171A", "#FF7B72", "#5FD383", "#E8C26A",
+    "#7CB7FF", "#8583FF", "#6CBCF2", "#E6E7EA",
+    "#8B8E96", "#FF6961", "#34D158", "#FFB340",
+    "#7CB7FF", "#A9A7FF", "#6CBCF2", "#FFFFFF"
   ];
 
   function bridgeCall(method, args) {
@@ -253,8 +261,10 @@
 
   function reportSize() {
     if (!sessionId) return;
-    var cols = Math.max(20, Math.floor((wrap.clientWidth - 16) / 7.8));
-    var rows = Math.max(8, Math.floor((wrap.clientHeight - 16) / 18));
+    var charW = fontSize * 0.6;
+    var lineH = fontSize * 1.38;
+    var cols = Math.max(20, Math.floor((wrap.clientWidth - 24) / charW));
+    var rows = Math.max(8, Math.floor((wrap.clientHeight - 20) / lineH));
     bridgeCall("Resize", [sessionId, cols, rows]);
   }
 
@@ -292,6 +302,12 @@
   };
   window.__tamioTermWrite = function (b64) {
     processText(fromBase64(b64));
+  };
+  window.__tamioTermSetFontSize = function (px) {
+    if (!px || px < 8 || px > 48) return;
+    fontSize = px;
+    document.documentElement.style.setProperty("--font-size", px + "px");
+    reportSize();
   };
   window.__tamioTermFocus = function () {
     ime.focus();

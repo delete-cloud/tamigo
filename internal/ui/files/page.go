@@ -3,10 +3,11 @@ package files
 import (
 	"fmt"
 	"math"
+	"path"
+	"strings"
 	"sync"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/sftp"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
@@ -19,64 +20,146 @@ var (
 	filesRootStyle = s.Of(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
+		s.MinWidth(0),
+		s.MinHeight(0),
+	)
+	workspaceSurfaceStyle = s.Of(
+		s.Width(s.Fill),
+		s.Grow(1),
+		s.MinWidth(0),
+		s.MinHeight(0),
+		s.Background(s.Palette.Surface.Alpha(0.40)),
+	)
+	paneColStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinWidth(0),
+		s.MinHeight(0),
 		s.Gap(0),
 	)
-	topBarStyle = s.Of(
+	paneHeaderStyle = s.Of(
 		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceLG),
-		s.PaddingY(theme.SpaceSM),
-		s.Gap(theme.SpaceMD),
+		s.Height(44),
+		s.Shrink(0),
+		s.PaddingX(theme.S3),
 		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
-		s.Wrap(true),
+		s.Gap(theme.S2),
 	)
-	panesRowStyle = s.Of(
+	sourceMenuBtnStyle = s.Of(
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
+		s.PaddingRight(6),
+		s.Radius(theme.RadiusMD),
+		s.Background(s.Transparent),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CFill6)),
+		s.Pressed(s.Background(theme.CFill10)),
+	)
+	sourceTileStyle = s.Of(
+		s.Size(26, 26),
+		s.Shrink(0),
+		s.Radius(theme.RadiusMD),
+		s.Background(theme.CAccentSolid),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	)
+	breadcrumbBarStyle = s.Of(
 		s.Width(s.Fill),
-		s.Grow(1),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceMD),
+		s.Height(34),
+		s.Shrink(0),
+		s.PaddingX(theme.S2),
+		s.Align(s.Center),
+		s.Gap(theme.S1),
 	)
-	paneCardStyle = s.Of(
-		s.Grow(1),
-		s.Height(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
+	crumbBtnStyle = s.Of(
+		s.Height(24),
+		s.PaddingX(5),
+		s.Radius(6),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(4),
+		s.Shrink(0),
+		s.Background(s.Transparent),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CAccentFill)),
+	)
+	columnHeaderStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(30),
+		s.Shrink(0),
+		s.PaddingX(theme.S4),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
+		s.Background(theme.CSurfaceSunken.Alpha(0.60)),
+	)
+	fileRowStyle = s.Of(
+		s.Width(s.Fill),
+		s.MinHeight(38),
+		s.PaddingX(theme.S3),
+		s.PaddingY(4),
+		s.Radius(theme.RadiusMD),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CRowHover)),
+	)
+	transferBarSummaryStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(44),
+		s.Shrink(0),
+		s.PaddingX(theme.S4),
+		s.Align(s.Center),
+		s.Gap(theme.S3),
 		s.Background(s.Palette.Surface),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Border),
+	)
+	transferRowStyle = s.Of(
+		s.Width(s.Fill),
+		s.MinHeight(50),
+		s.PaddingX(theme.S4),
+		s.PaddingY(theme.S2),
+		s.Align(s.Center),
+		s.Gap(theme.S3),
+	)
+	editorBackdropStyle = s.Of(
+		s.Position(s.Absolute),
+		s.Top(0),
+		s.Right(0),
+		s.Bottom(0),
+		s.Left(0),
+		s.ZIndex(80),
+		s.Background(theme.CScrim),
+		s.Padding(theme.S6),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	)
+	editorTextAreaStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(320),
+		s.Padding(theme.S3),
 		s.Radius(theme.RadiusLG),
-	)
-	entryRowStyle = s.Of(
-		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceSM),
-		s.PaddingY(theme.SpaceXS),
-		s.Radius(theme.RadiusSM),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(theme.SpaceSM),
-		s.Hover(s.Background(s.Palette.SurfaceHover)),
-	)
-	drawerStyle = s.Of(
-		s.Width(s.Fill),
-		s.MaxHeight(240),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1, 0, 0, 0),
+		s.Background(theme.CSurfaceSunken),
+		s.BorderWidth(0.5),
 		s.BorderColor(s.Palette.Border),
+		s.Font("monospace"),
+		s.FontSize(theme.FontCode),
+		s.TextColor(s.Palette.Text),
 	)
-	editorPanelStyle = s.Of(
-		s.Width(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1, 0, 0, 0),
-		s.BorderColor(s.Palette.Accent),
-	)
+
+	serverToolOptions = []theme.Option[state.ServerTool]{
+		{Value: state.ToolTerminal, Label: "Terminal", Icon: theme.IconSquareTerminal},
+		{Value: state.ToolFiles, Label: "Files", Icon: theme.IconFolder},
+		{Value: state.ToolMonitor, Label: "Monitor", Icon: theme.IconActivity},
+	}
+	collisionOptions = []theme.Option[sftp.CollisionPolicy]{
+		{Value: sftp.CollisionReplace, Label: "Replace"},
+		{Value: sftp.CollisionKeepBoth, Label: "Keep Both"},
+		{Value: sftp.CollisionSkip, Label: "Skip"},
+	}
+	compactPaneOptions = []theme.Option[string]{
+		{Value: "left", Label: "Left Pane", Icon: theme.IconLaptop},
+		{Value: "right", Label: "Right Pane", Icon: theme.IconServer},
+	}
 )
 
 var sharedControllers sync.Map // *state.AppState -> *Controller
@@ -105,8 +188,7 @@ func CloseShared(app *state.AppState) {
 	}
 }
 
-// Page renders Tamio's Dual-Pane SFTP Browser, Transfer Queue Drawer, and Remote Text Editor
-// (exact Wave 2B contract).
+// Page renders Tamigo's Dual-Pane SFTP Browser, Transfer Queue Bar, and Remote Text Editor.
 func Page(app *state.AppState) ui.Element {
 	ctrl := Shared(app)
 	return pageWithController(app, ctrl, false)
@@ -144,494 +226,902 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 		}, nil)
 	}
 
-	return ui.Column().Style(filesRootStyle).Children(func() {
-		renderTopBar(app, ctrl)
-
-		// Desktop: side-by-side dual panes; Mobile: segmented Left / Right switcher.
-		ui.Show(func() bool {
-			return theme.IsCompact(ui.Current().Size().Get().Width)
-		}, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.SpaceSM), s.Gap(theme.SpaceSM)).Children(func() {
-				theme.TabStrip([]theme.TabItem{
-					{ID: "left", Label: "Left Pane"},
-					{ID: "right", Label: "Right Pane"},
-				}, ctrl.CompactPane, nil)
-				ui.Show(func() bool { return ctrl.CompactPane.Get() == "left" }, func() {
-					renderPane(app, ctrl, ctrl.Left, ctrl.Right)
-				}, func() {
-					renderPane(app, ctrl, ctrl.Right, ctrl.Left)
-				})
-			})
-		}, func() {
-			ui.Row().Style(panesRowStyle).Children(func() {
-				renderPane(app, ctrl, ctrl.Left, ctrl.Right)
-				renderPane(app, ctrl, ctrl.Right, ctrl.Left)
+	toolSig := ui.NewSignal(state.ToolFiles)
+	if app != nil {
+		ui.Watch(toolSig.Get, func(next, _ state.ServerTool) {
+			if next == state.ToolFiles {
+				return
+			}
+			mid := resolveSessionMachineIDPeek(app, ctrl)
+			uiCtx.Post(func() {
+				toolSig.Set(state.ToolFiles)
+				if mid != uuid.Nil {
+					app.SwitchServerTool(mid, next)
+				}
 			})
 		})
-
-		renderEditorPanel(ctrl)
-		renderTransferDrawer(ctrl)
-	})
-}
-
-func renderTopBar(app *state.AppState, ctrl *Controller) {
-	ui.Row().Style(topBarStyle).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-			ui.Text(func() string {
-				if app != nil {
-					return app.T(i18n.KeyNavFiles)
-				}
-				return "Files"
-			}).Style(theme.SectionTitleStyle)
-			ui.Text("Dual-Pane SFTP").Style(theme.SubtitleStyle)
-		})
-
-		ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM), s.Wrap(true)).Children(func() {
-			ui.Checkbox(ctrl.ShowHidden, "Hidden files")
-
-			ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
-				ui.Text("Collision:").Style(theme.MutedStyle)
-				collisionBtn := func(label string, policy sftp.CollisionPolicy) {
-					ui.Button(label).Style(
-						s.PaddingX(theme.SpaceSM),
-						s.PaddingY(4),
-						s.Radius(theme.RadiusSM),
-						s.FontSize(theme.FontXS),
-						s.BorderWidth(1),
-						s.BorderColor(func() s.Color {
-							if ctrl.Collision.Get() == policy {
-								return s.Palette.Accent
-							}
-							return s.Palette.Border
-						}),
-						s.Background(func() s.Color {
-							if ctrl.Collision.Get() == policy {
-								return s.Palette.Accent
-							}
-							return s.Palette.Background
-						}),
-						s.TextColor(func() s.Color {
-							if ctrl.Collision.Get() == policy {
-								return s.Palette.AccentText
-							}
-							return s.Palette.Text
-						}),
-					).OnClick(func() {
-						ctrl.Collision.Set(policy)
-					})
-				}
-				collisionBtn("Replace", sftp.CollisionReplace)
-				collisionBtn("Keep Both", sftp.CollisionKeepBoth)
-				collisionBtn("Skip", sftp.CollisionSkip)
-			})
-
-			theme.Button(func() string {
-				n := len(ctrl.QueueJobs.Get())
-				if ctrl.QueueOpen.Get() {
-					return fmt.Sprintf("Hide Transfers (%d)", n)
-				}
-				return fmt.Sprintf("Transfers (%d)", n)
-			}, theme.ButtonSecondary, func() {
-				ctrl.QueueOpen.Set(!ctrl.QueueOpen.Peek())
-			})
-		})
-	})
-}
-
-func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState) {
-	paneTitle := "Left"
-	copyVerb := "→ Copy"
-	if pane.ID == "right" {
-		paneTitle = "Right"
-		copyVerb = "← Copy"
 	}
 
-	ui.Column().Style(paneCardStyle).Children(func() {
-		// Target selector bar (Local on left pane + all saved SSH servers on both panes).
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.SpaceXS), s.Wrap(true)).Children(func() {
-			theme.Badge(paneTitle, theme.ToneAccent)
-			if pane.AllowLocal {
-				ui.Button("Local").Label(paneTitle + " Local").Style(
-					s.PaddingX(theme.SpaceSM),
-					s.PaddingY(4),
-					s.Radius(theme.RadiusSM),
-					s.FontSize(theme.FontXS),
-					s.BorderWidth(1),
-					s.Background(func() s.Color {
-						if pane.Kind.Get() == PaneLocal {
-							return s.Palette.Accent
-						}
-						return s.Palette.Background
-					}),
-					s.TextColor(func() s.Color {
-						if pane.Kind.Get() == PaneLocal {
-							return s.Palette.AccentText
-						}
-						return s.Palette.Text
-					}),
-				).OnClick(func() {
-					ctrl.SetPaneLocal(pane, "")
-				})
-			}
+	isCompact := func() bool {
+		return theme.IsCompact(uiCtx.Size().Get().Width)
+	}
 
-			ui.For(func() []domain.Machine { return ctrl.Machines() }, func(m domain.Machine) string {
-				return pane.ID + "-" + m.ID.String()
-			}, func(m domain.Machine) {
-				mach := m
-				label := mach.Name
-				if label == "" {
-					label = mach.RemoteAddress
-				}
-				ui.Button(label).Label(paneTitle + " " + label).Style(
-					s.PaddingX(theme.SpaceSM),
-					s.PaddingY(4),
-					s.Radius(theme.RadiusSM),
-					s.FontSize(theme.FontXS),
-					s.BorderWidth(1),
-					s.Background(func() s.Color {
-						if pane.Kind.Get() == PaneRemote && pane.MachineID.Get() == mach.ID {
-							return s.Palette.Accent
-						}
-						return s.Palette.Background
-					}),
-					s.TextColor(func() s.Color {
-						if pane.Kind.Get() == PaneRemote && pane.MachineID.Get() == mach.ID {
-							return s.Palette.AccentText
-						}
-						return s.Palette.Text
-					}),
-				).OnClick(func() {
-					ctrl.SetPaneRemote(pane, mach.ID, "")
-				})
-			})
-		})
+	return ui.ZStack().Style(filesRootStyle).Children(func() {
+		ui.Column().Style(filesRootStyle).Children(func() {
+			renderFilesToolbar(app, ctrl, toolSig, isCompact)
+			theme.Hairline(false)
 
-		// Breadcrumbs + Up / Refresh / New Folder toolbar.
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.SpaceXS), s.Wrap(true)).Children(func() {
-			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(2), s.Wrap(true)).Children(func() {
-				ui.For(func() []Breadcrumb {
-					return SplitBreadcrumbs(pane.CurrentPath.Get(), pane.Kind.Get() == PaneLocal)
-				}, func(b Breadcrumb) string {
-					return pane.ID + ":" + b.Path
-				}, func(b Breadcrumb) {
-					crumb := b
-					ui.Button(crumb.Label).Style(
-						s.PaddingX(6),
-						s.PaddingY(2),
-						s.Radius(theme.RadiusSM),
-						s.FontSize(theme.FontXS),
-						s.Background(s.Palette.Background),
-						s.BorderWidth(1),
-						s.BorderColor(s.Palette.Border),
-						s.TextColor(s.Palette.Text),
-					).OnClick(func() {
-						ctrl.Navigate(pane, crumb.Path)
+			ui.Column().Style(workspaceSurfaceStyle).Children(func() {
+				// Desktop: resizable side-by-side SplitPercent; Mobile: full-width Segmented switcher.
+				ui.Show(isCompact, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.Box().Style(s.Width(s.Fill), s.PaddingX(theme.S3), s.PaddingY(theme.S2)).Children(func() {
+							theme.Segmented(ctrl.CompactPane, compactPaneOptions, true)
+						})
+						theme.Hairline(false)
+						ui.Show(func() bool { return ctrl.CompactPane.Get() == "left" }, func() {
+							renderPane(app, ctrl, ctrl.Left, ctrl.Right, uiCtx, isCompact)
+						}, func() {
+							renderPane(app, ctrl, ctrl.Right, ctrl.Left, uiCtx, isCompact)
+						})
 					})
+				}, func() {
+					ui.SplitPercent(
+						ctrl.SplitRatio,
+						func() { renderPane(app, ctrl, ctrl.Left, ctrl.Right, uiCtx, isCompact) },
+						func() { renderPane(app, ctrl, ctrl.Right, ctrl.Left, uiCtx, isCompact) },
+					).Limits(ui.SplitLimits{FirstMin: 260, SecondMin: 260}).Reset(50).Style(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(0),
+					)
 				})
-			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
-				ui.Button("Up").Label(paneTitle + " Up").Style(
-					s.PaddingX(theme.SpaceSM), s.PaddingY(4), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-				).OnClick(func() { ctrl.NavigateUp(pane) })
-				ui.Button("Refresh").Label(paneTitle + " Refresh").Style(
-					s.PaddingX(theme.SpaceSM), s.PaddingY(4), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-				).OnClick(func() { ctrl.RefreshPane(pane) })
-				ui.Button("+ Folder").Label(paneTitle + " New Folder").Style(
-					s.PaddingX(theme.SpaceSM), s.PaddingY(4), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-				).OnClick(func() {
-					pane.NewFolderOpen.Set(!pane.NewFolderOpen.Peek())
-				})
+
+				renderTransferBar(ctrl)
 			})
 		})
 
-		// Inline New Folder creation bar.
-		ui.Show(func() bool { return pane.NewFolderOpen.Get() }, func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
-				ui.TextInput(pane.NewFolderName).Placeholder("New folder name…").Style(s.Grow(1))
-				theme.Button("Create", theme.ButtonPrimary, func() {
-					ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
-				})
-				theme.Button("Cancel", theme.ButtonGhost, func() {
-					pane.NewFolderOpen.Set(false)
-					pane.NewFolderName.Set("")
-				})
-			})
-		})
+		// Modal Remote Text File Editor sheet + saving HUD overlay.
+		renderEditorSheet(ctrl)
+	})
+}
 
-		// Inline Rename bar.
-		ui.Show(func() bool { return pane.RenameTarget.Get() != "" }, func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
-				ui.TextInput(pane.RenameName).Placeholder("New name…").Style(s.Grow(1))
-				theme.Button("Apply Rename", theme.ButtonPrimary, func() {
-					ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
-				})
-				theme.Button("Cancel", theme.ButtonGhost, func() {
-					pane.RenameTarget.Set("")
-					pane.RenameName.Set("")
-				})
-			})
-		})
+func resolveSessionMachineIDReactive(app *state.AppState, ctrl *Controller) uuid.UUID {
+	if ctrl.Right.Kind.Get() == PaneRemote {
+		if id := ctrl.Right.MachineID.Get(); id != uuid.Nil {
+			return id
+		}
+	}
+	if ctrl.Left.Kind.Get() == PaneRemote {
+		if id := ctrl.Left.MachineID.Get(); id != uuid.Nil {
+			return id
+		}
+	}
+	if app != nil {
+		if id := app.ActiveSessionMachineID.Get(); id != nil && *id != uuid.Nil {
+			return *id
+		}
+	}
+	return uuid.Nil
+}
 
-		// Inline Delete confirmation bar.
-		ui.Show(func() bool { return pane.ConfirmDelete.Get() != "" }, func() {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(theme.SpaceSM),
-				s.Radius(theme.RadiusMD),
-				s.Background(s.Palette.Background),
-				s.BorderWidth(1),
-				s.BorderColor(s.Palette.Danger),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Gap(theme.SpaceSM),
-			).Children(func() {
+func resolveSessionMachineIDPeek(app *state.AppState, ctrl *Controller) uuid.UUID {
+	if ctrl.Right.Kind.Peek() == PaneRemote {
+		if id := ctrl.Right.MachineID.Peek(); id != uuid.Nil {
+			return id
+		}
+	}
+	if ctrl.Left.Kind.Peek() == PaneRemote {
+		if id := ctrl.Left.MachineID.Peek(); id != uuid.Nil {
+			return id
+		}
+	}
+	if app != nil {
+		if id := app.ActiveSessionMachineID.Peek(); id != nil && *id != uuid.Nil {
+			return *id
+		}
+	}
+	return uuid.Nil
+}
+
+func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], isCompact func() bool) {
+	theme.Toolbar(theme.ToolbarSpec{
+		Leading: func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0)).Children(func() {
+				theme.Icon(theme.IconFolder, 15, theme.CFolder)
 				ui.Text(func() string {
-					return "Delete " + pane.ConfirmDelete.Get() + "?"
-				}).Style(theme.BodyStyle, s.TextColor(s.Palette.Danger))
-				ui.Row().Style(s.Gap(theme.SpaceXS)).Children(func() {
-					theme.Button("Confirm Delete", theme.ButtonDanger, func() {
-						ctrl.DeleteEntry(pane, pane.ConfirmDelete.Peek())
-					})
-					theme.Button("Cancel", theme.ButtonSecondary, func() {
-						pane.ConfirmDelete.Set("")
-					})
+					mid := resolveSessionMachineIDReactive(app, ctrl)
+					if mid == uuid.Nil {
+						return "Files"
+					}
+					name := ctrl.MachineName(mid)
+					if flag := theme.Flag(name); flag != "" {
+						return flag + " " + name
+					}
+					return name
+				}).Style(theme.FBodyStrong, s.SingleLine(true))
+			})
+		},
+		Center: func() {
+			if app == nil {
+				return
+			}
+			ui.Show(func() bool {
+				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl) != uuid.Nil
+			}, func() {
+				theme.Segmented(toolSig, serverToolOptions, false)
+			})
+		},
+		Trailing: func() {
+			// Hidden files toggle.
+			ui.ButtonBase().Label("Hidden files").Tooltip("Show or hide hidden files").Style(
+				s.Width(theme.ControlHeight),
+				s.Height(theme.ControlHeight),
+				s.Radius(theme.RadiusPill),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Shrink(0),
+				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if ctrl.ShowHidden.Get() {
+						return theme.CAccentFill
+					}
+					return s.Transparent
+				}),
+				s.TextColor(func() s.Color {
+					if ctrl.ShowHidden.Get() {
+						return theme.CAccent
+					}
+					return s.Palette.TextMuted
+				}),
+				s.Hover(s.Background(theme.CFill7)),
+				s.Pressed(s.Background(theme.CFill12)),
+			).OnClick(func() {
+				ctrl.ShowHidden.Set(!ctrl.ShowHidden.Peek())
+			}).Children(func() {
+				ui.Show(func() bool { return ctrl.ShowHidden.Get() }, func() {
+					theme.Icon(theme.IconEye, 14, s.Color{})
+				}, func() {
+					theme.Icon(theme.IconEyeOff, 14, s.Color{})
 				})
+			})
+
+			// New Folder & Refresh on non-compact (still accessible inside pane menus on compact).
+			theme.IconButton(theme.IconFolderPlus, "New Folder", theme.ButtonGhost, theme.ButtonRegular, func() {
+				p := ctrl.ActivePane()
+				p.NewFolderOpen.Set(!p.NewFolderOpen.Peek())
+			})
+			theme.IconButton(theme.IconRefreshCW, "Refresh", theme.ButtonGhost, theme.ButtonRegular, func() {
+				ctrl.RefreshPane(ctrl.Left)
+				ctrl.RefreshPane(ctrl.Right)
+			})
+
+			// Collision policy picker (desktop).
+			ui.Show(func() bool { return !isCompact() }, func() {
+				theme.Picker(ctrl.Collision, collisionOptions)
+			})
+
+			// Transfer Queue badge capsule button.
+			ui.ButtonBase().Label("Transfers").Tooltip("Toggle transfer queue").Style(
+				s.Height(theme.ControlHeight),
+				s.PaddingX(10),
+				s.Radius(theme.RadiusPill),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(6),
+				s.Shrink(0),
+				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if ctrl.QueueOpen.Get() {
+						return theme.CAccentFill
+					}
+					return theme.CFill7
+				}),
+				s.TextColor(func() s.Color {
+					if ctrl.QueueOpen.Get() {
+						return theme.CAccent
+					}
+					return s.Palette.Text
+				}),
+				s.Hover(s.Background(theme.CFill11)),
+				s.Pressed(s.Background(theme.CFill16)),
+			).OnClick(func() {
+				ctrl.QueueOpen.Set(!ctrl.QueueOpen.Peek())
+			}).Children(func() {
+				theme.Icon(theme.IconArrowUpDown, 13, s.Color{})
+				ui.Text("Transfers").Style(s.FontSize(theme.FontCode), s.FontWeight(s.Medium), s.SingleLine(true))
+				ui.Show(func() bool { return len(ctrl.QueueJobs.Get()) > 0 }, func() {
+					theme.Tag(func() string {
+						return fmt.Sprintf("%d", len(ctrl.QueueJobs.Get()))
+					}, "", theme.TagAccent)
+				})
+			})
+		},
+	})
+}
+
+func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, isCompact func() bool) {
+	paneTitle := "Left"
+	transferIcon := theme.IconArrowRight
+	if pane.ID == "right" {
+		paneTitle = "Right"
+		transferIcon = theme.IconArrowLeft
+	}
+
+	ui.Column().Style(paneColStyle).Children(func() {
+		// 1. Pane Header (44pt): SourceMenu + spinner + Filter field + Actions menu.
+		ui.Row().Style(paneHeaderStyle).Children(func() {
+			renderSourceMenu(ctrl, pane, paneTitle)
+			ui.Show(func() bool { return pane.Loading.Get() }, func() {
+				ui.Spinner()
+			})
+			ui.Spacer()
+			ui.Show(func() bool {
+				return pane.Kind.Get() == PaneLocal || pane.MachineID.Get() != uuid.Nil
+			}, func() {
+				theme.SearchField(pane.Filter, "Filter", 136)
+				renderPaneActionsMenu(app, ctrl, pane, paneTitle, uiCtx)
 			})
 		})
 
-		// Error alert bar.
-		ui.Show(func() bool { return pane.Error.Get() != "" }, func() {
-			ui.Text(func() string { return pane.Error.Get() }).Style(
-				theme.BodyStyle,
-				s.TextColor(s.Palette.Danger),
-			)
-		})
+		theme.Hairline(false)
 
-		// Directory listing.
+		// 2. Empty "Connect to host" state when Remote pane has no server selected.
 		ui.Show(func() bool {
 			return pane.Kind.Get() == PaneRemote && pane.MachineID.Get() == uuid.Nil
 		}, func() {
-			theme.EmptyState("No Server Selected", "Choose a server above to browse remote files over SFTP.", nil)
-		}, func() {
-			ui.Show(func() bool { return pane.Loading.Get() }, func() {
-				ui.Text("Loading directory…").Style(theme.MutedStyle)
-			}, func() {
-				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-						ui.Show(func() bool { return len(ctrl.VisibleEntriesFor(pane)) == 0 }, func() {
-							ui.Text("Empty directory.").Style(theme.MutedStyle, s.Padding(theme.SpaceMD))
-						}, func() {
-							ui.For(func() []sftp.FileEntry { return ctrl.VisibleEntriesFor(pane) }, func(e sftp.FileEntry) string {
-								return fmt.Sprintf("%s:%s:%d:%d", pane.ID, e.Path, e.Size, e.ModTime.UnixNano())
-							}, func(e sftp.FileEntry) {
-								entry := e
-								kindBadge := "FILE"
-								badgeTone := theme.ToneNeutral
-								if entry.IsDir {
-									kindBadge = "DIR"
-									badgeTone = theme.ToneAccent
-								} else if entry.IsSymlink {
-									kindBadge = "LINK"
-									badgeTone = theme.ToneWarn
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.Padding(theme.S6),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Gap(theme.S4),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(400), s.Gap(theme.S3), s.Align(s.Center)).Children(func() {
+					theme.EmptyStateIcon(
+						theme.IconFolder,
+						"Connect to host",
+						"Choose a saved server to browse and transfer files with SFTP.",
+						"",
+						nil,
+					)
+					ui.Show(func() bool { return len(ctrl.Machines()) > 0 }, func() {
+						ui.Row().Style(s.Gap(theme.S2), s.Wrap(true), s.Justify(s.Center)).Children(func() {
+							ui.For(func() []domain.Machine { return ctrl.Machines() }, func(m domain.Machine) string {
+								return pane.ID + "-pick-" + m.ID.String()
+							}, func(m domain.Machine) {
+								mach := m
+								lbl := mach.Name
+								if lbl == "" {
+									lbl = mach.RemoteAddress
 								}
-								sizeText := "—"
-								if !entry.IsDir {
-									sizeText = FormatBytes(entry.Size)
+								display := lbl
+								if flag := theme.Flag(lbl); flag != "" {
+									display = flag + " " + lbl
 								}
-								metaText := fmt.Sprintf("%s · %s · %s", sizeText, entry.Mode.String(), entry.ModTime.Format("2006-01-02 15:04"))
-
-								ui.Row().Style(
-									entryRowStyle,
-									s.Background(func() s.Color {
-										if pane.SelectedPath.Get() == entry.Path {
-											return s.Palette.Selection
-										}
-										return s.Transparent
-									}),
-								).Children(func() {
-									ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-										theme.Badge(kindBadge, badgeTone)
-										ui.Button(entry.Name).Style(
-											s.PaddingX(4),
-											s.PaddingY(2),
-											s.Background(s.Transparent),
-											s.BorderWidth(0),
-											s.FontSize(theme.FontSM),
-											s.FontWeight(s.Medium),
-											s.TextColor(s.Palette.Text),
-										).OnClick(func() {
-											pane.SelectedPath.Set(entry.Path)
-											if entry.IsDir {
-												ctrl.Navigate(pane, entry.Path)
-											}
-										})
-										ui.Text(metaText).Style(theme.MutedStyle, s.FontSize(theme.FontXS))
-									})
-
-									ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-										ui.Button(copyVerb).Label("Transfer " + entry.Name).Style(
-											s.PaddingX(6), s.PaddingY(2), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-										).OnClick(func() {
-											_, _ = ctrl.TransferEntry(pane, other, entry)
-										})
-										if !entry.IsDir {
-											ui.Show(func() bool { return pane.Kind.Get() == PaneRemote }, func() {
-												ui.Button("Edit").Label("Edit " + entry.Name).Style(
-													s.PaddingX(6), s.PaddingY(2), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-												).OnClick(func() {
-													ctrl.OpenRemoteEditor(pane, entry.Path)
-												})
-											})
-										}
-										ui.Button("Rename").Label("Rename " + entry.Name).Style(
-											s.PaddingX(6), s.PaddingY(2), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-										).OnClick(func() {
-											pane.RenameTarget.Set(entry.Path)
-											pane.RenameName.Set(entry.Name)
-										})
-										ui.Button("Del").Label("Delete " + entry.Name).Style(
-											s.PaddingX(6), s.PaddingY(2), s.Radius(theme.RadiusSM), s.FontSize(theme.FontXS),
-											s.TextColor(s.Palette.Danger),
-										).OnClick(func() {
-											pane.ConfirmDelete.Set(entry.Path)
-										})
-									})
+								btn := theme.ButtonWith(display, theme.IconServer, theme.ButtonSecondary, theme.ButtonSmall, func() {
+									ctrl.SetPaneRemote(pane, mach.ID, "")
 								})
+								btn.Label(paneTitle + " " + lbl)
 							})
 						})
 					})
 				})
 			})
+		}, func() {
+			// 3. Breadcrumb navigation row (34pt): Back / Forward / Up + scrollable folder crumbs.
+			renderBreadcrumbBar(ctrl, pane, paneTitle)
+
+			// 4. Sortable column header (30pt, sunken @ 60%).
+			renderColumnHeader(ctrl, pane, isCompact)
+			theme.Hairline(false)
+
+			// 5. Inline New Folder / Rename / Confirm Delete / Error bars.
+			renderPaneInlineBars(ctrl, pane)
+
+			// 6. Scrollable directory listing.
+			renderPaneEntries(app, ctrl, pane, other, transferIcon, uiCtx, isCompact)
 		})
 	})
 }
 
-func renderEditorPanel(ctrl *Controller) {
-	ed := ctrl.Editor
-	ui.Show(func() bool { return ed.Open.Get() }, func() {
-		ui.Column().Style(editorPanelStyle).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-					ui.Text("Remote File Editor").Style(theme.SectionTitleStyle)
-					ui.Text(func() string { return ed.FilePath.Get() }).Style(theme.MonoStyle, s.TextColor(s.Palette.TextMuted))
-					ui.Show(func() bool { return ed.IsDirty() }, func() {
-						theme.Badge("Modified", theme.ToneWarn)
+func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
+	ui.ButtonBase().
+		Label(paneTitle + " Source").
+		Tooltip("Show this device or another server").
+		Style(sourceMenuBtnStyle).
+		Menu(func(m *ui.Menu) {
+			if pane.AllowLocal {
+				m.Item("Local").
+					Icon(theme.MenuIcon(theme.IconLaptop)).
+					Checked(pane.Kind.Peek() == PaneLocal).
+					OnClick(func() {
+						ctrl.ActivePaneID.Set(pane.ID)
+						ctrl.SetPaneLocal(pane, "")
 					})
+			}
+			machines := ctrl.Machines()
+			if len(machines) > 0 {
+				if pane.AllowLocal {
+					m.Separator()
+				}
+				curKind := pane.Kind.Peek()
+				curMID := pane.MachineID.Peek()
+				for _, mach := range machines {
+					mc := mach
+					lbl := mc.Name
+					if lbl == "" {
+						lbl = mc.RemoteAddress
+					}
+					if flag := theme.Flag(lbl); flag != "" {
+						lbl = flag + " " + lbl
+					}
+					m.Item(lbl).
+						Icon(theme.MenuIcon(theme.IconServer)).
+						Checked(curKind == PaneRemote && curMID == mc.ID).
+						OnClick(func() {
+							ctrl.ActivePaneID.Set(pane.ID)
+							ctrl.SetPaneRemote(pane, mc.ID, "")
+						})
+				}
+			}
+			if pane.Kind.Peek() == PaneRemote && pane.MachineID.Peek() != uuid.Nil {
+				m.Separator()
+				m.Item("Disconnect").Icon(theme.MenuIcon(theme.IconLogOut)).OnClick(func() {
+					ctrl.DisconnectPane(pane)
 				})
-				ui.Row().Style(s.Gap(theme.SpaceXS)).Children(func() {
-					theme.Button(func() string {
-						if ed.Saving.Get() {
-							return "Saving…"
-						}
-						return "Save File"
-					}, theme.ButtonPrimary, func() {
-						ctrl.SaveEditor()
-					})
-					theme.Button("Revert", theme.ButtonSecondary, func() {
-						ctrl.RevertEditor()
-					})
-					theme.Button("Close Editor", theme.ButtonGhost, func() {
-						ctrl.CloseEditor()
-					})
+			}
+		}).
+		Children(func() {
+			ui.Box().Style(sourceTileStyle).Children(func() {
+				ui.Show(func() bool { return pane.Kind.Get() == PaneLocal }, func() {
+					theme.Icon(theme.IconLaptop, 13, theme.COnAccent)
+				}, func() {
+					theme.Icon(theme.IconServer, 13, theme.COnAccent)
 				})
 			})
+			ui.Text(func() string {
+				if pane.Kind.Get() == PaneLocal {
+					return "Local"
+				}
+				mid := pane.MachineID.Get()
+				if mid == uuid.Nil {
+					return "No server"
+				}
+				name := ctrl.MachineName(mid)
+				if flag := theme.Flag(name); flag != "" {
+					return flag + " " + name
+				}
+				return name
+			}).Style(theme.FBodyStrong, s.SingleLine(true))
+			theme.Icon(theme.IconChevronDown, 10, s.Palette.TextMuted)
+		})
+}
 
-			ui.Show(func() bool { return ed.Error.Get() != "" }, func() {
-				ui.Text(func() string { return ed.Error.Get() }).Style(theme.BodyStyle, s.TextColor(s.Palette.Danger))
+func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane *PaneState, paneTitle string, uiCtx *ui.Context) {
+	ui.ButtonBase().
+		Label(paneTitle + " Actions").
+		Tooltip("Pane actions").
+		Style(
+			s.Width(theme.ControlHeight),
+			s.Height(theme.ControlHeight),
+			s.Radius(theme.RadiusPill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Shrink(0),
+			s.Background(s.Transparent),
+			s.TextColor(s.Palette.TextMuted),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(theme.CFill7), s.TextColor(s.Palette.Text)),
+			s.Pressed(s.Background(theme.CFill12)),
+		).
+		Menu(func(m *ui.Menu) {
+			m.Item("New Folder…").Icon(theme.MenuIcon(theme.IconFolderPlus)).OnClick(func() {
+				ctrl.ActivePaneID.Set(pane.ID)
+				pane.NewFolderOpen.Set(true)
 			})
+			m.Item("Refresh").Icon(theme.MenuIcon(theme.IconRefreshCW)).OnClick(func() {
+				ctrl.RefreshPane(pane)
+			})
+			m.Separator()
+			m.Item("Show Hidden Files").Checked(ctrl.ShowHidden.Peek()).OnClick(func() {
+				ctrl.ShowHidden.Set(!ctrl.ShowHidden.Peek())
+			})
+			m.Item("Copy Path").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+				if uiCtx != nil {
+					uiCtx.Clipboard().SetText(pane.CurrentPath.Peek())
+				}
+				if app != nil {
+					app.ShowToast("Copied path", theme.ToneOK)
+				}
+			})
+			if pane.Kind.Peek() == PaneRemote && pane.MachineID.Peek() != uuid.Nil && app != nil {
+				mid := pane.MachineID.Peek()
+				dir := pane.CurrentPath.Peek()
+				m.Separator()
+				m.Item("Open Terminal Here").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+					app.OpenTerminalWithSnippet(mid, "cd "+shellQuote(dir))
+				})
+			}
+		}).
+		Children(func() {
+			theme.Icon(theme.IconEllipsis, 14, s.Color{})
+		})
+}
 
-			ui.Show(func() bool { return ed.Loading.Get() }, func() {
-				ui.Text("Loading remote file…").Style(theme.MutedStyle)
-			}, func() {
-				ui.TextArea(ed.Content).Placeholder("Remote file content…").Style(
-					s.Width(s.Fill),
-					s.Height(180),
-					s.FontSize(theme.FontSM),
-				)
+func renderBreadcrumbBar(ctrl *Controller, pane *PaneState, paneTitle string) {
+	ui.Row().Style(breadcrumbBarStyle).Children(func() {
+		backBtn := theme.IconButton(theme.IconChevronLeft, paneTitle+" Back", theme.ButtonGhost, theme.ButtonSmall, func() {
+			ctrl.ActivePaneID.Set(pane.ID)
+			ctrl.GoBack(pane)
+		})
+		backBtn.Style(s.Opacity(func() float32 {
+			if len(pane.BackStack.Get()) == 0 {
+				return 0.35
+			}
+			return 1
+		}))
+
+		fwdBtn := theme.IconButton(theme.IconChevronRight, paneTitle+" Forward", theme.ButtonGhost, theme.ButtonSmall, func() {
+			ctrl.ActivePaneID.Set(pane.ID)
+			ctrl.GoForward(pane)
+		})
+		fwdBtn.Style(s.Opacity(func() float32 {
+			if len(pane.ForwardStack.Get()) == 0 {
+				return 0.35
+			}
+			return 1
+		}))
+
+		theme.IconButton(theme.IconArrowUp, paneTitle+" Up", theme.ButtonGhost, theme.ButtonSmall, func() {
+			ctrl.ActivePaneID.Set(pane.ID)
+			ctrl.NavigateUp(pane)
+		})
+
+		// Horizontally scrollable clickable breadcrumb pills.
+		ui.Row().Scrollbars(false).Style(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.Align(s.Center),
+			s.Gap(2),
+			s.Overflow(s.ScrollX),
+		).Children(func() {
+			ui.For(func() []Breadcrumb {
+				return SplitBreadcrumbs(pane.CurrentPath.Get(), pane.Kind.Get() == PaneLocal)
+			}, func(b Breadcrumb) string {
+				return pane.ID + ":" + b.Path
+			}, func(b Breadcrumb) {
+				crumb := b
+				ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
+					if crumb.Path != "/" && crumb.Label != "/" {
+						theme.Icon(theme.IconChevronRight, 9, theme.CInkTertiary)
+					}
+					ui.ButtonBase().Label(crumb.Label).Style(crumbBtnStyle).OnClick(func() {
+						ctrl.ActivePaneID.Set(pane.ID)
+						ctrl.Navigate(pane, crumb.Path)
+					}).Children(func() {
+						theme.Icon(theme.IconFolder, 12, theme.CFolder)
+						ui.Text(crumb.Label).Style(theme.FBody, s.SingleLine(true))
+					})
+				})
 			})
 		})
 	})
 }
 
-func renderTransferDrawer(ctrl *Controller) {
-	ui.Show(func() bool { return ctrl.QueueOpen.Get() }, func() {
-		ui.Column().Style(drawerStyle).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-					ui.Text("Transfer Queue").Style(theme.SectionTitleStyle)
-					theme.Badge(func() string {
-						return fmt.Sprintf("%d jobs", len(ctrl.QueueJobs.Get()))
-					}, theme.ToneNeutral)
+func renderColumnHeader(ctrl *Controller, pane *PaneState, isCompact func() bool) {
+	colBtn := func(title string, col SortColumn, extra ...s.Attr) {
+		attrs := []s.Attr{
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Gap(3),
+			s.Background(s.Transparent),
+			s.Cursor(s.CursorPointer),
+		}
+		attrs = append(attrs, extra...)
+		ui.ButtonBase().Label(pane.ID + " Sort " + title).Style(attrs...).OnClick(func() {
+			ctrl.ToggleSort(pane, col)
+		}).Children(func() {
+			ui.Text(title).Style(
+				s.FontSize(theme.FontCode),
+				s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.Text),
+				s.SingleLine(true),
+			)
+			ui.Show(func() bool { return pane.SortBy.Get() == col }, func() {
+				ui.Show(func() bool { return pane.SortAsc.Get() }, func() {
+					theme.Icon(theme.IconChevronUp, 9, s.Palette.TextMuted)
+				}, func() {
+					theme.Icon(theme.IconChevronDown, 9, s.Palette.TextMuted)
 				})
-				ui.Row().Style(s.Gap(theme.SpaceXS)).Children(func() {
-					theme.Button("Clear Finished", theme.ButtonSecondary, func() {
-						ctrl.ClearFinishedJobs()
-					})
-					theme.Button("Close Queue", theme.ButtonGhost, func() {
-						ctrl.QueueOpen.Set(false)
-					})
+			})
+		})
+	}
+
+	ui.Row().Style(columnHeaderStyle).Children(func() {
+		colBtn("Name", SortName, s.Grow(1), s.MinWidth(0), s.Justify(s.Start))
+		ui.Show(func() bool { return !isCompact() }, func() {
+			colBtn("Date Modified", SortModified, s.Width(104), s.Shrink(0), s.Justify(s.Start))
+			colBtn("Size", SortSize, s.Width(56), s.Shrink(0), s.Justify(s.Start))
+			colBtn("Kind", SortKind, s.Width(48), s.Shrink(0), s.Justify(s.Start))
+		})
+		ui.Box().Style(s.Width(88), s.Shrink(0))
+	})
+}
+
+func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
+	// Inline New Folder bar.
+	ui.Show(func() bool { return pane.NewFolderOpen.Get() }, func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S3),
+			s.PaddingY(theme.S2),
+			s.Align(s.Center),
+			s.Gap(theme.S2),
+			s.Background(theme.CSurfaceSunken),
+		).Children(func() {
+			theme.Icon(theme.IconFolderPlus, 14, theme.CAccent)
+			theme.TextField(pane.NewFolderName, "New folder name…", false).OnSubmit(func() {
+				ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
+			}).Style(s.Grow(1))
+			theme.SmallButton("Create", theme.ButtonPrimary, func() {
+				ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
+			})
+			theme.SmallButton("Cancel", theme.ButtonGhost, func() {
+				pane.NewFolderOpen.Set(false)
+				pane.NewFolderName.Set("")
+			})
+		})
+		theme.Hairline(false)
+	})
+
+	// Inline Rename bar.
+	ui.Show(func() bool { return pane.RenameTarget.Get() != "" }, func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S3),
+			s.PaddingY(theme.S2),
+			s.Align(s.Center),
+			s.Gap(theme.S2),
+			s.Background(theme.CSurfaceSunken),
+		).Children(func() {
+			theme.Icon(theme.IconPencil, 14, theme.CAccent)
+			theme.TextField(pane.RenameName, "New name…", false).OnSubmit(func() {
+				ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
+			}).Style(s.Grow(1))
+			theme.SmallButton("Apply Rename", theme.ButtonPrimary, func() {
+				ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
+			})
+			theme.SmallButton("Cancel", theme.ButtonGhost, func() {
+				pane.RenameTarget.Set("")
+				pane.RenameName.Set("")
+			})
+		})
+		theme.Hairline(false)
+	})
+
+	// Inline Delete confirmation bar.
+	ui.Show(func() bool { return pane.ConfirmDelete.Get() != "" }, func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S3),
+			s.PaddingY(theme.S2),
+			s.Background(theme.CDangerFill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(theme.S2),
+		).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+				ui.Text(func() string {
+					return "Delete " + path.Base(pane.ConfirmDelete.Get()) + "?"
+				}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger), s.SingleLine(true))
+			})
+			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Shrink(0)).Children(func() {
+				theme.SmallButton("Confirm Delete", theme.ButtonDanger, func() {
+					ctrl.DeleteEntry(pane, pane.ConfirmDelete.Peek())
+				})
+				theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
+					pane.ConfirmDelete.Set("")
+				})
+			})
+		})
+		theme.Hairline(false)
+	})
+
+	// Error alert strip.
+	ui.Show(func() bool { return pane.Error.Get() != "" }, func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S3),
+			s.PaddingY(theme.S2),
+			s.Background(theme.CDangerFill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(theme.S2),
+		).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+				ui.Text(func() string { return pane.Error.Get() }).Style(theme.FHelp, s.TextColor(theme.CDanger))
+			})
+			theme.IconButton(theme.IconX, "Dismiss error", theme.ButtonGhost, theme.ButtonSmall, func() {
+				pane.Error.Set("")
+			})
+		})
+		theme.Hairline(false)
+	})
+}
+
+func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneState, transferIcon theme.IconName, uiCtx *ui.Context, isCompact func() bool) {
+	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S1), s.PaddingY(theme.S1), s.PaddingBottom(theme.S6), s.Gap(1)).Children(func() {
+			// Parent directory ".." shortcut row when not at filesystem root.
+			ui.Show(func() bool {
+				p := pane.CurrentPath.Get()
+				return p != "" && p != "/"
+			}, func() {
+				parentRow := ui.Row().Style(fileRowStyle).Children(func() {
+					theme.Icon(theme.IconFolder, 16, theme.CFolder)
+					ui.Text("..").Style(theme.FBody, s.SingleLine(true))
+				})
+				parentRow.OnClick(func() {
+					ctrl.ActivePaneID.Set(pane.ID)
+					ctrl.NavigateUp(pane)
 				})
 			})
 
-			ui.Show(func() bool { return len(ctrl.QueueJobs.Get()) == 0 }, func() {
-				ui.Text("No file transfers yet.").Style(theme.MutedStyle)
+			ui.Show(func() bool { return len(ctrl.VisibleEntriesFor(pane)) == 0 && !pane.Loading.Get() }, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S6), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					theme.Icon(theme.IconFolderOpen, 24, theme.CInkTertiary)
+					ui.Text("Empty directory").Style(theme.FHelp)
+				})
 			}, func() {
-				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM)).Children(func() {
-						ui.For(func() []sftp.TransferProgress { return ctrl.QueueJobs.Get() }, func(j sftp.TransferProgress) string {
-							return j.JobID.String()
-						}, func(j sftp.TransferProgress) {
-							jobID := j.JobID
-							lookup := func() sftp.TransferProgress {
-								for _, cur := range ctrl.QueueJobs.Get() {
-									if cur.JobID == jobID {
-										return cur
-									}
-								}
-								return j
+				ui.For(func() []sftp.FileEntry { return ctrl.VisibleEntriesFor(pane) }, func(e sftp.FileEntry) string {
+					return fmt.Sprintf("%s:%s:%d:%d", pane.ID, e.Path, e.Size, e.ModTime.UnixNano())
+				}, func(e sftp.FileEntry) {
+					entry := e
+					iconName := FileIcon(entry)
+					iconColor := s.Palette.TextMuted
+					if entry.IsDir {
+						iconColor = theme.CFolder
+					} else if entry.IsSymlink {
+						iconColor = theme.CWarning
+					}
+					kindText := FileKind(entry)
+					sizeText := "- -"
+					if !entry.IsDir {
+						sizeText = FormatBytes(entry.Size)
+					}
+					dateText := ""
+					if !entry.ModTime.IsZero() {
+						dateText = entry.ModTime.Format("2006-01-02 15:04")
+					}
+					permText := entry.Mode.String()
+
+					row := ui.Row().Style(
+						fileRowStyle,
+						s.Background(func() s.Color {
+							if pane.SelectedPath.Get() == entry.Path {
+								return theme.CRowSelected
 							}
+							return s.Transparent
+						}),
+					).ContextMenu(func(m *ui.Menu) {
+						if entry.IsDir {
+							m.Item("Open").Icon(theme.MenuIcon(theme.IconFolderOpen)).OnClick(func() {
+								ctrl.Navigate(pane, entry.Path)
+							})
+						}
+						m.Item("Copy to Peer Pane").Icon(theme.MenuIcon(transferIcon)).OnClick(func() {
+							_, _ = ctrl.TransferEntry(pane, other, entry)
+						})
+						if !entry.IsDir && pane.Kind.Peek() == PaneRemote {
+							m.Item("Edit Remote File").Icon(theme.MenuIcon(theme.IconFileText)).OnClick(func() {
+								ctrl.OpenRemoteEditor(pane, entry.Path)
+							})
+						}
+						m.Separator()
+						m.Item("Rename…").Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+							pane.RenameTarget.Set(entry.Path)
+							pane.RenameName.Set(entry.Name)
+						})
+						m.Item("Copy Path").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+							if uiCtx != nil {
+								uiCtx.Clipboard().SetText(entry.Path)
+							}
+							if app != nil {
+								app.ShowToast("Copied path", theme.ToneOK)
+							}
+						})
+						m.Separator()
+						m.Item("Delete…").Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() {
+							pane.ConfirmDelete.Set(entry.Path)
+						})
+					}).Children(func() {
+						// Name column: Lucide file-type icon + filename + monospace permissions.
+						ui.ButtonBase().Label(entry.Name).Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Gap(theme.S2),
+							s.Background(s.Transparent),
+							s.Cursor(s.CursorPointer),
+						).OnClick(func() {
+							ctrl.ActivePaneID.Set(pane.ID)
+							pane.SelectedPath.Set(entry.Path)
+							if entry.IsDir {
+								ctrl.Navigate(pane, entry.Path)
+							}
+						}).Children(func() {
+							ui.Box().Style(s.Width(20), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								theme.Icon(iconName, 16, iconColor)
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+								ui.Text(entry.Name).Style(theme.FBody, s.SingleLine(true))
+								if permText != "" {
+									ui.Text(permText).Style(
+										s.FontSize(theme.FontAxis),
+										s.Font("monospace"),
+										s.TextColor(s.Palette.TextMuted),
+										s.SingleLine(true),
+									)
+								}
+							})
+						})
 
-							ui.Column().Style(
-								s.Width(s.Fill),
-								s.Padding(theme.SpaceSM),
-								s.Gap(4),
-								s.Radius(theme.RadiusMD),
-								s.Background(s.Palette.Background),
-								s.BorderWidth(1),
-								s.BorderColor(s.Palette.Border),
-							).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-										theme.Badge(func() string { return string(lookup().Direction) }, theme.ToneAccent)
-										ui.Text(func() string {
-											cur := lookup()
-											if cur.CurrentFile != "" {
-												return cur.CurrentFile
-											}
-											return string(cur.Direction)
-										}).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-										theme.Badge(func() string { return string(lookup().State) }, theme.ToneNeutral)
+						// Metadata columns (Date Modified, Size, Kind) on desktop.
+						ui.Show(func() bool { return !isCompact() }, func() {
+							ui.Text(dateText).Style(
+								s.Width(104),
+								s.Shrink(0),
+								s.FontSize(theme.FontCode),
+								theme.FTabular,
+								s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+							)
+							ui.Text(sizeText).Style(
+								s.Width(56),
+								s.Shrink(0),
+								s.FontSize(theme.FontCode),
+								theme.FTabular,
+								s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+							)
+							ui.Text(kindText).Style(
+								s.Width(48),
+								s.Shrink(0),
+								s.FontSize(theme.FontCode),
+								s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+							)
+						})
+
+						// Quick action icon buttons (Transfer, Edit, Rename, Delete).
+						ui.Row().Style(s.Width(88), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(0)).Children(func() {
+							theme.IconButton(transferIcon, "Transfer "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
+								ctrl.ActivePaneID.Set(pane.ID)
+								_, _ = ctrl.TransferEntry(pane, other, entry)
+							})
+							if !entry.IsDir {
+								ui.Show(func() bool { return pane.Kind.Get() == PaneRemote }, func() {
+									theme.IconButton(theme.IconFileText, "Edit "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
+										ctrl.ActivePaneID.Set(pane.ID)
+										ctrl.OpenRemoteEditor(pane, entry.Path)
 									})
-									ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
+								})
+							}
+							theme.IconButton(theme.IconPencil, "Rename "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
+								ctrl.ActivePaneID.Set(pane.ID)
+								pane.RenameTarget.Set(entry.Path)
+								pane.RenameName.Set(entry.Name)
+							})
+							delBtn := theme.IconButton(theme.IconTrash, "Delete "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
+								ctrl.ActivePaneID.Set(pane.ID)
+								pane.ConfirmDelete.Set(entry.Path)
+							})
+							delBtn.Style(s.TextColor(theme.CDanger))
+						})
+					})
+					_ = row
+				})
+			})
+		})
+	})
+}
+
+func renderTransferBar(ctrl *Controller) {
+	ui.Show(func() bool { return len(ctrl.QueueJobs.Get()) > 0 || ctrl.QueueOpen.Get() }, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Shrink(0), s.Background(s.Palette.Surface)).Children(func() {
+			theme.Hairline(false)
+
+			// Expanded Transfer Queue list.
+			ui.Show(func() bool { return ctrl.QueueOpen.Get() }, func() {
+				ui.Show(func() bool { return len(ctrl.QueueJobs.Get()) == 0 }, func() {
+					ui.Row().Style(s.Width(s.Fill), s.PaddingX(theme.S4), s.PaddingY(theme.S3), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						theme.Icon(theme.IconArrowUpDown, 14, theme.CInkTertiary)
+						ui.Text("No file transfers yet.").Style(theme.FHelp)
+					})
+				}, func() {
+					ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(220)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+							ui.For(func() []sftp.TransferProgress { return ctrl.QueueJobs.Get() }, func(j sftp.TransferProgress) string {
+								return j.JobID.String()
+							}, func(j sftp.TransferProgress) {
+								jobID := j.JobID
+								lookup := func() sftp.TransferProgress {
+									for _, cur := range ctrl.QueueJobs.Get() {
+										if cur.JobID == jobID {
+											return cur
+										}
+									}
+									return j
+								}
+
+								ui.Row().Style(transferRowStyle).Children(func() {
+									// Semantic state icon (18pt).
+									ui.Box().Style(s.Width(18), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+										ui.Show(func() bool { return lookup().State == sftp.StateDone }, func() {
+											theme.Icon(theme.IconCircleCheck, 16, theme.CSuccess)
+										}, func() {
+											ui.Show(func() bool { return lookup().State == sftp.StateFailed }, func() {
+												theme.Icon(theme.IconTriangleAlert, 16, theme.CDanger)
+											}, func() {
+												ui.Show(func() bool { return lookup().State == sftp.StateCancelled }, func() {
+													theme.Icon(theme.IconCircleX, 16, theme.CInkTertiary)
+												}, func() {
+													ui.Show(func() bool { return lookup().Direction == sftp.DirectionDownload }, func() {
+														theme.Icon(theme.IconCircleArrowDown, 16, theme.CAccent)
+													}, func() {
+														theme.Icon(theme.IconCircleArrowUp, 16, theme.CAccent)
+													})
+												})
+											})
+										})
+									})
+
+									// Filename + status/speed/ETA subtitle.
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+											ui.Text(func() string {
+												cur := lookup()
+												if cur.CurrentFile != "" {
+													return cur.CurrentFile
+												}
+												return string(cur.Direction)
+											}).Style(theme.FBody, s.FontWeight(s.Medium), s.SingleLine(true))
+											theme.Tag(func() string { return string(lookup().State) }, "", theme.TagNeutral)
+										})
 										ui.Text(func() string {
 											cur := lookup()
-											detail := fmt.Sprintf("%s / %s", FormatBytes(cur.DoneBytes), FormatBytes(cur.TotalBytes))
-											if cur.BytesPerSecond > 0 {
-												detail += fmt.Sprintf(" · %s/s", FormatBytes(int64(math.Round(cur.BytesPerSecond))))
-											}
-											if cur.ETASeconds > 0 {
-												detail += fmt.Sprintf(" · ETA %.0fs", cur.ETASeconds)
-											}
 											if cur.Error != "" {
-												detail += " · " + cur.Error
+												return cur.Error
 											}
-											return detail
-										}).Style(theme.MutedStyle, s.FontSize(theme.FontXS))
+											return transferSubtitle(cur)
+										}).Style(
+											theme.FHelp,
+											theme.FTabular,
+											s.TextColor(func() s.Color {
+												if lookup().Error != "" {
+													return theme.CDanger
+												}
+												return s.Palette.TextMuted
+											}),
+											s.SingleLine(true),
+										)
+									})
+
+									// Progress bar + Cancel / Retry action.
+									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Shrink(0)).Children(func() {
 										ui.Show(func() bool {
 											st := lookup().State
 											return st == sftp.StateQueued || st == sftp.StateRunning
 										}, func() {
-											theme.Button("Cancel", theme.ButtonSecondary, func() {
+											ui.Box().Style(s.Width(120), s.Shrink(0)).Children(func() {
+												theme.UsageBar(func() float64 { return lookup().Fraction() }, theme.CAccent, false, 4)
+											})
+											theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
 												ctrl.CancelJob(jobID)
 											})
 										})
@@ -639,18 +1129,225 @@ func renderTransferDrawer(ctrl *Controller) {
 											st := lookup().State
 											return st == sftp.StateFailed || st == sftp.StateCancelled
 										}, func() {
-											theme.Button("Retry", theme.ButtonPrimary, func() {
+											theme.SmallButton("Retry", theme.ButtonPrimary, func() {
 												ctrl.RetryJob(jobID)
 											})
 										})
 									})
 								})
-								ui.ProgressBar(func() float64 { return lookup().Fraction() }).Style(s.Width(s.Fill))
+								theme.Hairline(false)
 							})
 						})
+					})
+				})
+				theme.Hairline(false)
+			})
+
+			// 44pt Summary Bar (Tamio TransferBar summary).
+			ui.Row().Style(transferBarSummaryStyle).Children(func() {
+				ui.ButtonBase().Label("Transfer Queue").Style(
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Gap(5),
+					s.Background(s.Transparent),
+					s.Cursor(s.CursorPointer),
+					s.Shrink(0),
+				).OnClick(func() {
+					ctrl.QueueOpen.Set(!ctrl.QueueOpen.Peek())
+				}).Children(func() {
+					ui.Show(func() bool { return ctrl.QueueOpen.Get() }, func() {
+						theme.Icon(theme.IconChevronDown, 10, s.Palette.TextMuted)
+					}, func() {
+						theme.Icon(theme.IconChevronUp, 10, s.Palette.TextMuted)
+					})
+					ui.Text(func() string {
+						return fmt.Sprintf("Transfer Queue (%d)", len(ctrl.QueueJobs.Get()))
+					}).Style(theme.FBodyStrong, theme.FTabular, s.SingleLine(true))
+				})
+
+				runningFn := func() *sftp.TransferProgress {
+					for _, j := range ctrl.QueueJobs.Get() {
+						if j.State == sftp.StateRunning {
+							cp := j
+							return &cp
+						}
+					}
+					return nil
+				}
+
+				ui.Show(func() bool { return runningFn() != nil }, func() {
+					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+						ui.Show(func() bool {
+							j := runningFn()
+							return j != nil && j.Direction == sftp.DirectionDownload
+						}, func() {
+							theme.Icon(theme.IconArrowDown, 12, theme.CAccent)
+						}, func() {
+							theme.Icon(theme.IconArrowUp, 12, theme.CAccent)
+						})
+						ui.Text(func() string {
+							j := runningFn()
+							if j == nil {
+								return ""
+							}
+							if j.CurrentFile != "" {
+								return j.CurrentFile
+							}
+							return string(j.Direction)
+						}).Style(theme.FBody, s.SingleLine(true), s.MaxWidth(200))
+						ui.Box().Style(s.Grow(1), s.MinWidth(80)).Children(func() {
+							theme.UsageBar(func() float64 {
+								if j := runningFn(); j != nil {
+									return j.Fraction()
+								}
+								return 0
+							}, theme.CAccent, false, 4)
+						})
+						ui.Text(func() string {
+							if j := runningFn(); j != nil {
+								return fmt.Sprintf("%d%%", int(math.Round(j.Fraction()*100)))
+							}
+							return "0%"
+						}).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), theme.FTabular, s.TextColor(s.Palette.Text), s.Shrink(0))
+						ui.Text(func() string {
+							if j := runningFn(); j != nil && j.BytesPerSecond > 0 {
+								return fmt.Sprintf("%s/s", FormatBytes(int64(math.Round(j.BytesPerSecond))))
+							}
+							return ""
+						}).Style(s.FontSize(theme.FontCode), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+						ui.Text(func() string {
+							if j := runningFn(); j != nil && j.ETASeconds > 0 {
+								return fmt.Sprintf("%.0fs left", j.ETASeconds)
+							}
+							return ""
+						}).Style(s.FontSize(theme.FontCode), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+						theme.IconButton(theme.IconCircleX, "Cancel Active Transfer", theme.ButtonGhost, theme.ButtonSmall, func() {
+							for _, j := range ctrl.QueueJobs.Peek() {
+								if j.State == sftp.StateRunning {
+									ctrl.CancelJob(j.JobID)
+									break
+								}
+							}
+						})
+					})
+				}, func() {
+					ui.Text(func() string {
+						jobs := ctrl.QueueJobs.Get()
+						if len(jobs) == 0 {
+							return "Idle"
+						}
+						for _, j := range jobs {
+							if j.State == sftp.StateFailed {
+								return "Some transfers failed"
+							}
+						}
+						return "All done"
+					}).Style(theme.FBody, s.TextColor(s.Palette.TextMuted))
+					ui.Spacer()
+					ui.Show(func() bool { return len(ctrl.QueueJobs.Get()) > 0 }, func() {
+						theme.SmallButton("Clear Finished", theme.ButtonSecondary, func() {
+							ctrl.ClearFinishedJobs()
+						})
+					})
+					theme.IconButton(theme.IconX, "Close Queue", theme.ButtonGhost, theme.ButtonSmall, func() {
+						ctrl.QueueOpen.Set(false)
 					})
 				})
 			})
 		})
 	})
+}
+
+func transferSubtitle(cur sftp.TransferProgress) string {
+	switch cur.State {
+	case sftp.StateQueued:
+		return "Waiting…"
+	case sftp.StateRunning:
+		detail := fmt.Sprintf("%s of %s", FormatBytes(cur.DoneBytes), FormatBytes(cur.TotalBytes))
+		if cur.BytesPerSecond > 0 {
+			detail += fmt.Sprintf(" · %s/s", FormatBytes(int64(math.Round(cur.BytesPerSecond))))
+		}
+		if cur.ETASeconds > 0 {
+			detail += fmt.Sprintf(" · %.0fs left", cur.ETASeconds)
+		}
+		return detail
+	case sftp.StateDone:
+		return fmt.Sprintf("Done · %s", FormatBytes(cur.TotalBytes))
+	case sftp.StateCancelled:
+		return "Cancelled"
+	case sftp.StateFailed:
+		return "Failed"
+	default:
+		return string(cur.State)
+	}
+}
+
+func renderEditorSheet(ctrl *Controller) {
+	ed := ctrl.Editor
+	ui.Show(func() bool { return ed.Open.Get() }, func() {
+		ui.ZStack().Style(editorBackdropStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720)).Children(func() {
+				theme.Sheet("Remote File Editor", "", func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+						// File path + Modified pill row.
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0), s.Grow(1)).Children(func() {
+								theme.Icon(theme.IconFileText, 14, theme.CAccent)
+								ui.Text(func() string { return ed.FilePath.Get() }).Style(theme.FCode, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							})
+							ui.Show(func() bool { return ed.IsDirty() }, func() {
+								theme.Tag("Modified", theme.IconPencil, theme.TagWarning)
+							})
+						})
+
+						ui.Show(func() bool { return ed.Error.Get() != "" }, func() {
+							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Padding(theme.S2),
+								s.Radius(theme.RadiusMD),
+								s.Background(theme.CDangerFill),
+								s.Align(s.Center),
+								s.Gap(theme.S2),
+							).Children(func() {
+								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+								ui.Text(func() string { return ed.Error.Get() }).Style(theme.FHelp, s.TextColor(theme.CDanger))
+							})
+						})
+
+						ui.Show(func() bool { return ed.Loading.Get() }, func() {
+							ui.Row().Style(s.Width(s.Fill), s.Height(200), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
+								ui.Spinner()
+								ui.Text("Loading remote file…").Style(theme.FHelp)
+							})
+						}, func() {
+							ui.TextArea(ed.Content).Placeholder("Remote file content…").Style(editorTextAreaStyle)
+						})
+					})
+				}, func() {
+					theme.Button("Close Editor", theme.ButtonGhost, func() {
+						ctrl.CloseEditor()
+					})
+					theme.Button("Revert", theme.ButtonSecondary, func() {
+						ctrl.RevertEditor()
+					})
+					theme.ButtonWith(func() string {
+						if ed.Saving.Get() {
+							return "Saving…"
+						}
+						return "Save File"
+					}, theme.IconCheck, theme.ButtonPrimary, theme.ButtonRegular, func() {
+						ctrl.SaveEditor()
+					})
+				})
+			})
+
+			ui.Show(func() bool { return ed.Saving.Get() }, func() {
+				theme.ProgressHUD("Saving remote file…")
+			})
+		})
+	})
+}
+
+func shellQuote(p string) string {
+	return "'" + strings.ReplaceAll(p, "'", "'\\''") + "'"
 }

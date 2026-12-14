@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	pluginterm "github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -15,6 +16,34 @@ import (
 type desktopGhosttyRenderer struct {
 	term *pluginterm.Terminal
 	once sync.Once
+}
+
+func tamigoTerminalTheme() *pluginterm.Theme {
+	return &pluginterm.Theme{
+		Foreground: theme.CTerminalFg,
+		Background: theme.CTerminalBg,
+		Cursor:     theme.CTerminalCursor,
+		CursorText: theme.CTerminalBg,
+		Selection:  theme.CAccent.Alpha(0.35),
+		Palette: [16]s.Color{
+			theme.CTerminalBg,     // 0 black
+			theme.CTerminalRed,    // 1 red
+			theme.CTerminalGreen,  // 2 green
+			theme.CTerminalYellow, // 3 yellow
+			theme.CTerminalBlue,   // 4 blue
+			theme.CAccent,         // 5 magenta (indigo)
+			theme.CSeries2,        // 6 cyan
+			theme.CTerminalFg,     // 7 white
+			theme.CTerminalMuted,  // 8 bright black
+			theme.CTerminalRed,    // 9 bright red
+			theme.CTerminalGreen,  // 10 bright green
+			theme.CTerminalYellow, // 11 bright yellow
+			theme.CTerminalBlue,   // 12 bright blue
+			theme.CTerminalCursor, // 13 bright magenta
+			theme.CSeries2,        // 14 bright cyan
+			theme.COnAccent,       // 15 bright white
+		},
+	}
 }
 
 // newPlatformRenderer constructs a Ghostty GPU terminal view attached to conn,
@@ -29,11 +58,14 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 		fontSize = 13
 	}
 
+	termTheme := tamigoTerminalTheme()
 	opts := pluginterm.Options{
 		Conn: conn,
 		Font: pluginterm.Font{
 			Size: fontSize,
 		},
+		Theme:     termTheme,
+		DarkTheme: termTheme,
 		// OSC 52 clipboard guard: allow program writes if needed, strictly deny silent reads.
 		ClipboardRead: pluginterm.ClipboardDeny,
 		OnDirChange: func(dir string) {
@@ -80,6 +112,13 @@ func (r *desktopGhosttyRenderer) Resize(cols, rows int) error {
 	}
 	r.term.Resize(cols, rows)
 	return nil
+}
+
+func (r *desktopGhosttyRenderer) SetFontSize(size float32) {
+	if r.term == nil || size <= 0 {
+		return
+	}
+	r.term.SetFont(pluginterm.Font{Size: size})
 }
 
 func (r *desktopGhosttyRenderer) Close() error {

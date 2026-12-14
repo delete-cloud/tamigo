@@ -26,6 +26,16 @@ const (
 	PaneRemote PaneKind = "remote"
 )
 
+// SortColumn selects the active sort key for a file pane.
+type SortColumn string
+
+const (
+	SortName     SortColumn = "name"
+	SortModified SortColumn = "modified"
+	SortSize     SortColumn = "size"
+	SortKind     SortColumn = "kind"
+)
+
 // RemoteClient is the SFTP file-operations interface used by remote panes and the editor.
 // *sftp.Client satisfies this interface directly.
 type RemoteClient interface {
@@ -52,6 +62,11 @@ type PaneState struct {
 	CurrentPath   *ui.Signal[string]
 	Entries       *ui.Signal[[]sftp.FileEntry]
 	SelectedPath  *ui.Signal[string]
+	Filter        *ui.Signal[string]
+	SortBy        *ui.Signal[SortColumn]
+	SortAsc       *ui.Signal[bool]
+	BackStack     *ui.Signal[[]string]
+	ForwardStack  *ui.Signal[[]string]
 	Loading       *ui.Signal[bool]
 	Error         *ui.Signal[string]
 	NewFolderOpen *ui.Signal[bool]
@@ -74,6 +89,11 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 		CurrentPath:   ui.NewSignal(initialLocalDir),
 		Entries:       ui.NewSignalFunc([]sftp.FileEntry{}, nil),
 		SelectedPath:  ui.NewSignal(""),
+		Filter:        ui.NewSignal(""),
+		SortBy:        ui.NewSignal(SortName),
+		SortAsc:       ui.NewSignal(true),
+		BackStack:     ui.NewSignalFunc([]string{}, nil),
+		ForwardStack:  ui.NewSignalFunc([]string{}, nil),
 		Loading:       ui.NewSignal(false),
 		Error:         ui.NewSignal(""),
 		NewFolderOpen: ui.NewSignal(false),
@@ -164,14 +184,16 @@ type Controller struct {
 	localRoot    string
 	postFn       func(func())
 
-	Left        *PaneState
-	Right       *PaneState
-	Editor      *EditorState
-	ShowHidden  *ui.Signal[bool]
-	Collision   *ui.Signal[sftp.CollisionPolicy]
-	QueueOpen   *ui.Signal[bool]
-	QueueJobs   *ui.Signal[[]sftp.TransferProgress]
-	CompactPane *ui.Signal[string]
+	Left         *PaneState
+	Right        *PaneState
+	Editor       *EditorState
+	ShowHidden   *ui.Signal[bool]
+	Collision    *ui.Signal[sftp.CollisionPolicy]
+	QueueOpen    *ui.Signal[bool]
+	QueueJobs    *ui.Signal[[]sftp.TransferProgress]
+	CompactPane  *ui.Signal[string]
+	ActivePaneID *ui.Signal[string]
+	SplitRatio   *ui.Signal[float32]
 
 	mu     sync.Mutex
 	closed bool
@@ -194,14 +216,16 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 	}
 
 	c := &Controller{
-		app:         app,
-		localRoot:   home,
-		Editor:      newEditorState(),
-		ShowHidden:  ui.NewSignal(showHidden),
-		Collision:   ui.NewSignal(sftp.CollisionReplace),
-		QueueOpen:   ui.NewSignal(false),
-		QueueJobs:   ui.NewSignalFunc(initialJobs, nil),
-		CompactPane: ui.NewSignal("left"),
+		app:          app,
+		localRoot:    home,
+		Editor:       newEditorState(),
+		ShowHidden:   ui.NewSignal(showHidden),
+		Collision:    ui.NewSignal(sftp.CollisionReplace),
+		QueueOpen:    ui.NewSignal(false),
+		QueueJobs:    ui.NewSignalFunc(initialJobs, nil),
+		CompactPane:  ui.NewSignal("left"),
+		ActivePaneID: ui.NewSignal("right"),
+		SplitRatio:   ui.NewSignal[float32](50),
 	}
 	c.remoteOpener = func(ctx context.Context, machineID uuid.UUID) (RemoteClient, error) {
 		if c.app == nil {
@@ -219,15 +243,19 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 	c.Left = newPaneState("left", true, PaneLocal, initDir)
 	c.Left.Entries = ui.NewSignalFunc(initEntries, nil)
 	c.Left.Error = ui.NewSignal(initErr)
-	c.Right = newPaneState("right", false, PaneRemote, "/")
+	c.Right = newPaneState("right", true, PaneRemote, "/")
 	return c
 }
 
 // BindUIContext attaches the MyGo UI context for safe off-thread signal posting
 // and subscribes to live TransferQueue updates.
 func (c *Controller) BindUIContext(ctx *ui.Context) {
-	if c.postFn == nil && ctx != nil {
-		c.postFn = func(fn func()) { ctx.Post(fn) }
+	if ctx != nil {
+		c.mu.Lock()
+		if c.postFn == nil {
+			c.postFn = func(fn func()) { ctx.Post(fn) }
+		}
+		c.mu.Unlock()
 	}
 	if c.app != nil && c.app.Transfers() != nil {
 		tq := c.app.Transfers()
@@ -247,8 +275,11 @@ func (c *Controller) BindUIContext(ctx *ui.Context) {
 }
 
 func (c *Controller) post(fn func()) {
-	if c.postFn != nil {
-		c.postFn(fn)
+	c.mu.Lock()
+	p := c.postFn
+	c.mu.Unlock()
+	if p != nil {
+		p(fn)
 		return
 	}
 	fn()
@@ -272,6 +303,14 @@ func (c *Controller) CloseAll() {
 	c.Right.closeRemote()
 }
 
+// ActivePane returns whichever pane was most recently interacted with (default Right).
+func (c *Controller) ActivePane() *PaneState {
+	if c.ActivePaneID.Peek() == "left" {
+		return c.Left
+	}
+	return c.Right
+}
+
 // SetPaneLocal switches a pane (if allowed) to local filesystem browsing.
 func (c *Controller) SetPaneLocal(pane *PaneState, dir string) {
 	if !pane.AllowLocal {
@@ -284,6 +323,9 @@ func (c *Controller) SetPaneLocal(pane *PaneState, dir string) {
 	pane.Kind.Set(PaneLocal)
 	pane.MachineID.Set(uuid.Nil)
 	pane.SelectedPath.Set("")
+	pane.Filter.Set("")
+	pane.BackStack.Set([]string{})
+	pane.ForwardStack.Set([]string{})
 	pane.ConfirmDelete.Set("")
 	pane.RenameTarget.Set("")
 	c.refreshLocalSync(pane, dir)
@@ -302,12 +344,36 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 	pane.Kind.Set(PaneRemote)
 	pane.MachineID.Set(machineID)
 	pane.SelectedPath.Set("")
+	pane.Filter.Set("")
+	pane.BackStack.Set([]string{})
+	pane.ForwardStack.Set([]string{})
 	pane.ConfirmDelete.Set("")
 	pane.RenameTarget.Set("")
 	pane.Error.Set("")
 	pane.Loading.Set(true)
+	c.ActivePaneID.Set(pane.ID)
+
+	if c.app != nil {
+		mid := machineID
+		c.app.SetActiveSessionMachine(&mid)
+	}
 
 	go c.loadRemoteDir(pane, machineID, initialPath)
+}
+
+// DisconnectPane closes a remote pane's SFTP client and returns it to the host picker state.
+func (c *Controller) DisconnectPane(pane *PaneState) {
+	pane.closeRemote()
+	pane.Kind.Set(PaneRemote)
+	pane.MachineID.Set(uuid.Nil)
+	pane.CurrentPath.Set("/")
+	pane.Entries.Set([]sftp.FileEntry{})
+	pane.SelectedPath.Set("")
+	pane.Filter.Set("")
+	pane.BackStack.Set([]string{})
+	pane.ForwardStack.Set([]string{})
+	pane.Error.Set("")
+	pane.Loading.Set(false)
 }
 
 func (c *Controller) ensureRemoteClient(ctx context.Context, pane *PaneState, machineID uuid.UUID) (RemoteClient, error) {
@@ -386,13 +452,15 @@ func readLocalDir(dir string) (string, []sftp.FileEntry, string) {
 			continue
 		}
 		full := filepath.Join(cleaned, de.Name())
+		isSymlink := de.Type()&os.ModeSymlink != 0
 		out = append(out, sftp.FileEntry{
-			Name:    de.Name(),
-			Path:    full,
-			Size:    info.Size(),
-			Mode:    info.Mode(),
-			ModTime: info.ModTime().UTC(),
-			IsDir:   info.IsDir(),
+			Name:      de.Name(),
+			Path:      full,
+			Size:      info.Size(),
+			Mode:      info.Mode(),
+			ModTime:   info.ModTime().UTC(),
+			IsDir:     info.IsDir(),
+			IsSymlink: isSymlink,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -412,8 +480,15 @@ func (c *Controller) refreshLocalSync(pane *PaneState, dir string) {
 	pane.Loading.Set(false)
 }
 
-// Navigate opens targetPath in pane.
-func (c *Controller) Navigate(pane *PaneState, targetPath string) {
+func (c *Controller) openPath(pane *PaneState, targetPath string, recordHistory bool) {
+	cur := pane.CurrentPath.Peek()
+	if recordHistory && cur != "" && cur != targetPath {
+		back := append([]string(nil), pane.BackStack.Peek()...)
+		back = append(back, cur)
+		pane.BackStack.Set(back)
+		pane.ForwardStack.Set([]string{})
+	}
+	pane.SelectedPath.Set("")
 	if pane.Kind.Peek() == PaneLocal {
 		c.refreshLocalSync(pane, targetPath)
 		return
@@ -424,6 +499,45 @@ func (c *Controller) Navigate(pane *PaneState, targetPath string) {
 	}
 	pane.Loading.Set(true)
 	go c.loadRemoteDir(pane, mid, targetPath)
+}
+
+// Navigate opens targetPath in pane and records the previous path on the back stack.
+func (c *Controller) Navigate(pane *PaneState, targetPath string) {
+	c.openPath(pane, targetPath, true)
+}
+
+// GoBack navigates to the previous directory in pane's history stack.
+func (c *Controller) GoBack(pane *PaneState) {
+	back := pane.BackStack.Peek()
+	if len(back) == 0 {
+		return
+	}
+	prev := back[len(back)-1]
+	cur := pane.CurrentPath.Peek()
+	pane.BackStack.Set(append([]string(nil), back[:len(back)-1]...))
+	if cur != "" {
+		fwd := append([]string(nil), pane.ForwardStack.Peek()...)
+		fwd = append(fwd, cur)
+		pane.ForwardStack.Set(fwd)
+	}
+	c.openPath(pane, prev, false)
+}
+
+// GoForward navigates to the next directory in pane's forward history stack.
+func (c *Controller) GoForward(pane *PaneState) {
+	fwd := pane.ForwardStack.Peek()
+	if len(fwd) == 0 {
+		return
+	}
+	next := fwd[len(fwd)-1]
+	cur := pane.CurrentPath.Peek()
+	pane.ForwardStack.Set(append([]string(nil), fwd[:len(fwd)-1]...))
+	if cur != "" {
+		back := append([]string(nil), pane.BackStack.Peek()...)
+		back = append(back, cur)
+		pane.BackStack.Set(back)
+	}
+	c.openPath(pane, next, false)
 }
 
 // NavigateUp moves pane up to its parent directory.
@@ -443,7 +557,19 @@ func (c *Controller) NavigateUp(pane *PaneState) {
 	if parent == "" {
 		parent = "/"
 	}
-	c.Navigate(pane, parent)
+	if parent != cur {
+		c.Navigate(pane, parent)
+	}
+}
+
+// ToggleSort switches the pane's active sort column or flips ascending/descending order.
+func (c *Controller) ToggleSort(pane *PaneState, col SortColumn) {
+	if pane.SortBy.Peek() == col {
+		pane.SortAsc.Set(!pane.SortAsc.Peek())
+		return
+	}
+	pane.SortBy.Set(col)
+	pane.SortAsc.Set(true)
 }
 
 // RefreshPane reloads the current directory of pane.
@@ -820,10 +946,71 @@ func FormatBytes(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+// FileKind returns a concise human-readable file type label matching Tamio's Kind column.
+func FileKind(entry sftp.FileEntry) string {
+	if entry.IsDir {
+		return "Folder"
+	}
+	if entry.IsSymlink {
+		return "Alias"
+	}
+	lower := strings.ToLower(entry.Name)
+	if lower == "dockerfile" || lower == "makefile" {
+		return "Code"
+	}
+	if strings.HasPrefix(lower, "id_rsa") || strings.HasPrefix(lower, "id_ed25519") || strings.HasPrefix(lower, ".env") {
+		return "Secret"
+	}
+	switch strings.ToLower(path.Ext(lower)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".heic":
+		return "Image"
+	case ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst":
+		return "Archive"
+	case ".mp4", ".mov", ".mkv", ".avi", ".webm":
+		return "Video"
+	case ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac":
+		return "Audio"
+	case ".pem", ".key", ".pub", ".crt", ".cer", ".p12", ".pfx", ".env":
+		return "Secret"
+	case ".go", ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".bash", ".zsh", ".swift", ".c", ".h", ".cpp", ".java", ".rb", ".php", ".sql":
+		return "Code"
+	case ".yaml", ".yml", ".json", ".toml", ".ini", ".conf", ".cfg", ".xml", ".html", ".css", ".md", ".txt", ".log", ".csv":
+		return "Text"
+	default:
+		return "File"
+	}
+}
+
+// FileIcon maps a FileEntry to its vendored Lucide icon name.
+func FileIcon(entry sftp.FileEntry) theme.IconName {
+	switch FileKind(entry) {
+	case "Folder":
+		return theme.IconFolder
+	case "Alias":
+		return theme.IconForward
+	case "Image":
+		return theme.IconImage
+	case "Archive":
+		return theme.IconFileArchive
+	case "Video":
+		return theme.IconFilm
+	case "Audio":
+		return theme.IconAudioWaveform
+	case "Secret":
+		return theme.IconLock
+	case "Code":
+		return theme.IconCodeXML
+	case "Text":
+		return theme.IconFileText
+	default:
+		return theme.IconFile
+	}
+}
+
 // MachineName resolves a friendly label for machineID from app.Machines.
 func (c *Controller) MachineName(id uuid.UUID) string {
 	if id == uuid.Nil {
-		return "Select Server"
+		return "No server"
 	}
 	if c.app != nil {
 		if m, ok := c.app.MachineByID(id); ok {
@@ -851,12 +1038,45 @@ func FilterEntries(entries []sftp.FileEntry, showHidden bool) []sftp.FileEntry {
 	return out
 }
 
-// VisibleEntriesFor returns the filtered slice for pane, subscribing to Entries & ShowHidden.
+// VisibleEntriesFor returns the filtered and sorted entries for pane, subscribing
+// to Entries, ShowHidden, Filter, SortBy, and SortAsc.
 func (c *Controller) VisibleEntriesFor(pane *PaneState) []sftp.FileEntry {
-	return FilterEntries(pane.Entries.Get(), c.ShowHidden.Get())
+	base := FilterEntries(pane.Entries.Get(), c.ShowHidden.Get())
+	needle := strings.ToLower(strings.TrimSpace(pane.Filter.Get()))
+	sortCol := pane.SortBy.Get()
+	asc := pane.SortAsc.Get()
+
+	out := make([]sftp.FileEntry, 0, len(base))
+	for _, e := range base {
+		if needle != "" && !strings.Contains(strings.ToLower(e.Name), needle) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		var less bool
+		switch sortCol {
+		case SortModified:
+			less = out[i].ModTime.Before(out[j].ModTime)
+		case SortSize:
+			less = out[i].Size < out[j].Size
+		case SortKind:
+			less = strings.ToLower(FileKind(out[i])) < strings.ToLower(FileKind(out[j]))
+		default:
+			less = strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		}
+		if !asc {
+			return !less
+		}
+		return less
+	})
+	return out
 }
 
-// MachineOption is a small helper for listing saved servers.
+// Machines returns all saved servers from app.Machines reactively.
 func (c *Controller) Machines() []domain.Machine {
 	if c.app == nil {
 		return nil

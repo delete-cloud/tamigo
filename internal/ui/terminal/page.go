@@ -2,105 +2,118 @@ package terminal
 
 import (
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 )
 
 var (
 	pageRootStyle = s.Of(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
+		s.MinWidth(0),
+		s.MinHeight(0),
 		s.Gap(0),
-	)
-	tabBarStyle = s.Of(
-		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceMD),
-		s.PaddingY(theme.SpaceSM),
-		s.Gap(theme.SpaceSM),
-		s.Align(s.Center),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
-	)
-	tabListRowStyle = s.Of(
-		s.Grow(1),
-		s.Gap(theme.SpaceXS),
-		s.Align(s.Center),
-		s.Wrap(true),
-	)
-	tabPillStyle = s.Of(
-		s.PaddingX(theme.SpaceSM),
-		s.PaddingY(theme.SpaceXS),
-		s.Radius(theme.RadiusMD),
-		s.BorderWidth(1),
-		s.Align(s.Center),
-		s.Gap(theme.SpaceXS),
-	)
-	closeTabBtnStyle = s.Of(
-		s.PaddingX(4),
-		s.PaddingY(2),
-		s.Radius(theme.RadiusSM),
-		s.Background(s.Transparent),
-		s.BorderWidth(0),
-		s.TextColor(s.Palette.TextMuted),
-		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
-	)
-	quickConnectStripStyle = s.Of(
-		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceMD),
-		s.PaddingY(theme.SpaceSM),
-		s.Gap(theme.SpaceSM),
-		s.Align(s.Center),
-		s.Wrap(true),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
 	)
 	stageRowStyle = s.Of(
 		s.Width(s.Fill),
 		s.Grow(1),
-		s.Gap(0),
+		s.MinWidth(0),
+		s.MinHeight(0),
+		s.Align(s.Stretch),
 	)
 	viewportColStyle = s.Of(
 		s.Grow(1),
+		s.MinWidth(0),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
+		s.MinHeight(0),
+		s.Gap(0),
 	)
-	snippetDrawerStyle = s.Of(
-		s.Width(280),
+	disconnectedBannerStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(36),
+		s.Shrink(0),
+		s.PaddingX(theme.S3),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(theme.S2),
+		s.Background(theme.CFill10),
+	)
+	statusBarStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(theme.S6),
+		s.Shrink(0),
+		s.PaddingX(theme.S1),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(theme.S3),
+	)
+	cwdPillStyle = s.Of(
+		s.Height(20),
+		s.PaddingX(6),
+		s.Radius(theme.RadiusSM),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(5),
+		s.Background(s.Transparent),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CFill6)),
+		s.Pressed(s.Background(theme.CFill10)),
+	)
+	sessionSelectorStyle = s.Of(
+		s.Height(theme.ControlHeight),
+		s.PaddingX(theme.S2),
+		s.Radius(theme.RadiusPill),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(6),
+		s.Background(s.Transparent),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CFill7)),
+		s.Pressed(s.Background(theme.CFill12)),
+	)
+	snippetPanelWrapStyle = s.Of(
+		s.Width(theme.SnippetPanelWidth),
+		s.Shrink(0),
 		s.Height(s.Fill),
-		s.Padding(theme.SpaceMD),
-		s.Gap(theme.SpaceSM),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 0, 0, 1),
-		s.BorderColor(s.Palette.Border),
+		s.MinHeight(0),
+		s.PaddingBottom(theme.S6),
 	)
-	snippetCardStyle = s.Of(
+	snippetRowStyle = s.Of(
 		s.Width(s.Fill),
-		s.Padding(theme.SpaceSM),
-		s.Gap(4),
-		s.Radius(theme.RadiusMD),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Border),
-	)
-	tofuCardStyle = s.Of(
-		s.Width(s.Fill),
-		s.MaxWidth(560),
-		s.Padding(theme.SpaceXL),
-		s.Gap(theme.SpaceMD),
+		s.Height(theme.TableRowHeight),
+		s.PaddingX(theme.S2),
+		s.Gap(theme.S2),
 		s.Radius(theme.RadiusLG),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1),
+		s.Align(s.Center),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CRowHover)),
+		s.Pressed(s.Background(theme.CFill10)),
 	)
+	tofuCardBaseStyle = s.Of(
+		s.Width(s.Fill),
+		s.MaxWidth(520),
+		s.Padding(theme.S6),
+		s.Gap(theme.S4),
+		s.Background(theme.CSurfaceSolid),
+		s.Radius(theme.RadiusCard),
+		s.BorderWidth(0.5),
+		s.BorderColor(theme.CHairlineSolid),
+		s.Shadow(s.BoxShadow{Y: 12, Blur: 40, Color: s.RGBA(0, 0, 0, 0.24)}),
+	)
+	serverToolOptions = []theme.Option[state.ServerTool]{
+		{Value: state.ToolTerminal, Label: "Terminal", Icon: theme.IconSquareTerminal},
+		{Value: state.ToolFiles, Label: "Files", Icon: theme.IconFolder},
+		{Value: state.ToolMonitor, Label: "Monitor", Icon: theme.IconActivity},
+	}
 )
 
 var sharedControllers sync.Map // *state.AppState -> *Controller
@@ -129,7 +142,7 @@ func CloseShared(app *state.AppState) {
 	}
 }
 
-// Page renders Tamio's multi-tab SSH Terminal workspace (exact Wave 2B contract).
+// Page renders Tamigo's per-server Terminal workspace.
 func Page(app *state.AppState) ui.Element {
 	ctrl := Shared(app)
 	return pageWithController(app, ctrl, false)
@@ -150,7 +163,7 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 		})
 	}
 
-	// Watch pending TerminalRequests from Home/Servers/Vault and open tabs automatically.
+	// Watch pending TerminalRequests from Home/Servers/Snippets and open tabs automatically.
 	// Dispatch consumption via uiCtx.Post so synchronous signal drains never re-enter AppState.post().
 	if app != nil {
 		ui.WatchFunc(func() []state.TerminalRequest {
@@ -167,333 +180,758 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 		}, nil)
 	}
 
-	return ui.Column().Style(pageRootStyle).Children(func() {
-		renderTabBar(app, ctrl)
-		renderQuickConnectStrip(app, ctrl)
-		ui.Row().Style(stageRowStyle).Children(func() {
-			renderTerminalViewport(app, ctrl)
-			renderSnippetDrawer(app, ctrl)
-		})
-	})
-}
-
-func renderTabBar(app *state.AppState, ctrl *Controller) {
-	ui.Row().Style(tabBarStyle).Children(func() {
-		ui.Row().Style(tabListRowStyle).Children(func() {
-			ui.For(func() []*Tab { return ctrl.Tabs.Get() }, func(t *Tab) string { return t.ID }, func(t *Tab) {
-				tab := t
-				ui.Row().Style(
-					tabPillStyle,
-					s.Background(func() s.Color {
-						if ctrl.ActiveTabID.Get() == tab.ID {
-							return s.Palette.Background
-						}
-						return s.Transparent
-					}),
-					s.BorderColor(func() s.Color {
-						if ctrl.ActiveTabID.Get() == tab.ID {
-							return s.Palette.Accent
-						}
-						return s.Palette.Border
-					}),
-				).Children(func() {
-					theme.DynamicStatusDot(func() theme.Tone {
-						return StatusTone(tab.Status.Get())
-					}, 8)
-					ui.Button(func() string {
-						return tab.Title.Get()
-					}).Style(
-						s.PaddingX(4),
-						s.PaddingY(2),
-						s.Background(s.Transparent),
-						s.BorderWidth(0),
-						s.FontSize(theme.FontSM),
-						s.FontWeight(s.Medium),
-						s.TextColor(s.Palette.Text),
-					).OnClick(func() {
-						ctrl.SelectTab(tab.ID)
-					})
-					ui.Button("×").Label("Close "+tab.HostLabel).Style(closeTabBtnStyle).OnClick(func() {
-						ctrl.CloseTab(tab.ID)
-					})
-				})
-			})
-		})
-
-		ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceXS)).Children(func() {
-			theme.Button("+ Connect", theme.ButtonPrimary, func() {
-				ctrl.QuickConnect.Set(!ctrl.QuickConnect.Peek())
-			})
-			ui.Show(func() bool { return ctrl.ActiveTabID.Get() != "" }, func() {
-				theme.Button("Reconnect", theme.ButtonSecondary, func() {
-					if id := ctrl.ActiveTabID.Peek(); id != "" {
-						ctrl.ReconnectTab(id)
-					}
-				})
-				theme.Button("SFTP Here", theme.ButtonSecondary, func() {
-					ctrl.OpenSFTPForActiveTab()
-				})
-			})
-			theme.Button(func() string {
-				if ctrl.SnippetDrawer.Get() {
-					return "Hide Snippets"
+	toolSig := ui.NewSignal(state.ToolTerminal)
+	if app != nil {
+		ui.Watch(toolSig.Get, func(next, _ state.ServerTool) {
+			if next == state.ToolTerminal {
+				return
+			}
+			mid := resolveSessionMachineIDPeek(app, ctrl)
+			tab := ctrl.ActiveTab()
+			cwd := ""
+			if tab != nil {
+				cwd = tab.CurrentDir.Peek()
+			}
+			uiCtx.Post(func() {
+				toolSig.Set(state.ToolTerminal)
+				if mid == uuid.Nil {
+					return
 				}
-				return "Snippets"
-			}, theme.ButtonGhost, func() {
-				ctrl.SnippetDrawer.Set(!ctrl.SnippetDrawer.Peek())
+				if next == state.ToolFiles && cwd != "" {
+					app.OpenSFTPAtPath(mid, cwd)
+					return
+				}
+				app.SwitchServerTool(mid, next)
 			})
 		})
+	}
+
+	isCompact := func() bool {
+		return theme.IsCompact(uiCtx.Size().Get().Width)
+	}
+
+	return ui.Column().Style(pageRootStyle).Children(func() {
+		renderTerminalToolbar(app, ctrl, toolSig, isCompact)
+		renderQuickConnectPanel(app, ctrl, isCompact)
+		renderTerminalStage(app, ctrl, uiCtx, isCompact)
 	})
 }
 
-func renderQuickConnectStrip(app *state.AppState, ctrl *Controller) {
-	if app == nil {
-		return
+func activeTabReactive(ctrl *Controller) *Tab {
+	id := ctrl.ActiveTabID.Get()
+	if id == "" {
+		return nil
 	}
-	ui.Show(func() bool { return ctrl.QuickConnect.Get() }, func() {
-		ui.Row().Style(quickConnectStripStyle).Children(func() {
-			ui.Text("Quick Connect:").Style(theme.MutedStyle, s.FontWeight(s.Semibold))
-			ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
-				ui.Text("No saved servers.").Style(theme.MutedStyle)
-				theme.Button("Open Servers", theme.ButtonSecondary, func() {
-					app.Navigate(state.RouteServers)
+	for _, t := range ctrl.Tabs.Get() {
+		if t.ID == id {
+			return t
+		}
+	}
+	return nil
+}
+
+func resolveSessionMachineIDReactive(app *state.AppState, ctrl *Controller) uuid.UUID {
+	if tab := activeTabReactive(ctrl); tab != nil && tab.MachineID != uuid.Nil {
+		return tab.MachineID
+	}
+	if app != nil {
+		if id := app.ActiveSessionMachineID.Get(); id != nil && *id != uuid.Nil {
+			return *id
+		}
+	}
+	return uuid.Nil
+}
+
+func resolveSessionMachineIDPeek(app *state.AppState, ctrl *Controller) uuid.UUID {
+	if tab := ctrl.ActiveTab(); tab != nil && tab.MachineID != uuid.Nil {
+		return tab.MachineID
+	}
+	if app != nil {
+		if id := app.ActiveSessionMachineID.Peek(); id != nil && *id != uuid.Nil {
+			return *id
+		}
+	}
+	return uuid.Nil
+}
+
+func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], isCompact func() bool) {
+	theme.Toolbar(theme.ToolbarSpec{
+		Leading: func() {
+			ui.Show(func() bool { return activeTabReactive(ctrl) != nil }, func() {
+				theme.StatusDotHalo(func() theme.Tone {
+					if tab := activeTabReactive(ctrl); tab != nil {
+						return StatusTone(tab.Status.Get())
+					}
+					return theme.ToneNeutral
+				})
+
+				// Clean Tamio session selector menu button (no generic browser tab strip).
+				ui.ButtonBase().Label("Switch Session").Tooltip("Switch, duplicate, or close terminal session").Style(sessionSelectorStyle).Menu(func(m *ui.Menu) {
+					tabs := ctrl.Tabs.Peek()
+					activeID := ctrl.ActiveTabID.Peek()
+					for i, t := range tabs {
+						tab := t
+						label := tab.HostLabel
+						if flag := theme.Flag(tab.HostLabel); flag != "" {
+							label = flag + " " + label
+						}
+						if len(tabs) > 1 {
+							label = fmt.Sprintf("%s (%d)", label, i+1)
+						}
+						m.Item(label).
+							Icon(theme.MenuIcon(theme.IconSquareTerminal)).
+							Checked(tab.ID == activeID).
+							OnClick(func() {
+								ctrl.SelectTab(tab.ID)
+							})
+					}
+					if active := ctrl.ActiveTab(); active != nil {
+						m.Separator()
+						m.Item("Duplicate Terminal").Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+							ctrl.DuplicateActiveTab()
+						})
+						m.Item("Reconnect").Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
+							ctrl.ReconnectTab(active.ID)
+						})
+						m.Item("Close Session").Icon(theme.MenuIcon(theme.IconX)).Danger().OnClick(func() {
+							ctrl.CloseTab(active.ID)
+						})
+					}
+					if app != nil {
+						if machines := app.Machines.Peek(); len(machines) > 0 {
+							m.Separator()
+							m.Submenu("New Session on…", func(sub *ui.Menu) {
+								for _, mach := range machines {
+									mc := mach
+									lbl := mc.Name
+									if lbl == "" {
+										lbl = mc.RemoteAddress
+									}
+									if flag := theme.Flag(lbl); flag != "" {
+										lbl = flag + " " + lbl
+									}
+									sub.Item(lbl).Icon(theme.MenuIcon(theme.IconServer)).OnClick(func() {
+										ctrl.OpenTab(mc.ID, "")
+									})
+								}
+							})
+						}
+					}
+				}).Children(func() {
+					ui.Text(func() string {
+						tab := activeTabReactive(ctrl)
+						if tab == nil {
+							return "Terminal"
+						}
+						name := tab.Title.Get()
+						if name == "" {
+							name = tab.HostLabel
+						}
+						if flag := theme.Flag(tab.HostLabel); flag != "" {
+							return flag + " " + name
+						}
+						return name
+					}).Style(theme.FBodyStrong, s.SingleLine(true))
+					ui.Show(func() bool { return len(ctrl.Tabs.Get()) > 1 }, func() {
+						theme.Tag(func() string {
+							return fmt.Sprintf("%d", len(ctrl.Tabs.Get()))
+						}, "", theme.TagNeutral)
+					})
+					theme.Icon(theme.IconChevronDown, 11, s.Palette.TextMuted)
 				})
 			}, func() {
-				ui.For(func() []domain.Machine { return app.Machines.Get() }, func(m domain.Machine) string {
-					return m.ID.String()
-				}, func(m domain.Machine) {
-					mach := m
-					label := mach.Name
-					if label == "" {
-						label = mach.RemoteAddress
+				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					theme.Icon(theme.IconSquareTerminal, 15, theme.CAccent)
+					ui.Text("Terminal").Style(theme.FBodyStrong, s.SingleLine(true))
+				})
+			})
+		},
+		Center: func() {
+			if app == nil {
+				return
+			}
+			ui.Show(func() bool {
+				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl) != uuid.Nil
+			}, func() {
+				theme.Segmented(toolSig, serverToolOptions, false)
+			})
+		},
+		Trailing: func() {
+			// Font size controls (desktop only).
+			ui.Show(func() bool {
+				return !isCompact() && activeTabReactive(ctrl) != nil
+			}, func() {
+				theme.IconButton(theme.IconTextSmaller, "Smaller Text", theme.ButtonGhost, theme.ButtonRegular, func() {
+					ctrl.AdjustFontSize(-1)
+				})
+				theme.IconButton(theme.IconTextLarger, "Larger Text", theme.ButtonGhost, theme.ButtonRegular, func() {
+					ctrl.AdjustFontSize(1)
+				})
+			})
+
+			// New Terminal session toggle.
+			theme.IconButton(theme.IconPlus, "New Terminal", theme.ButtonGhost, theme.ButtonRegular, func() {
+				ctrl.QuickConnect.Set(!ctrl.QuickConnect.Peek())
+			})
+
+			// Reconnect (primary capsule when disconnected/error, icon button when live).
+			ui.Show(func() bool { return activeTabReactive(ctrl) != nil }, func() {
+				ui.Show(func() bool {
+					tab := activeTabReactive(ctrl)
+					if tab == nil {
+						return false
 					}
-					theme.Button(label, theme.ButtonSecondary, func() {
-						ctrl.OpenTab(mach.ID, "")
+					st := tab.Status.Get()
+					return st == StatusDisconnected || st == StatusError
+				}, func() {
+					theme.ToolbarPrimary("Reconnect", theme.IconRotateCW, func() {
+						if id := ctrl.ActiveTabID.Peek(); id != "" {
+							ctrl.ReconnectTab(id)
+						}
+					})
+				}, func() {
+					theme.IconButton(theme.IconRotateCW, "Reconnect", theme.ButtonGhost, theme.ButtonRegular, func() {
+						if id := ctrl.ActiveTabID.Peek(); id != "" {
+							ctrl.ReconnectTab(id)
+						}
 					})
 				})
+			})
+
+			// Snippet drawer toggle button (mirrors Tamio's trailing sidebar toggle).
+			ui.ButtonBase().Label("Snippets").Tooltip("Show or hide snippets").Style(
+				s.Width(theme.ControlHeight),
+				s.Height(theme.ControlHeight),
+				s.Radius(theme.RadiusPill),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Shrink(0),
+				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if ctrl.SnippetDrawer.Get() {
+						return theme.CAccentFill
+					}
+					return s.Transparent
+				}),
+				s.TextColor(func() s.Color {
+					if ctrl.SnippetDrawer.Get() {
+						return theme.CAccent
+					}
+					return s.Palette.TextMuted
+				}),
+				s.Hover(s.Background(theme.CFill7)),
+				s.Pressed(s.Background(theme.CFill12)),
+			).OnClick(func() {
+				ctrl.SnippetDrawer.Set(!ctrl.SnippetDrawer.Peek())
+			}).Children(func() {
+				theme.Icon(theme.IconPanelRight, 14, s.Color{})
+			})
+		},
+	})
+}
+
+func renderQuickConnectPanel(app *state.AppState, ctrl *Controller, isCompact func() bool) {
+	ui.Show(func() bool { return ctrl.QuickConnect.Get() }, func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.PaddingX(func() float32 {
+				if isCompact() {
+					return theme.S3
+				}
+				return theme.S6
+			}),
+			s.PaddingBottom(theme.S2),
+		).Children(func() {
+			theme.Box(func() {
+				// Active open sessions selector (when >0 open tabs).
+				ui.Show(func() bool { return len(ctrl.Tabs.Get()) > 0 }, func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+						theme.CapsLabel("Sessions", s.Color{})
+						ui.For(func() []*Tab { return ctrl.Tabs.Get() }, func(t *Tab) string { return t.ID }, func(t *Tab) {
+							tab := t
+							ui.Row().Style(
+								s.Height(theme.ControlHeight),
+								s.PaddingLeft(theme.S2),
+								s.PaddingRight(4),
+								s.Radius(theme.RadiusPill),
+								s.Align(s.Center),
+								s.Gap(6),
+								s.Background(func() s.Color {
+									if ctrl.ActiveTabID.Get() == tab.ID {
+										return theme.CRowSelected
+									}
+									return s.Palette.Surface
+								}),
+								s.BorderWidth(0.5),
+								s.BorderColor(func() s.Color {
+									if ctrl.ActiveTabID.Get() == tab.ID {
+										return theme.CAccent.Alpha(0.55)
+									}
+									return s.Palette.Border
+								}),
+							).Children(func() {
+								theme.DynamicStatusDot(func() theme.Tone {
+									return StatusTone(tab.Status.Get())
+								}, 7)
+								ui.ButtonBase().Label(tab.HostLabel).Style(
+									s.Background(s.Transparent),
+									s.Cursor(s.CursorPointer),
+									s.PaddingX(2),
+								).OnClick(func() {
+									ctrl.SelectTab(tab.ID)
+									ctrl.QuickConnect.Set(false)
+								}).Children(func() {
+									ui.Text(func() string {
+										return tab.Title.Get()
+									}).Style(theme.FBody, s.FontWeight(s.Medium), s.SingleLine(true))
+								})
+								theme.IconButton(theme.IconX, "Close "+tab.HostLabel, theme.ButtonGhost, theme.ButtonSmall, func() {
+									ctrl.CloseTab(tab.ID)
+								})
+							})
+						})
+					})
+				})
+
+				// Saved servers list for opening new sessions.
+				if app != nil {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+						theme.CapsLabel("New Terminal", s.Color{})
+						ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
+							ui.Text("No saved servers.").Style(theme.FHelp)
+							theme.SmallButton("Open Servers", theme.ButtonSecondary, func() {
+								app.Navigate(state.RouteServers)
+							})
+						}, func() {
+							ui.For(func() []domain.Machine { return app.Machines.Get() }, func(m domain.Machine) string {
+								return m.ID.String()
+							}, func(m domain.Machine) {
+								mach := m
+								label := mach.Name
+								if label == "" {
+									label = mach.RemoteAddress
+								}
+								display := label
+								if flag := theme.Flag(label); flag != "" {
+									display = flag + " " + label
+								}
+								btn := theme.ButtonWith(display, theme.IconServer, theme.ButtonSecondary, theme.ButtonSmall, func() {
+									ctrl.OpenTab(mach.ID, "")
+								})
+								btn.Label(label)
+							})
+						})
+					})
+				}
 			})
 		})
 	})
 }
 
-func renderTerminalViewport(app *state.AppState, ctrl *Controller) {
+func renderTerminalStage(app *state.AppState, ctrl *Controller, uiCtx *ui.Context, isCompact func() bool) {
+	ui.Row().Style(
+		stageRowStyle,
+		s.PaddingX(func() float32 {
+			if isCompact() {
+				return 0
+			}
+			return theme.S6
+		}),
+		s.PaddingTop(func() float32 {
+			if isCompact() {
+				return 0
+			}
+			return theme.S3
+		}),
+		s.Gap(func() float32 {
+			if isCompact() {
+				return 0
+			}
+			return theme.S3
+		}),
+	).Children(func() {
+		renderTerminalViewport(app, ctrl, isCompact)
+		renderSnippetDrawer(app, ctrl, uiCtx)
+	})
+}
+
+func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact func() bool) {
 	ui.Column().Style(viewportColStyle).Children(func() {
+		// Empty state when no terminal tabs are open.
 		ui.Show(func() bool { return len(ctrl.Tabs.Get()) == 0 }, func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Height(s.Fill),
-				s.Padding(theme.SpaceXL),
+				s.Grow(1),
+				s.Padding(theme.S6),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 			).Children(func() {
-				titleFn := func() string {
+				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(480), s.Gap(theme.S4), s.Align(s.Center)).Children(func() {
+					theme.EmptyStateIcon(
+						theme.IconSquareTerminal,
+						"No Active Terminal",
+						"Choose a saved server to open an interactive SSH terminal session.",
+						"",
+						nil,
+					)
 					if app != nil {
-						return app.T(i18n.KeyNavTerminal)
-					}
-					return "No Terminal Sessions"
-				}
-				theme.EmptyState(
-					titleFn,
-					"Select a server to open an interactive SSH terminal tab.",
-					func() {
-						if app != nil {
-							ui.Show(func() bool { return len(app.Machines.Get()) > 0 }, func() {
-								ui.Row().Style(s.Gap(theme.SpaceSM), s.Wrap(true), s.Justify(s.Center)).Children(func() {
-									ui.For(func() []domain.Machine { return app.Machines.Get() }, func(m domain.Machine) string {
-										return m.ID.String()
-									}, func(m domain.Machine) {
-										mach := m
-										name := mach.Name
-										if name == "" {
-											name = mach.RemoteAddress
-										}
-										theme.Button("Connect "+name, theme.ButtonPrimary, func() {
-											ctrl.OpenTab(mach.ID, "")
-										})
+						ui.Show(func() bool { return len(app.Machines.Get()) > 0 }, func() {
+							ui.Row().Style(s.Gap(theme.S2), s.Wrap(true), s.Justify(s.Center)).Children(func() {
+								ui.For(func() []domain.Machine { return app.Machines.Get() }, func(m domain.Machine) string {
+									return m.ID.String()
+								}, func(m domain.Machine) {
+									mach := m
+									name := mach.Name
+									if name == "" {
+										name = mach.RemoteAddress
+									}
+									display := "Connect " + name
+									if flag := theme.Flag(name); flag != "" {
+										display = flag + " " + name
+									}
+									btn := theme.ButtonWith(display, theme.IconSquareTerminal, theme.ButtonPrimary, theme.ButtonRegular, func() {
+										ctrl.OpenTab(mach.ID, "")
 									})
-								})
-							}, func() {
-								theme.Button("Go to Servers", theme.ButtonPrimary, func() {
-									app.Navigate(state.RouteServers)
+									btn.Label("Connect " + name)
 								})
 							})
-						}
-					},
-				)
+						}, func() {
+							theme.ButtonWith("Go to Servers", theme.IconServer, theme.ButtonPrimary, theme.ButtonRegular, func() {
+								app.Navigate(state.RouteServers)
+							})
+						})
+					}
+				})
 			})
 		})
 
+		// Active terminal surface + 24pt status bar.
 		ui.For(func() []*Tab { return ctrl.Tabs.Get() }, func(t *Tab) string { return t.ID }, func(t *Tab) {
 			tab := t
 			ui.Show(func() bool { return ctrl.ActiveTabID.Get() == tab.ID }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1)).Children(func() {
-					// Strict TOFU host-key verification / MITM refusal surface.
-					ui.Show(func() bool { return tab.HostKeyPrompt.Get() != nil }, func() {
-						renderHostKeyPrompt(app, ctrl, tab)
-					})
-
-					// Live terminal renderer surface (Ghostty on desktop, offline WebView on mobile).
-					ui.Show(func() bool {
-						return tab.HostKeyPrompt.Get() == nil && tab.Renderer.Get() != nil
-					}, func() {
-						if r := tab.Renderer.Peek(); r != nil {
-							r.Render()
-						}
-					})
-
-					// Connecting / Disconnected / Error state panel when renderer is not active.
-					ui.Show(func() bool {
-						return tab.HostKeyPrompt.Get() == nil && tab.Renderer.Get() == nil
-					}, func() {
-						ui.Column().Style(
-							s.Width(s.Fill),
-							s.Height(s.Fill),
-							s.Padding(theme.SpaceXL),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-						).Children(func() {
-							theme.Card(func() {
-								ui.Row().Style(s.Align(s.Center), s.Gap(theme.SpaceSM)).Children(func() {
-									theme.DynamicStatusDot(func() theme.Tone {
-										return StatusTone(tab.Status.Get())
-									}, 10)
-									ui.Text(tab.HostLabel).Style(theme.SectionTitleStyle)
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
+					// Clipped terminal surface (10pt continuous radius on desktop, 0 on mobile).
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Background(theme.CTerminalBg),
+						s.Overflow(s.Clip),
+						s.Radius(func() float32 {
+							if isCompact() {
+								return 0
+							}
+							return theme.RadiusLG
+						}),
+					).Children(func() {
+						// Disconnected banner (Tamio 36pt bar over terminalBg).
+						ui.Show(func() bool {
+							return tab.Status.Get() == StatusDisconnected && tab.HostKeyPrompt.Get() == nil
+						}, func() {
+							ui.Row().Style(disconnectedBannerStyle).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+									theme.Icon(theme.IconPlug, 13, theme.CTerminalMuted)
+									ui.Text(func() string {
+										if msg := tab.StatusMessage.Get(); msg != "" {
+											return "Connection closed · " + msg
+										}
+										return "Connection closed"
+									}).Style(s.FontSize(theme.FontBody), s.TextColor(theme.CTerminalFg), s.SingleLine(true))
 								})
-								ui.Text(func() string { return tab.StatusMessage.Get() }).Style(theme.BodyStyle)
-								ui.Row().Style(s.Gap(theme.SpaceSM)).Children(func() {
-									theme.Button("Reconnect", theme.ButtonPrimary, func() {
-										ctrl.ReconnectTab(tab.ID)
-									})
-									theme.Button("Close Tab", theme.ButtonSecondary, func() {
-										ctrl.CloseTab(tab.ID)
-									})
+								theme.SmallButton("Reconnect", theme.ButtonPrimary, func() {
+									ctrl.ReconnectTab(tab.ID)
 								})
-							}, s.MaxWidth(480))
+							})
 						})
-					})
 
-					// OSC 7 CWD status footer strip when connected.
-					ui.Show(func() bool {
-						return tab.CurrentDir.Get() != "" && tab.Status.Get() == StatusConnected
-					}, func() {
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.PaddingX(theme.SpaceMD),
-							s.PaddingY(theme.SpaceXS),
-							s.Background(s.Palette.Surface),
-							s.BorderWidth(1, 0, 0, 0),
-							s.BorderColor(s.Palette.Border),
-							s.Justify(s.SpaceBetween),
-							s.Align(s.Center),
-						).Children(func() {
-							ui.Text(func() string {
-								return "CWD: " + tab.CurrentDir.Get()
-							}).Style(theme.MonoStyle, s.TextColor(s.Palette.TextMuted))
-							theme.Button("Open in SFTP", theme.ButtonGhost, func() {
-								ctrl.OpenSFTPForActiveTab()
+						// Strict TOFU host-key verification / MITM refusal card.
+						ui.Show(func() bool { return tab.HostKeyPrompt.Get() != nil }, func() {
+							renderHostKeyPrompt(app, ctrl, tab)
+						})
+
+						// Live terminal renderer surface (Ghostty on desktop, offline WebView on mobile).
+						ui.Show(func() bool {
+							return tab.HostKeyPrompt.Get() == nil && tab.Renderer.Get() != nil
+						}, func() {
+							if r := tab.Renderer.Peek(); r != nil {
+								r.Render()
+							}
+						})
+
+						// Connecting / Error card when renderer is not yet mounted.
+						ui.Show(func() bool {
+							return tab.HostKeyPrompt.Get() == nil && tab.Renderer.Get() == nil
+						}, func() {
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.Grow(1),
+								s.Padding(theme.S6),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).Children(func() {
+								ui.Column().Style(
+									tofuCardBaseStyle,
+									s.MaxWidth(440),
+								).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+										theme.StatusDotHalo(func() theme.Tone {
+											return StatusTone(tab.Status.Get())
+										})
+										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+											ui.Text(tab.HostLabel).Style(theme.FBodyStrong, s.SingleLine(true))
+											ui.Text(func() string { return tab.StatusMessage.Get() }).Style(theme.FHelp)
+										})
+										ui.Show(func() bool { return tab.Status.Get() == StatusConnecting }, func() {
+											ui.Spinner()
+										})
+									})
+									ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+										theme.Button("Close Session", theme.ButtonSecondary, func() {
+											ctrl.CloseTab(tab.ID)
+										})
+										theme.ButtonWith("Reconnect", theme.IconRotateCW, theme.ButtonPrimary, theme.ButtonRegular, func() {
+											ctrl.ReconnectTab(tab.ID)
+										})
+									})
+								})
 							})
 						})
 					})
+
+					// Tamio 24pt bottom status bar: OSC 7 CWD sync pill left + live CPU/Mem/Net telemetry right.
+					renderTerminalStatusBar(app, ctrl, tab)
 				})
 			})
 		})
 	})
+}
+
+func renderTerminalStatusBar(app *state.AppState, ctrl *Controller, tab *Tab) {
+	ui.Row().Style(statusBarStyle).Children(func() {
+		// Left: OSC 7 CWD sync pill -> jumps straight to Files pane at current remote directory.
+		ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0)).Children(func() {
+			ui.Show(func() bool {
+				return tab.CurrentDir.Get() != "" && tab.Status.Get() == StatusConnected
+			}, func() {
+				ui.ButtonBase().
+					Label("Open in SFTP").
+					Tooltip("Open current directory in Files (OSC 7)").
+					Style(cwdPillStyle).
+					OnClick(func() {
+						ctrl.OpenSFTPForActiveTab()
+					}).
+					Children(func() {
+						theme.Icon(theme.IconFolder, 11, theme.CFolder)
+						ui.Text(func() string {
+							return tab.CurrentDir.Get()
+						}).Style(
+							s.FontSize(theme.FontCaption),
+							s.Font("monospace"),
+							s.TextColor(s.Palette.TextMuted),
+							s.SingleLine(true),
+						)
+						theme.Icon(theme.IconExternalLink, 10, theme.CInkTertiary)
+					})
+			})
+		})
+
+		// Right: live CPU / Mem / Net telemetry while monitored (Tamio TerminalStatusBar).
+		if app != nil {
+			ui.Show(func() bool {
+				m := app.MetricsByMachine.Get()
+				info := m[tab.MachineID]
+				return info != nil && !info.CollectedAt.IsZero()
+			}, func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S4), s.Shrink(0)).Children(func() {
+					ui.Text(func() string {
+						info := app.MetricsByMachine.Get()[tab.MachineID]
+						if info == nil {
+							return ""
+						}
+						return fmt.Sprintf("CPU %d%%", int(math.Round(float64(info.Processor.Summary.SumUsed))))
+					}).Style(s.FontSize(theme.FontCaption), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+					ui.Text(func() string {
+						info := app.MetricsByMachine.Get()[tab.MachineID]
+						if info == nil {
+							return ""
+						}
+						return fmt.Sprintf("Mem %d%%", int(math.Round(info.Memory.UsedPercent())))
+					}).Style(s.FontSize(theme.FontCaption), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+					ui.Text(func() string {
+						info := app.MetricsByMachine.Get()[tab.MachineID]
+						if info == nil {
+							return ""
+						}
+						var rx, tx int64
+						for _, iface := range info.Network.Interfaces {
+							rx += iface.RxBytesPerSec
+							tx += iface.TxBytesPerSec
+						}
+						return fmt.Sprintf("↓ %s ↑ %s", formatRate(rx), formatRate(tx))
+					}).Style(s.FontSize(theme.FontCaption), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+				})
+			})
+		}
+	})
+}
+
+func formatRate(bytesPerSec int64) string {
+	if bytesPerSec < 0 {
+		bytesPerSec = 0
+	}
+	const unit = 1024
+	if bytesPerSec < unit {
+		return fmt.Sprintf("%d B/s", bytesPerSec)
+	}
+	div, exp := int64(unit), 0
+	for v := bytesPerSec / unit; v >= unit && exp < 3; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB/s", float64(bytesPerSec)/float64(div), "KMGT"[exp])
 }
 
 func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Padding(theme.SpaceXL),
+		s.Grow(1),
+		s.Padding(theme.S6),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 	).Children(func() {
 		ui.Column().Style(
-			tofuCardStyle,
+			tofuCardBaseStyle,
+			s.BorderWidth(func() float32 {
+				p := tab.HostKeyPrompt.Get()
+				if p != nil && p.Mismatch {
+					return 1.5
+				}
+				return 0.5
+			}),
 			s.BorderColor(func() s.Color {
 				p := tab.HostKeyPrompt.Get()
 				if p != nil && p.Mismatch {
-					return s.Palette.Danger
+					return theme.CDanger
 				}
-				return s.Palette.Warning
+				return theme.CHairlineSolid
 			}),
 		).Children(func() {
 			ui.Show(func() bool {
 				p := tab.HostKeyPrompt.Get()
 				return p != nil && p.Mismatch
 			}, func() {
-				// Loud MITM warning — NEVER offers silent override.
-				theme.Badge("HOST KEY CHANGED — CONNECTION REFUSED", theme.ToneDanger)
-				ui.Text("Possible Man-in-the-Middle Attack").Style(theme.SectionTitleStyle, s.TextColor(s.Palette.Danger))
+				// Loud MITM refusal card — NEVER offers silent override or Trust & Connect.
+				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+					ui.Box().Style(
+						s.Size(36, 36),
+						s.Shrink(0),
+						s.Radius(theme.RadiusLG),
+						s.Background(theme.CDangerFill),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						theme.Icon(theme.IconTriangleAlert, 18, theme.CDanger)
+					})
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+						theme.Tag("HOST KEY CHANGED — CONNECTION REFUSED", theme.IconTriangleAlert, theme.TagDanger)
+						ui.Text("Possible Man-in-the-Middle Attack").Style(theme.FSheetTitle, s.TextColor(theme.CDanger))
+					})
+				})
+
 				ui.Text(func() string {
 					p := tab.HostKeyPrompt.Get()
 					if p == nil {
 						return ""
 					}
-					return fmt.Sprintf("The SSH host key for %s:%d does not match the previously saved key. Tamio refused the connection to protect your credentials.", p.Host, p.Port)
-				}).Style(theme.BodyStyle)
-				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceXS)).Children(func() {
-					theme.KeyValueRow("Saved Fingerprint", func() string {
-						p := tab.HostKeyPrompt.Get()
-						if p == nil || p.Saved == nil {
-							return "unknown"
-						}
-						return p.Saved.Type + " " + p.Saved.Fingerprint()
+					return fmt.Sprintf("The SSH host key for %s:%d does not match the previously saved key. Tamigo refused the connection to protect your credentials.", p.Host, p.Port)
+				}).Style(theme.FBody)
+
+				theme.Box(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						theme.CapsLabel("Saved Fingerprint", s.Color{})
+						ui.Text(func() string {
+							p := tab.HostKeyPrompt.Get()
+							if p == nil || p.Saved == nil {
+								return "unknown"
+							}
+							return p.Saved.Type + " " + p.Saved.Fingerprint()
+						}).Style(theme.FCode)
 					})
-					theme.KeyValueRow("Offered Fingerprint", func() string {
-						p := tab.HostKeyPrompt.Get()
-						if p == nil {
-							return ""
-						}
-						return p.Offered.Type + " " + p.Offered.Fingerprint()
+					theme.Hairline(false)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						theme.CapsLabel("Offered Fingerprint", theme.CDanger)
+						ui.Text(func() string {
+							p := tab.HostKeyPrompt.Get()
+							if p == nil {
+								return ""
+							}
+							return p.Offered.Type + " " + p.Offered.Fingerprint()
+						}).Style(theme.FCode, s.TextColor(theme.CDanger))
 					})
 				})
-				ui.Text("If the server was intentionally rebuilt, forget its saved key in Settings → Known Hosts before reconnecting.").Style(theme.MutedStyle)
-				ui.Row().Style(s.Gap(theme.SpaceSM)).Children(func() {
+
+				theme.HelpText("If the server was intentionally rebuilt, forget its saved key in Settings → Connection → Known Hosts before reconnecting.", false)
+
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.Button("Close Session", theme.ButtonSecondary, func() {
+						ctrl.CloseTab(tab.ID)
+					})
 					if app != nil {
-						theme.Button("Open Settings", theme.ButtonDanger, func() {
+						theme.ButtonWith("Open Settings", theme.IconSettings, theme.ButtonDanger, theme.ButtonRegular, func() {
 							app.Navigate(state.RouteSettings)
 						})
 					}
-					theme.Button("Close Tab", theme.ButtonSecondary, func() {
-						ctrl.CloseTab(tab.ID)
-					})
 				})
 			}, func() {
-				// Unseen host key TOFU confirmation prompt.
-				theme.Badge("UNKNOWN HOST KEY", theme.ToneWarn)
-				ui.Text("Verify Server Fingerprint").Style(theme.SectionTitleStyle)
+				// Clean unseen host key TOFU shield card.
+				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+					theme.SymbolTile(theme.IconShieldCheck, 36, true)
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+						theme.Tag("UNKNOWN HOST KEY", theme.IconFingerprint, theme.TagWarning)
+						ui.Text("Verify Server Fingerprint").Style(theme.FSheetTitle)
+					})
+				})
+
 				ui.Text(func() string {
 					p := tab.HostKeyPrompt.Get()
 					if p == nil {
 						return ""
 					}
 					return fmt.Sprintf("First connection to %s:%d. Confirm the host key fingerprint before trusting this server.", p.Host, p.Port)
-				}).Style(theme.BodyStyle)
-				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceXS)).Children(func() {
-					theme.KeyValueRow("Key Type", func() string {
-						p := tab.HostKeyPrompt.Get()
-						if p == nil {
-							return ""
-						}
-						return p.Offered.Type
+				}).Style(theme.FBody)
+
+				theme.Box(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
+						theme.CapsLabel("Key Type", s.Color{})
+						ui.Text(func() string {
+							p := tab.HostKeyPrompt.Get()
+							if p == nil {
+								return ""
+							}
+							return p.Offered.Type
+						}).Style(theme.FCode)
 					})
-					theme.KeyValueRow("SHA-256 Fingerprint", func() string {
-						p := tab.HostKeyPrompt.Get()
-						if p == nil {
-							return ""
-						}
-						return p.Offered.Fingerprint()
+					theme.Hairline(false)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						theme.CapsLabel("SHA-256 Fingerprint", s.Color{})
+						ui.Text(func() string {
+							p := tab.HostKeyPrompt.Get()
+							if p == nil {
+								return ""
+							}
+							return p.Offered.Fingerprint()
+						}).Style(theme.FCode)
 					})
 				})
-				ui.Row().Style(s.Gap(theme.SpaceSM)).Children(func() {
-					theme.Button("Trust & Connect", theme.ButtonPrimary, func() {
+
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.Button("Cancel", theme.ButtonSecondary, func() {
+						ctrl.CloseTab(tab.ID)
+					})
+					theme.ButtonWith("Trust & Connect", theme.IconShieldCheck, theme.ButtonPrimary, theme.ButtonRegular, func() {
 						if err := ctrl.TrustUnknownAndReconnect(tab.ID); err != nil && app != nil {
 							app.ShowToast(err.Error(), theme.ToneDanger)
 						}
-					})
-					theme.Button("Cancel", theme.ButtonSecondary, func() {
-						ctrl.CloseTab(tab.ID)
 					})
 				})
 			})
@@ -501,55 +939,198 @@ func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 	})
 }
 
-func renderSnippetDrawer(app *state.AppState, ctrl *Controller) {
+type snippetRowItem struct {
+	Key     string
+	IsGroup bool
+	Group   string
+	Snippet domain.Snippet
+}
+
+func flattenSnippets(all []domain.Snippet, query string) []snippetRowItem {
+	q := strings.ToLower(strings.TrimSpace(query))
+	var matched []domain.Snippet
+	for _, sn := range all {
+		if q == "" ||
+			strings.Contains(strings.ToLower(sn.Name), q) ||
+			strings.Contains(strings.ToLower(sn.Group), q) ||
+			strings.Contains(strings.ToLower(sn.Code), q) {
+			matched = append(matched, sn)
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		return strings.ToLower(matched[i].Name) < strings.ToLower(matched[j].Name)
+	})
+
+	byGroup := make(map[string][]domain.Snippet)
+	var groupNames []string
+	for _, sn := range matched {
+		g := strings.TrimSpace(sn.Group)
+		if _, exists := byGroup[g]; !exists {
+			groupNames = append(groupNames, g)
+		}
+		byGroup[g] = append(byGroup[g], sn)
+	}
+	sort.Slice(groupNames, func(i, j int) bool {
+		if (groupNames[i] == "") != (groupNames[j] == "") {
+			return groupNames[i] == ""
+		}
+		return strings.ToLower(groupNames[i]) < strings.ToLower(groupNames[j])
+	})
+
+	rows := make([]snippetRowItem, 0, len(matched)+len(groupNames))
+	for _, g := range groupNames {
+		if g != "" {
+			rows = append(rows, snippetRowItem{
+				Key:     "grp:" + g,
+				IsGroup: true,
+				Group:   g,
+			})
+		}
+		for _, sn := range byGroup[g] {
+			rows = append(rows, snippetRowItem{
+				Key:     "sn:" + sn.ID.String() + ":" + sn.Name + ":" + sn.Code,
+				Snippet: sn,
+			})
+		}
+	}
+	return rows
+}
+
+func snippetFirstLine(code string) string {
+	trimmed := strings.TrimSpace(code)
+	if idx := strings.IndexAny(trimmed, "\r\n"); idx >= 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
+}
+
+func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Context) {
 	if app == nil {
 		return
 	}
 	ui.Show(func() bool { return ctrl.SnippetDrawer.Get() }, func() {
-		ui.Column().Style(snippetDrawerStyle).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-				ui.Text("Snippets").Style(theme.SectionTitleStyle)
-				theme.Button("Close", theme.ButtonGhost, func() {
-					ctrl.SnippetDrawer.Set(false)
+		ui.Column().Style(snippetPanelWrapStyle).Children(func() {
+			theme.CardChrome(func() {
+				// Header: SNIPPETS title + close icon + search field.
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.PaddingX(theme.S4),
+					s.PaddingTop(theme.S3),
+					s.PaddingBottom(theme.S2),
+					s.Gap(theme.S2),
+				).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("SNIPPETS").Style(
+							s.FontSize(theme.FontBody),
+							s.FontWeight(s.Bold),
+							s.LetterSpacing(0.3),
+							s.TextColor(s.Palette.Text),
+						)
+						theme.IconButton(theme.IconX, "Close Snippets", theme.ButtonGhost, theme.ButtonSmall, func() {
+							ctrl.SnippetDrawer.Set(false)
+						})
+					})
+					ui.Show(func() bool { return len(app.Snippets.Get()) > 0 }, func() {
+						theme.SearchField(ctrl.SnippetQuery, "Search snippets", 0)
+					})
 				})
-			})
-			ui.TextInput(ctrl.SnippetQuery).Placeholder("Filter snippets…").Style(s.Width(s.Fill))
-			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM)).Children(func() {
-					filtered := func() []domain.Snippet {
-						q := strings.ToLower(strings.TrimSpace(ctrl.SnippetQuery.Get()))
-						all := app.Snippets.Get()
-						if q == "" {
-							return all
-						}
-						var out []domain.Snippet
-						for _, sn := range all {
-							if strings.Contains(strings.ToLower(sn.Name), q) ||
-								strings.Contains(strings.ToLower(sn.Group), q) ||
-								strings.Contains(strings.ToLower(sn.Code), q) {
-								out = append(out, sn)
-							}
-						}
-						return out
-					}
-					ui.Show(func() bool { return len(filtered()) == 0 }, func() {
-						ui.Text("No matching snippets.").Style(theme.MutedStyle)
+
+				// Body: empty state or grouped snippet rows.
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+					ui.Show(func() bool { return len(app.Snippets.Get()) == 0 }, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							theme.Icon(theme.IconCodeXML, 26, theme.CInkTertiary)
+							ui.Text("No snippets yet").Style(theme.FBodyStrong, s.MarginTop(theme.S2))
+							ui.Text("Save a command you run often; it runs in this terminal with one click.").Style(theme.FHelp, s.TextAlign(s.Center), s.MarginTop(theme.S1))
+						})
 					}, func() {
-						ui.For(filtered, func(sn domain.Snippet) string { return sn.ID.String() }, func(sn domain.Snippet) {
-							snippet := sn
-							ui.Column().Style(snippetCardStyle).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-									ui.Text(snippet.Name).Style(theme.BodyStyle, s.FontWeight(s.Semibold))
-									theme.Button("Run", theme.ButtonPrimary, func() {
-										_ = ctrl.SendSnippet(snippet.Code)
+						rowsFn := func() []snippetRowItem {
+							return flattenSnippets(app.Snippets.Get(), ctrl.SnippetQuery.Get())
+						}
+						ui.Show(func() bool { return len(rowsFn()) == 0 }, func() {
+							ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
+								theme.Icon(theme.IconSearch, 24, theme.CInkTertiary)
+								ui.Text("No matches").Style(theme.FBodyStrong)
+							})
+						}, func() {
+							ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S2), s.PaddingBottom(theme.S2), s.Gap(2)).Children(func() {
+									ui.For(rowsFn, func(it snippetRowItem) string { return it.Key }, func(it snippetRowItem) {
+										if it.IsGroup {
+											ui.Box().Style(s.PaddingX(theme.S2), s.PaddingTop(theme.S2), s.PaddingBottom(2)).Children(func() {
+												theme.CapsLabel(it.Group, s.Color{})
+											})
+											return
+										}
+										snippet := it.Snippet
+										name := snippet.Name
+										if name == "" {
+											name = "Untitled"
+										}
+										preview := snippetFirstLine(snippet.Code)
+										row := ui.Row().Style(snippetRowStyle).ContextMenu(func(m *ui.Menu) {
+											m.Item("Run").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+												_ = ctrl.SendSnippet(snippet.Code)
+											})
+											m.Item("Insert Without Running").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
+												_ = ctrl.InsertSnippet(snippet.Code)
+											})
+											m.Item("Copy Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+												if uiCtx != nil {
+													uiCtx.Clipboard().SetText(snippet.Code)
+												}
+												app.ShowToast("Copied snippet command", theme.ToneOK)
+											})
+										}).Children(func() {
+											theme.SymbolTile(theme.IconCodeXML, 24, false)
+											ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+												ui.Text(name).Style(theme.FBody, s.SingleLine(true))
+												ui.Text(preview).Style(
+													s.FontSize(theme.FontCaption),
+													s.Font("monospace"),
+													s.TextColor(s.Palette.TextMuted),
+													s.SingleLine(true),
+												)
+											})
+											playBtn := theme.IconButton(theme.IconPlay, "Run "+name, theme.ButtonGhost, theme.ButtonSmall, func() {
+												_ = ctrl.SendSnippet(snippet.Code)
+											})
+											playBtn.Style(s.TextColor(theme.CAccent))
+										})
+										row.OnClick(func() {
+											_ = ctrl.SendSnippet(snippet.Code)
+										})
 									})
 								})
-								ui.Text(snippet.Code).Style(theme.MonoStyle, s.TextColor(s.Palette.TextMuted), s.MaxLines(2))
 							})
 						})
 					})
 				})
-			})
+
+				// Footer: saved count + New Snippet button.
+				theme.Hairline(false)
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.PaddingX(theme.S4),
+					s.PaddingY(theme.S2),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(theme.S2),
+				).Children(func() {
+					ui.Text(func() string {
+						if tab := activeTabReactive(ctrl); tab != nil && tab.Status.Get() != StatusConnected {
+							return "Reconnect to run snippets."
+						}
+						return fmt.Sprintf("%d saved", len(app.Snippets.Get()))
+					}).Style(theme.FHelp)
+					theme.SmallButton("New Snippet…", theme.ButtonSecondary, func() {
+						app.Navigate(state.RouteSnippets)
+					})
+				})
+			}, s.Height(s.Fill))
 		})
 	})
 }

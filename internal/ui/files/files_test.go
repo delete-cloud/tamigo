@@ -162,8 +162,12 @@ func waitUntil(tt *ui.Tester, cond func() bool) bool {
 }
 
 func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
-	srv := startLoopbackSFTP(t, "web-01")
+	srv := startLoopbackSFTP(t, "US web-01")
 	localDir := t.TempDir()
+	subDir := filepath.Join(localDir, "docs")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
 
 	// Seed local and remote files.
 	if err := os.WriteFile(filepath.Join(localDir, "upload.txt"), []byte("from-local"), 0o644); err != nil {
@@ -171,6 +175,9 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(localDir, ".hidden"), []byte("secret"), 0o644); err != nil {
 		t.Fatalf("write hidden: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "readme.md"), []byte("# docs"), 0o644); err != nil {
+		t.Fatalf("write docs/readme.md: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(srv.rootDir, "config.yaml"), []byte("port: 8080\n"), 0o644); err != nil {
 		t.Fatalf("write remote: %v", err)
@@ -209,13 +216,51 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	defer tt.Close()
 	tt.Frame()
 
-	// Hidden files are excluded by default.
+	// Hidden files are excluded by default and toggled via toolbar button.
 	if slices.Contains(tt.Texts(), ".hidden") {
 		t.Fatal("hidden file should not be shown when ShowHidden is false")
 	}
 	if !slices.Contains(tt.Texts(), "upload.txt") {
 		t.Fatalf("expected upload.txt in local pane, got %v", tt.Texts())
 	}
+	if err := tt.Click("Hidden files"); err != nil {
+		t.Fatalf("Click(Hidden files): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), ".hidden") {
+		t.Fatalf("expected .hidden after enabling Hidden files, got %v", tt.Texts())
+	}
+	if err := tt.Click("Hidden files"); err != nil {
+		t.Fatalf("Click(Hidden files off): %v", err)
+	}
+	tt.Frame()
+
+	// Navigate into docs -> Back -> Forward history stack works cleanly.
+	if err := tt.Click("docs"); err != nil {
+		t.Fatalf("Click(docs): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "readme.md") {
+		t.Fatalf("expected readme.md inside docs, got %v", tt.Texts())
+	}
+	if err := tt.Click("Left Back"); err != nil {
+		t.Fatalf("Click(Left Back): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "upload.txt") {
+		t.Fatalf("expected upload.txt after Left Back, got %v", tt.Texts())
+	}
+	if err := tt.Click("Left Forward"); err != nil {
+		t.Fatalf("Click(Left Forward): %v", err)
+	}
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "readme.md") {
+		t.Fatalf("expected readme.md after Left Forward, got %v", tt.Texts())
+	}
+	if err := tt.Click("Left Up"); err != nil {
+		t.Fatalf("Click(Left Up): %v", err)
+	}
+	tt.Frame()
 
 	// Consume SFTP launch request -> right pane opens remote root and lists config.yaml.
 	app.OpenSFTPAtPath(srv.machine.ID, srv.rootDir)
@@ -223,6 +268,16 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 		return slices.Contains(tt.Texts(), "config.yaml")
 	}) {
 		t.Fatalf("remote pane did not list config.yaml; texts=%v err=%q", tt.Texts(), ctrl.Right.Error.Peek())
+	}
+
+	// Verify centered Terminal | Files | Monitor tool switcher switches to Monitor.
+	if err := tt.Click("Monitor"); err != nil {
+		t.Fatalf("Click(Monitor): %v", err)
+	}
+	if !waitUntil(tt, func() bool {
+		return app.ActiveRoute.Peek() == state.RouteMonitor
+	}) {
+		t.Fatalf("ActiveRoute = %s, want RouteMonitor", app.ActiveRoute.Peek())
 	}
 
 	// 1. Upload upload.txt from Left (Local) -> Right (Remote) and verify in Transfer Queue + disk!
@@ -241,8 +296,8 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	}
 
 	// Transfer queue drawer displays the completed job and Clear Finished clears it.
-	if !slices.Contains(tt.Texts(), "Transfer Queue") || !slices.Contains(tt.Texts(), "done") {
-		t.Fatalf("expected Transfer Queue & done state in %v", tt.Texts())
+	if !slices.Contains(tt.Texts(), "Transfer Queue (1)") || !slices.Contains(tt.Texts(), "done") {
+		t.Fatalf("expected Transfer Queue (1) & done state in %v", tt.Texts())
 	}
 	if err := tt.Click("Clear Finished"); err != nil {
 		t.Fatalf("Click(Clear Finished): %v", err)
@@ -252,7 +307,7 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 		t.Fatalf("expected 0 jobs after Clear Finished, got %d", len(ctrl.QueueJobs.Peek()))
 	}
 
-	// 2. Remote Text File Editor: Edit config.yaml -> modify -> Revert -> edit again -> Save File!
+	// 2. Remote Text File Editor sheet: Edit config.yaml -> modify -> Revert -> edit again -> Save File!
 	if err := tt.Click("Edit config.yaml"); err != nil {
 		t.Fatalf("Click(Edit config.yaml): %v", err)
 	}
@@ -265,7 +320,7 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	ctrl.Editor.Content.Set("port: 9090\n")
 	tt.Frame()
 	if !slices.Contains(tt.Texts(), "Modified") {
-		t.Fatalf("expected Modified badge in %v", tt.Texts())
+		t.Fatalf("expected Modified tag in %v", tt.Texts())
 	}
 	if err := tt.Click("Revert"); err != nil {
 		t.Fatalf("Click(Revert): %v", err)
@@ -289,17 +344,26 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	if err != nil || string(savedRemote) != "port: 9443\n" {
 		t.Fatalf("saved remote config.yaml = (%q, %v)", string(savedRemote), err)
 	}
-
-	// 3. Toggle Collision Policy selector & Hidden files.
-	if err := tt.Click("Keep Both"); err != nil {
-		t.Fatalf("Click(Keep Both): %v", err)
+	if err := tt.Click("Close Editor"); err != nil {
+		t.Fatalf("Click(Close Editor): %v", err)
 	}
 	tt.Frame()
-	if ctrl.Collision.Peek() != sftp.CollisionKeepBoth {
-		t.Fatalf("Collision = %s, want keepBoth", ctrl.Collision.Peek())
+
+	// 3. Collision Policy picker reflects policy changes & per-pane sorting toggles cleanly.
+	ctrl.Collision.Set(sftp.CollisionKeepBoth)
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "Keep Both") {
+		t.Fatalf("expected Collision picker label 'Keep Both' in %v", tt.Texts())
+	}
+	if err := tt.Click("left Sort Size"); err != nil {
+		t.Fatalf("Click(left Sort Size): %v", err)
+	}
+	tt.Frame()
+	if ctrl.Left.SortBy.Peek() != SortSize || !ctrl.Left.SortAsc.Peek() {
+		t.Fatalf("SortBy=%s asc=%v, want size/true", ctrl.Left.SortBy.Peek(), ctrl.Left.SortAsc.Peek())
 	}
 
-	// 4. Compact mobile viewport renders Left Pane / Right Pane switcher cleanly.
+	// 4. Compact mobile viewport renders Segmented Left Pane / Right Pane switcher cleanly.
 	ttMobile := ui.NewTester(func() {
 		if uiCtx := ui.Current(); uiCtx != nil {
 			app.SetPostFn(uiCtx.Post)
@@ -311,7 +375,7 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	defer ttMobile.Close()
 	ttMobile.Frame()
 	if !slices.Contains(ttMobile.Texts(), "Left Pane") || !slices.Contains(ttMobile.Texts(), "Right Pane") {
-		t.Fatalf("compact mobile layout missing pane switcher tabs: %v", ttMobile.Texts())
+		t.Fatalf("compact mobile layout missing pane switcher segments: %v", ttMobile.Texts())
 	}
 
 	if untracked := tt.Untracked(); len(untracked) > 0 {
@@ -328,13 +392,35 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	}
 }
 
-func TestBreadcrumbsAndCancelRetryQueueUI(t *testing.T) {
+func TestBreadcrumbsFileKindsAndCancelRetryQueueUI(t *testing.T) {
 	crumbs := SplitBreadcrumbs("/var/log/nginx", false)
 	if len(crumbs) != 4 || crumbs[0].Path != "/" || crumbs[3].Label != "nginx" || crumbs[3].Path != "/var/log/nginx" {
 		t.Fatalf("unexpected breadcrumbs: %+v", crumbs)
 	}
 	if got := FormatBytes(1536); !strings.Contains(got, "1.5 KB") {
 		t.Fatalf("FormatBytes(1536) = %q", got)
+	}
+
+	kindCases := []struct {
+		entry sftp.FileEntry
+		kind  string
+		icon  theme.IconName
+	}{
+		{sftp.FileEntry{Name: "etc", IsDir: true}, "Folder", theme.IconFolder},
+		{sftp.FileEntry{Name: "main.go"}, "Code", theme.IconCodeXML},
+		{sftp.FileEntry{Name: "config.yaml"}, "Text", theme.IconFileText},
+		{sftp.FileEntry{Name: "id_ed25519"}, "Secret", theme.IconLock},
+		{sftp.FileEntry{Name: "backup.tar.gz"}, "Archive", theme.IconFileArchive},
+		{sftp.FileEntry{Name: "banner.png"}, "Image", theme.IconImage},
+		{sftp.FileEntry{Name: "latest", IsSymlink: true}, "Alias", theme.IconForward},
+	}
+	for _, tc := range kindCases {
+		if got := FileKind(tc.entry); got != tc.kind {
+			t.Errorf("FileKind(%s) = %q, want %q", tc.entry.Name, got, tc.kind)
+		}
+		if got := FileIcon(tc.entry); got != tc.icon {
+			t.Errorf("FileIcon(%s) = %q, want %q", tc.entry.Name, got, tc.icon)
+		}
 	}
 
 	// Verify TransferQueue failed -> Retry UI button renders & invokes Retry.
@@ -400,5 +486,37 @@ func TestBreadcrumbsAndCancelRetryQueueUI(t *testing.T) {
 	if _, stillOld := app.Transfers().Job(jobID); stillOld {
 		t.Fatal("expected old failed job ID to be replaced by Retry")
 	}
+
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("static effects: %v", static)
+	}
 	_ = context.Background()
+}
+
+func TestSharedAndCloseShared(t *testing.T) {
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vault.Close()
+	app, err := state.NewAppState(state.Options{Vault: vault})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer app.Close()
+
+	c1 := Shared(app)
+	c2 := Shared(app)
+	if c1 != c2 {
+		t.Fatal("Shared(app) must return the same memoized Controller")
+	}
+	CloseShared(app)
+	c3 := Shared(app)
+	if c3 == c1 {
+		t.Fatal("Shared(app) after CloseShared must allocate a fresh Controller")
+	}
+	CloseShared(app)
 }

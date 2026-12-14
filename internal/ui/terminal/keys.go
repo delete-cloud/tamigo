@@ -31,17 +31,13 @@ func ExtraKeyBytes(key ExtraKey, ctrl, alt bool) []byte {
 	case KeyTab:
 		seq = []byte{'\t'}
 	case KeyUp:
-		seq = arrowSeq('A', ctrl, alt)
-		return seq
+		return arrowSeq('A', ctrl, alt)
 	case KeyDown:
-		seq = arrowSeq('B', ctrl, alt)
-		return seq
+		return arrowSeq('B', ctrl, alt)
 	case KeyRight:
-		seq = arrowSeq('C', ctrl, alt)
-		return seq
+		return arrowSeq('C', ctrl, alt)
 	case KeyLeft:
-		seq = arrowSeq('D', ctrl, alt)
-		return seq
+		return arrowSeq('D', ctrl, alt)
 	case KeyPipe:
 		seq = []byte{'|'}
 	case KeySlash:
@@ -111,32 +107,39 @@ func ApplyModifiers(r rune, ctrl, alt bool) []byte {
 var (
 	extraKeyBarStyle = s.Of(
 		s.Width(s.Fill),
-		s.PaddingX(theme.SpaceSM),
-		s.PaddingY(theme.SpaceXS),
-		s.Gap(theme.SpaceXS),
+		s.MinHeight(44),
+		s.PaddingX(theme.S2),
+		s.PaddingY(6),
+		s.Gap(6),
 		s.Background(s.Palette.Surface),
-		s.BorderWidth(1, 0, 0, 0),
+		s.BorderWidth(0.5, 0, 0, 0),
 		s.BorderColor(s.Palette.Border),
 		s.Align(s.Center),
 		s.Wrap(true),
 	)
-	extraKeyBtnStyle = s.Of(
-		s.PaddingX(theme.SpaceSM),
-		s.PaddingY(theme.SpaceXS),
-		s.Radius(theme.RadiusSM),
-		s.FontSize(theme.FontXS),
+	extraKeyChipStyle = s.Of(
+		s.Height(30),
+		s.MinWidth(30),
+		s.PaddingX(8),
+		s.Radius(theme.RadiusMD),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Gap(4),
+		s.FontSize(theme.FontCode),
 		s.FontWeight(s.Semibold),
-		s.BorderWidth(1),
+		s.BorderWidth(0.5),
 		s.BorderColor(s.Palette.Border),
-		s.Background(s.Palette.Background),
+		s.Background(theme.CSurfaceSunken),
 		s.TextColor(s.Palette.Text),
-		s.Hover(s.Background(s.Palette.SurfaceHover)),
-		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(theme.CFill10)),
+		s.Pressed(s.Background(theme.CFill16)),
 	)
 )
 
-// ExtraKeyBar renders the native mobile touch extra-key bar (ESC, TAB, CTRL, ALT,
-// arrow keys, |, /, ~, Paste) with sticky CTRL and ALT toggles.
+// ExtraKeyBar renders Tamigo's 44pt mobile touch extra-key accessory bar
+// (ESC, TAB, sticky CTRL/ALT, arrow keys, |, /, ~, Paste) with capsule chips and Lucide icons.
 func ExtraKeyBar(ctrlSig, altSig *ui.Signal[bool], onSend func([]byte), onPaste func()) ui.Element {
 	if ctrlSig == nil {
 		ctrlSig = ui.NewSignal(false)
@@ -159,46 +162,69 @@ func ExtraKeyBar(ctrlSig, altSig *ui.Signal[bool], onSend func([]byte), onPaste 
 		}
 	}
 
-	keyButton := func(label string, k ExtraKey) {
-		ui.Button(label).Style(extraKeyBtnStyle).OnClick(func() { sendKey(k) })
+	keyChip := func(label string, k ExtraKey) {
+		ui.ButtonBase().Label(label).Style(extraKeyChipStyle).OnClick(func() {
+			sendKey(k)
+		}).Children(func() {
+			ui.Text(label).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), s.SingleLine(true))
+		})
 	}
 
-	toggleButton := func(label string, sig *ui.Signal[bool]) {
-		ui.Button(label).Style(
-			extraKeyBtnStyle,
+	iconKeyChip := func(icon theme.IconName, label string, k ExtraKey) {
+		ui.ButtonBase().Label(label).Tooltip(label).Style(extraKeyChipStyle, s.PaddingX(6)).OnClick(func() {
+			sendKey(k)
+		}).Children(func() {
+			theme.Icon(icon, 13, s.Color{})
+		})
+	}
+
+	toggleChip := func(label string, sig *ui.Signal[bool]) {
+		ui.ButtonBase().Label(label).Style(
+			extraKeyChipStyle,
 			s.Background(func() s.Color {
 				if sig.Get() {
-					return s.Palette.Accent
+					return theme.CAccentSolid
 				}
-				return s.Palette.Background
+				return theme.CSurfaceSunken
+			}),
+			s.BorderColor(func() s.Color {
+				if sig.Get() {
+					return theme.CAccentSolid
+				}
+				return s.Palette.Border
 			}),
 			s.TextColor(func() s.Color {
 				if sig.Get() {
-					return s.Palette.AccentText
+					return theme.COnAccent
 				}
 				return s.Palette.Text
 			}),
 		).OnClick(func() {
 			sig.Set(!sig.Peek())
+		}).Children(func() {
+			ui.Text(label).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), s.SingleLine(true))
 		})
 	}
 
 	return ui.Row().Style(extraKeyBarStyle).Children(func() {
-		keyButton("ESC", KeyEsc)
-		keyButton("TAB", KeyTab)
-		toggleButton("CTRL", ctrlSig)
-		toggleButton("ALT", altSig)
-		keyButton("↑", KeyUp)
-		keyButton("↓", KeyDown)
-		keyButton("←", KeyLeft)
-		keyButton("→", KeyRight)
-		keyButton("|", KeyPipe)
-		keyButton("/", KeySlash)
-		keyButton("~", KeyTilde)
-		ui.Button("Paste").Style(extraKeyBtnStyle).OnClick(func() {
+		keyChip("ESC", KeyEsc)
+		keyChip("TAB", KeyTab)
+		toggleChip("CTRL", ctrlSig)
+		toggleChip("ALT", altSig)
+		iconKeyChip(theme.IconArrowUp, "↑", KeyUp)
+		iconKeyChip(theme.IconArrowDown, "↓", KeyDown)
+		iconKeyChip(theme.IconArrowLeft, "←", KeyLeft)
+		iconKeyChip(theme.IconArrowRight, "→", KeyRight)
+		keyChip("|", KeyPipe)
+		keyChip("/", KeySlash)
+		keyChip("~", KeyTilde)
+		ui.ButtonBase().Label("Paste").Tooltip("Paste from clipboard").Style(extraKeyChipStyle).OnClick(func() {
 			if onPaste != nil {
 				onPaste()
 			}
+		}).Children(func() {
+			theme.Icon(theme.IconClipboardCopy, 12, s.Color{})
+			ui.Text("Paste").Style(s.FontSize(theme.FontCode), s.FontWeight(s.Medium), s.SingleLine(true))
 		})
 	})
 }
