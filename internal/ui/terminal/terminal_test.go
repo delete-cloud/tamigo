@@ -178,10 +178,14 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 	)
 
 	tt := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
 		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			PageWithController(app, ctrl)
 		})
 	}, 1280, 800)
+	defer tt.Close()
 	tt.Frame()
 
 	// Request a tab with a startup snippet via AppState launch hook.
@@ -324,10 +328,14 @@ func TestTOFUUnknownAndMismatchPrompts(t *testing.T) {
 	)
 
 	tt := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
 		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			PageWithController(app, ctrl)
 		})
 	}, 1100, 760)
+	defer tt.Close()
 	tt.Frame()
 
 	// 1. Unknown host key prompt -> Trust & Connect saves key and connects!

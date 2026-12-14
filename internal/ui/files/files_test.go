@@ -199,10 +199,14 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	defer ctrl.CloseAll()
 
 	tt := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
 		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			PageWithController(app, ctrl)
 		})
 	}, 1280, 820)
+	defer tt.Close()
 	tt.Frame()
 
 	// Hidden files are excluded by default.
@@ -297,10 +301,14 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 
 	// 4. Compact mobile viewport renders Left Pane / Right Pane switcher cleanly.
 	ttMobile := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
 		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			PageWithController(app, NewController(app, WithLocalRoot(localDir)))
 		})
 	}, 390, 844)
+	defer ttMobile.Close()
 	ttMobile.Frame()
 	if !slices.Contains(ttMobile.Texts(), "Left Pane") || !slices.Contains(ttMobile.Texts(), "Right Pane") {
 		t.Fatalf("compact mobile layout missing pane switcher tabs: %v", ttMobile.Texts())
@@ -355,10 +363,14 @@ func TestBreadcrumbsAndCancelRetryQueueUI(t *testing.T) {
 	ctrl := NewController(app, WithLocalRoot(t.TempDir()))
 	ctrl.QueueOpen.Set(true)
 	tt := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
 		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			PageWithController(app, ctrl)
 		})
 	}, 1024, 720)
+	defer tt.Close()
 	tt.Frame()
 
 	srcFile := filepath.Join(t.TempDir(), "test.txt")
