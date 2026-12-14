@@ -1,0 +1,252 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  RUST_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-opendal-test:
+    name: Rust OpenDAL FFI Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tamio-opendal
+      - name: Run cargo test
+        working-directory: rust/tamio-opendal
+        run: cargo test --locked --all-targets
+
+  go-test:
+    name: Go Tests (-race) & MyGo Vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tamio-opendal
+      - name: Build libtamio_opendal.so for Linux x86_64
+        run: ./scripts/build-opendal.sh
+      - name: Run Go race test suite (with real Rust OpenDAL FFI)
+        env:
+          TAMIO_OPENDAL_LIB: ${{ github.workspace }}/.mygo/native/linux-amd64/libtamio_opendal.so
+        run: go test -race -count=1 ./...
+      - name: Run go vet & mygo vet
+        run: |
+          go vet ./...
+          go tool mygo vet
+
+  build-desktop:
+    name: Desktop Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Universal
+            os: macos-latest
+            artifact_name: tamio-macos-universal
+            mygo_platform: darwin/universal
+            out_dir: build/darwin-universal
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: Linux x86_64
+            os: ubuntu-latest
+            artifact_name: tamio-linux-amd64
+            mygo_platform: linux/amd64
+            out_dir: build/linux-amd64
+            rust_targets: x86_64-unknown-linux-gnu
+          - name: Windows x86_64
+            os: windows-latest
+            artifact_name: tamio-windows-amd64
+            mygo_platform: windows/amd64
+            out_dir: build/windows-amd64
+            rust_targets: x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tamio-opendal
+          key: desktop-${{ matrix.artifact_name }}
+
+      - name: Ensure MinGW-w64 toolchain on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ -d "/c/msys64/mingw64/bin" ]; then
+            echo "C:\msys64\mingw64\bin" >> "$GITHUB_PATH"
+            export PATH="/c/msys64/mingw64/bin:$PATH"
+          fi
+          if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
+            choco install -y mingw
+          fi
+          gcc --version
+
+      - name: Build OpenDAL cdylib (macOS arm64 + amd64)
+        if: runner.os == 'macOS'
+        run: |
+          GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
+          GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
+
+      - name: Build OpenDAL cdylib (Linux amd64)
+        if: runner.os == 'Linux'
+        run: GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
+
+      - name: Build OpenDAL cdylib (Windows amd64)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GOOS_TARGET: windows
+          GOARCH_TARGET: amd64
+          RUST_TARGET: x86_64-pc-windows-gnu
+          RUSTFLAGS: -C link-arg=-static-libgcc
+        run: ./scripts/build-opendal.sh
+
+      - name: Build MyGo desktop app (macOS & Linux)
+        if: runner.os != 'Windows'
+        run: go tool mygo build -platform ${{ matrix.mygo_platform }}
+
+      - name: Build MyGo desktop app (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go tool mygo build -platform ${{ matrix.mygo_platform }} -skip-installer
+
+      - name: Build tamio-mcp stdio relay (macOS universal)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "${{ matrix.out_dir }}"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp-arm64" ./cmd/tamio-mcp
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamio-mcp-amd64" ./cmd/tamio-mcp
+          lipo -create -output "${{ matrix.out_dir }}/tamio-mcp" "$RUNNER_TEMP/tamio-mcp-arm64" "$RUNNER_TEMP/tamio-mcp-amd64"
+          chmod +x "${{ matrix.out_dir }}/tamio-mcp"
+
+      - name: Build tamio-mcp stdio relay (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "${{ matrix.out_dir }}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamio-mcp" ./cmd/tamio-mcp
+
+      - name: Build tamio-mcp stdio relay (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "${{ matrix.out_dir }}"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamio-mcp.exe" ./cmd/tamio-mcp
+
+      - name: Upload desktop build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.out_dir }}
+          if-no-files-found: error
+
+  build-ios:
+    name: iOS Build (unsigned IPA + Simulator)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tamio-opendal
+          key: ios-xcframework
+      - name: Build TamioOpenDAL.xcframework
+        run: ./scripts/build-opendal-ios.sh
+      - name: Build unsigned iOS IPA
+        run: go tool mygo build -platform ios
+      - name: Build iOS Simulator app
+        run: go tool mygo build -platform ios/simulator
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tamio-ios
+          path: |
+            build/ios
+            build/ios-simulator
+          if-no-files-found: error
+
+  build-android:
+    name: Android Build (arm64 APK + AAB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36 ndk;27.1.12297006 cmake;3.22.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: taiki-e/install-action@cargo-ndk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tamio-opendal
+          key: android-arm64
+      - name: Cache Gradle modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: gradle-android-${{ hashFiles('go.mod', 'mygo.json', 'internal/opendalnative/mobilebridge/kotlin/**') }}
+          restore-keys: gradle-android-
+      - name: Build 16 KB aligned libtamio_opendal.so (arm64-v8a)
+        env:
+          ANDROID_ABIS: arm64-v8a
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
+          ./scripts/build-opendal-android.sh
+      - name: Build Android APK & AAB (arm64)
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
+          go tool mygo build -platform android/arm64
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tamio-android-arm64
+          path: build/android
+          if-no-files-found: error
