@@ -2,195 +2,275 @@ package servers
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
 
+type credMode string
+
 const (
-	noIdentityOption = "(None)"
-	noSnippetOption  = "(None)"
+	credIdentity credMode = "identity"
+	credPassword credMode = "password"
+	credAgent    credMode = "agent"
+	credNone     credMode = "none"
 )
 
-var authModeOptions = []string{
-	authModeIdentity,
-	authModeSSHAgent,
-	authMode1Password,
-	authModeNone,
+type agentChoice string
+
+const (
+	agentSystem    agentChoice = "system"
+	agent1Password agentChoice = "1password"
+)
+
+type editorSnapshot struct {
+	address          string
+	label            string
+	group            string
+	tags             string
+	username         string
+	port             string
+	cred             credMode
+	identityID       string
+	agent            agentChoice
+	proxyCommand     string
+	sftpStartDir     string
+	snippetID        string
+	shellIntegration bool
+	comment          string
 }
 
-func (c *controller) openCreate() {
-	c.importOpen.Set(false)
-	c.editingID.Set(uuid.Nil)
-	c.name.Set("")
-	c.address.Set("")
-	c.port.Set("22")
-	c.username.Set(domain.DefaultSSHUsername)
-	c.group.Set("")
-	c.tags.Set("")
-	c.authMode.Set(authModeIdentity)
-	c.identityChoice.Set(noIdentityOption)
-	c.proxyCommand.Set("")
-	c.sftpStartDir.Set("")
-	c.snippetChoice.Set(noSnippetOption)
-	c.shellIntegration.Set(false)
-	c.comment.Set("")
-	c.editorErr.Set("")
-	c.editorOpen.Set(true)
+type editorController struct {
+	app *state.AppState
+
+	editingID         *ui.Signal[uuid.UUID]
+	address           *ui.Signal[string]
+	label             *ui.Signal[string]
+	group             *ui.Signal[string]
+	tags              *ui.Signal[string]
+	username          *ui.Signal[string]
+	port              *ui.Signal[string]
+	cred              *ui.Signal[credMode]
+	identityID        *ui.Signal[string]
+	passwordInput     *ui.Signal[string] // STRICTLY WRITE-ONLY: never pre-populated from vault
+	hasStoredPassword *ui.Signal[bool]
+	agent             *ui.Signal[agentChoice]
+	proxyCommand      *ui.Signal[string]
+	sftpStartDir      *ui.Signal[string]
+	snippetID         *ui.Signal[string]
+	shellIntegration  *ui.Signal[bool]
+	comment           *ui.Signal[string]
+	lastBanner        *ui.Signal[string]
+	showsAdvanced     *ui.Signal[bool]
+	editorErr         *ui.Signal[string]
+	confirmDiscard    *ui.Signal[bool]
+
+	existingPrivateID *uuid.UUID
+	initial           editorSnapshot
+	allowClose        bool
 }
 
-func (c *controller) openEdit(m domain.Machine) {
-	c.importOpen.Set(false)
-	c.editingID.Set(m.ID)
-	c.name.Set(m.Name)
-	c.address.Set(m.RemoteAddress)
+func newEditorController(app *state.AppState) *editorController {
+	return &editorController{
+		app:               app,
+		editingID:         ui.NewSignal(uuid.Nil),
+		address:           ui.NewSignal(""),
+		label:             ui.NewSignal(""),
+		group:             ui.NewSignal(""),
+		tags:              ui.NewSignal(""),
+		username:          ui.NewSignal(domain.DefaultSSHUsername),
+		port:              ui.NewSignal("22"),
+		cred:              ui.NewSignal(credIdentity),
+		identityID:        ui.NewSignal(""),
+		passwordInput:     ui.NewSignal(""),
+		hasStoredPassword: ui.NewSignal(false),
+		agent:             ui.NewSignal(agentSystem),
+		proxyCommand:      ui.NewSignal(""),
+		sftpStartDir:      ui.NewSignal(""),
+		snippetID:         ui.NewSignal(""),
+		shellIntegration:  ui.NewSignal(false),
+		comment:           ui.NewSignal(""),
+		lastBanner:        ui.NewSignal(""),
+		showsAdvanced:     ui.NewSignal(false),
+		editorErr:         ui.NewSignal(""),
+		confirmDiscard:    ui.NewSignal(false),
+	}
+}
+
+func (e *editorController) captureSnapshot() editorSnapshot {
+	return editorSnapshot{
+		address:          e.address.Peek(),
+		label:            e.label.Peek(),
+		group:            e.group.Peek(),
+		tags:             e.tags.Peek(),
+		username:         e.username.Peek(),
+		port:             e.port.Peek(),
+		cred:             e.cred.Peek(),
+		identityID:       e.identityID.Peek(),
+		agent:            e.agent.Peek(),
+		proxyCommand:     e.proxyCommand.Peek(),
+		sftpStartDir:     e.sftpStartDir.Peek(),
+		snippetID:        e.snippetID.Peek(),
+		shellIntegration: e.shellIntegration.Peek(),
+		comment:          e.comment.Peek(),
+	}
+}
+
+func (e *editorController) isDirty() bool {
+	if e.passwordInput.Peek() != "" {
+		return true
+	}
+	return e.captureSnapshot() != e.initial
+}
+
+func (e *editorController) loadRequest(req *state.EditorRequest) {
+	e.allowClose = false
+	e.confirmDiscard.Set(false)
+	e.editorErr.Set("")
+	e.passwordInput.Set("")
+	e.hasStoredPassword.Set(false)
+	e.existingPrivateID = nil
+
+	if req == nil || req.MachineID == nil || *req.MachineID == uuid.Nil {
+		e.editingID.Set(uuid.Nil)
+		e.address.Set("")
+		e.label.Set("")
+		e.group.Set("")
+		e.tags.Set("")
+		e.username.Set(domain.DefaultSSHUsername)
+		e.port.Set("22")
+		e.cred.Set(credIdentity)
+		// Default to first shared identity if one exists.
+		firstIdent := ""
+		for _, id := range e.app.Identities.Peek() {
+			if !id.IsPrivate && !id.UsesAgent {
+				firstIdent = id.ID.String()
+				break
+			}
+		}
+		e.identityID.Set(firstIdent)
+		e.agent.Set(agentSystem)
+		e.proxyCommand.Set("")
+		e.sftpStartDir.Set("")
+		e.snippetID.Set("")
+		e.shellIntegration.Set(false)
+		e.comment.Set("")
+		e.lastBanner.Set("")
+		e.showsAdvanced.Set(false)
+		e.initial = e.captureSnapshot()
+		return
+	}
+
+	m, ok := e.app.MachineByID(*req.MachineID)
+	if !ok {
+		e.editingID.Set(*req.MachineID)
+		e.address.Set("")
+		e.label.Set("")
+		e.initial = e.captureSnapshot()
+		return
+	}
+
+	e.editingID.Set(m.ID)
+	e.address.Set(m.RemoteAddress)
+	if m.Name == m.RemoteAddress {
+		e.label.Set("")
+	} else {
+		e.label.Set(m.Name)
+	}
 	port := strings.TrimSpace(m.RemotePort)
 	if port == "" {
 		port = "22"
 	}
-	c.port.Set(port)
+	e.port.Set(port)
 	user := strings.TrimSpace(m.Username())
 	if user == "" {
 		user = domain.DefaultSSHUsername
 	}
-	c.username.Set(user)
-	c.group.Set(m.Group)
-	c.tags.Set(strings.Join(m.Tags(), ", "))
-	c.proxyCommand.Set(m.ProxyCommand())
-	c.sftpStartDir.Set(m.FileTransferLoginPath())
-	c.shellIntegration.Set(m.ShellIntegration())
-	c.comment.Set(m.Comment)
-	c.editorErr.Set("")
+	e.username.Set(user)
+	e.group.Set(m.Group)
+	e.tags.Set(strings.Join(m.Tags(), ", "))
+	e.proxyCommand.Set(m.ProxyCommand())
+	e.sftpStartDir.Set(m.FileTransferLoginPath())
+	e.shellIntegration.Set(m.ShellIntegration())
+	e.comment.Set(m.Comment)
+	e.lastBanner.Set(strings.TrimSpace(m.LastBanner))
 
-	// Resolve auth mode from machine + redacted identity.
+	if snID, hasSnip := m.StartupSnippet(); hasSnip {
+		e.snippetID.Set(snID.String())
+	} else {
+		e.snippetID.Set("")
+	}
+
+	hasAdv := m.ProxyCommand() != "" ||
+		!m.StartsInHomeFolder() ||
+		m.ShellIntegration() ||
+		strings.TrimSpace(m.Comment) != "" ||
+		e.snippetID.Peek() != ""
+	e.showsAdvanced.Set(hasAdv)
+
+	// Resolve credentials without ever reading secret material into UI signals.
+	e.identityID.Set("")
+	e.agent.Set(agentSystem)
 	if m.SignsInWithoutCredentials() {
-		c.authMode.Set(authModeNone)
-		c.identityChoice.Set(noIdentityOption)
-	} else if ident := c.lookupRedactedIdentity(m); ident != nil {
-		if ident.UsesAgent {
-			if ident.AgentName == "1Password" {
-				c.authMode.Set(authMode1Password)
-			} else {
-				c.authMode.Set(authModeSSHAgent)
-			}
-			c.identityChoice.Set(noIdentityOption)
-		} else {
-			c.authMode.Set(authModeIdentity)
-			c.identityChoice.Set(identityOptionLabel(*ident))
-		}
-	} else {
-		c.authMode.Set(authModeIdentity)
-		c.identityChoice.Set(noIdentityOption)
-	}
-
-	if snID, ok := m.StartupSnippet(); ok {
-		c.snippetChoice.Set(c.snippetLabelByID(snID))
-	} else {
-		c.snippetChoice.Set(noSnippetOption)
-	}
-	c.editorOpen.Set(true)
-}
-
-func (c *controller) editorPanel() {
-	identityOptions := func() []string {
-		all := c.app.Identities.Get()
-		opts := make([]string, 0, len(all)+1)
-		opts = append(opts, noIdentityOption)
-		for _, id := range all {
-			if id.IsPrivate {
-				continue
-			}
-			opts = append(opts, identityOptionLabel(id))
-		}
-		return opts
-	}
-	snippetOptions := func() []string {
-		all := c.app.Snippets.Get()
-		opts := make([]string, 0, len(all)+1)
-		opts = append(opts, noSnippetOption)
-		for _, sn := range all {
-			opts = append(opts, snippetOptionLabel(sn))
-		}
-		return opts
-	}
-
-	theme.Card(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-			ui.Text(func() string {
-				if c.editingID.Get() == uuid.Nil {
-					return "Add SSH Server"
+		e.cred.Set(credNone)
+	} else if aid, hasID, err := m.AssociatedIdentityID(); err == nil && hasID {
+		if red, found := e.app.IdentityByID(aid); found {
+			switch {
+			case red.UsesAgent:
+				e.cred.Set(credAgent)
+				if red.AgentName == "1Password" {
+					e.agent.Set(agent1Password)
+				} else {
+					e.agent.Set(agentSystem)
 				}
-				return "Edit SSH Server"
-			}).Style(theme.SectionTitleStyle)
-			theme.Button("Close", theme.ButtonGhost, func() { c.editorOpen.Set(false) })
-		})
+			case red.IsPrivate && red.HasPassword:
+				e.cred.Set(credPassword)
+				e.hasStoredPassword.Set(true)
+				cp := red.ID
+				e.existingPrivateID = &cp
+			default:
+				e.cred.Set(credIdentity)
+				e.identityID.Set(red.ID.String())
+			}
+		} else {
+			e.cred.Set(credIdentity)
+		}
+	} else {
+		e.cred.Set(credIdentity)
+	}
 
-		ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
-			ui.Row().Style(errorBannerStyle).Children(func() {
-				ui.Text(c.editorErr).Style(s.FontSize(theme.FontSM), s.TextColor(s.Palette.Danger))
-			})
-		})
-
-		// Primary identity & endpoint fields.
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Wrap(true)).Children(func() {
-			labeledInput("Label / Name", c.name, "prod-tokyo-01", 220)
-			labeledInput("Host / Address", c.address, "203.0.113.10", 220)
-			labeledInput("Port", c.port, "22", 90)
-			labeledInput("Username", c.username, "root", 140)
-		})
-
-		// Group & Tags.
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Wrap(true)).Children(func() {
-			labeledInput("Group", c.group, "Production", 180)
-			labeledInput("Tags (comma-separated)", c.tags, "prod, tokyo, web", 260)
-		})
-
-		// Auth Mode & Identity picker.
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Wrap(true), s.Align(s.End)).Children(func() {
-			ui.Field("Authentication", func() {
-				ui.Select(c.authMode, authModeOptions)
-			}).Style(s.MinWidth(200))
-			ui.Show(func() bool { return c.authMode.Get() == authModeIdentity }, func() {
-				ui.Field("Identity", func() {
-					ui.Select(c.identityChoice, identityOptions)
-				}).Style(s.MinWidth(240))
-			})
-		})
-
-		// Advanced SSH / SFTP options.
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.SpaceSM), s.Wrap(true)).Children(func() {
-			labeledInput("ProxyCommand", c.proxyCommand, "cloudflared access ssh --hostname %h", 300)
-			labeledInput("SFTP Start Directory", c.sftpStartDir, "/var/www (blank = home)", 220)
-			ui.Field("Startup Snippet", func() {
-				ui.Select(c.snippetChoice, snippetOptions)
-			}).Style(s.MinWidth(200))
-		})
-
-		ui.Switch(c.shellIntegration, "OSC 7 Shell Integration (sync SFTP directory with terminal CWD)")
-
-		ui.Field("Comment", func() {
-			ui.TextArea(c.comment).Placeholder("Notes about this server…").Lines(2, 4).Style(s.Width(s.Fill))
-		}).Style(s.Width(s.Fill))
-
-		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.SpaceSM)).Children(func() {
-			theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
-				c.editorOpen.Set(false)
-			})
-			theme.Button(func() string { return c.app.T(i18n.KeyCommonSave) }, theme.ButtonPrimary, c.saveEditor)
-		})
-	})
+	e.initial = e.captureSnapshot()
 }
 
-func (c *controller) saveEditor() {
-	id := c.editingID.Peek()
+func (e *editorController) requestClose() {
+	if e.isDirty() {
+		e.confirmDiscard.Set(true)
+		return
+	}
+	e.forceClose()
+}
+
+func (e *editorController) forceClose() {
+	e.passwordInput.Set("")
+	e.confirmDiscard.Set(false)
+	e.editorErr.Set("")
+	e.allowClose = true
+	e.app.CloseServerEditor()
+}
+
+func (e *editorController) save(connectAfter bool) {
+	id := e.editingID.Peek()
 	var m domain.Machine
 	if id != uuid.Nil {
-		if existing, ok := c.app.MachineByID(id); ok {
+		if existing, ok := e.app.MachineByID(id); ok {
 			m = existing
 		} else {
 			m.ID = id
@@ -199,81 +279,144 @@ func (c *controller) saveEditor() {
 		m.ID = uuid.New()
 	}
 
-	m.Name = strings.TrimSpace(c.name.Peek())
-	m.RemoteAddress = strings.TrimSpace(c.address.Peek())
-	m.RemotePort = strings.TrimSpace(c.port.Peek())
-	if m.RemotePort == "" {
-		m.RemotePort = "22"
+	addr := strings.TrimSpace(e.address.Peek())
+	lbl := strings.TrimSpace(e.label.Peek())
+	if lbl == "" {
+		lbl = addr
 	}
-	m.Group = strings.TrimSpace(c.group.Peek())
-	m.Comment = strings.TrimSpace(c.comment.Peek())
-	m.SetUsername(strings.TrimSpace(c.username.Peek()))
-	m.SetProxyCommand(c.proxyCommand.Peek())
-	m.SetFileTransferLoginPath(strings.TrimSpace(c.sftpStartDir.Peek()))
-	m.SetShellIntegration(c.shellIntegration.Peek())
+	m.Name = lbl
+	m.RemoteAddress = addr
+	port := strings.TrimSpace(e.port.Peek())
+	if port == "" {
+		port = "22"
+	}
+	m.RemotePort = port
+	m.Group = strings.TrimSpace(e.group.Peek())
+	m.Comment = strings.TrimSpace(e.comment.Peek())
+	user := strings.TrimSpace(e.username.Peek())
+	if user == "" {
+		user = domain.DefaultSSHUsername
+	}
+	m.SetUsername(user)
+	m.SetProxyCommand(e.proxyCommand.Peek())
+	m.SetFileTransferLoginPath(strings.TrimSpace(e.sftpStartDir.Peek()))
+	m.SetShellIntegration(e.shellIntegration.Peek())
+	m.SetTags(strings.Split(e.tags.Peek(), ","))
 
-	rawTags := strings.Split(c.tags.Peek(), ",")
-	m.SetTags(rawTags)
-
-	if snID, ok := c.resolveSnippetByLabel(c.snippetChoice.Peek()); ok {
-		m.SetStartupSnippet(&snID)
+	if rawSnip := strings.TrimSpace(e.snippetID.Peek()); rawSnip != "" {
+		if snUUID, err := uuid.Parse(rawSnip); err == nil {
+			m.SetStartupSnippet(&snUUID)
+		} else {
+			m.SetStartupSnippet(nil)
+		}
 	} else {
 		m.SetStartupSnippet(nil)
 	}
 
-	// Resolve authentication binding.
-	switch c.authMode.Peek() {
-	case authModeNone:
+	// Resolve credentials binding cleanly (fail-fast on missing password for Password mode).
+	var newPrivateID *uuid.UUID
+	switch e.cred.Peek() {
+	case credNone:
 		m.SetSignsInWithoutCredentials(true)
 		m.AssociatedIdentity = nil
-	case authModeSSHAgent:
+	case credAgent:
 		m.SetSignsInWithoutCredentials(false)
-		agentID, err := c.ensureAgentIdentity("")
+		sock := ""
+		if e.agent.Peek() == agent1Password {
+			sock = domain.OnePasswordAgentSocket
+		}
+		agentID, err := e.ensureAgentIdentity(sock)
 		if err != nil {
-			c.editorErr.Set(err.Error())
+			e.editorErr.Set(err.Error())
 			return
 		}
 		sID := agentID.String()
 		m.AssociatedIdentity = &sID
-	case authMode1Password:
+	case credPassword:
 		m.SetSignsInWithoutCredentials(false)
-		agentID, err := c.ensureAgentIdentity(domain.OnePasswordAgentSocket)
-		if err != nil {
-			c.editorErr.Set(err.Error())
-			return
-		}
-		sID := agentID.String()
-		m.AssociatedIdentity = &sID
-	default:
-		m.SetSignsInWithoutCredentials(false)
-		if identID, ok := c.resolveIdentityByLabel(c.identityChoice.Peek()); ok {
-			sID := identID.String()
+		pw := e.passwordInput.Peek()
+		if pw != "" {
+			privID, err := e.upsertPrivatePasswordIdentity(pw)
+			if err != nil {
+				e.editorErr.Set(err.Error())
+				return
+			}
+			newPrivateID = &privID
+			sID := privID.String()
 			m.AssociatedIdentity = &sID
+		} else if e.existingPrivateID != nil {
+			newPrivateID = e.existingPrivateID
+			sID := e.existingPrivateID.String()
+			m.AssociatedIdentity = &sID
+		} else {
+			e.editorErr.Set("Enter a password or choose another sign-in method")
+			return
+		}
+	default: // credIdentity
+		m.SetSignsInWithoutCredentials(false)
+		if rawID := strings.TrimSpace(e.identityID.Peek()); rawID != "" {
+			if _, err := uuid.Parse(rawID); err == nil {
+				sID := rawID
+				m.AssociatedIdentity = &sID
+			} else {
+				m.AssociatedIdentity = nil
+			}
 		} else {
 			m.AssociatedIdentity = nil
 		}
 	}
 
-	// Fail-fast domain validation before saving.
 	if err := m.Validate(); err != nil {
-		c.editorErr.Set(err.Error())
+		e.editorErr.Set(err.Error())
 		return
 	}
-	if err := c.app.SaveMachine(m); err != nil {
-		c.editorErr.Set(err.Error())
+	if err := e.app.SaveMachine(m); err != nil {
+		e.editorErr.Set(err.Error())
 		return
 	}
-	c.editorErr.Set("")
-	c.editorOpen.Set(false)
-	label := m.Name
-	if label == "" {
-		label = m.RemoteAddress
+
+	// Clean up orphaned server-private password identity when switching away from password mode.
+	if e.existingPrivateID != nil && (newPrivateID == nil || *newPrivateID != *e.existingPrivateID) {
+		_ = e.app.DeleteIdentity(*e.existingPrivateID)
 	}
-	c.app.ShowToast("Saved server "+label, theme.ToneOK)
+
+	// Immediately scrub write-only password buffer and close.
+	e.passwordInput.Set("")
+	e.editorErr.Set("")
+	e.allowClose = true
+	e.app.CloseServerEditor()
+	e.app.ShowToast("Saved server "+displayMachineName(m), theme.ToneOK)
+
+	if connectAfter {
+		e.app.OpenTerminalForMachine(m.ID)
+	}
 }
 
-func (c *controller) ensureAgentIdentity(socket string) (uuid.UUID, error) {
-	for _, existing := range c.app.Identities.Peek() {
+func (e *editorController) upsertPrivatePasswordIdentity(password string) (uuid.UUID, error) {
+	var ident domain.Identity
+	if e.existingPrivateID != nil {
+		if existing, err := e.app.Vault().Identity(*e.existingPrivateID); err == nil {
+			ident = existing
+		} else {
+			ident.ID = *e.existingPrivateID
+		}
+	} else {
+		ident.ID = uuid.New()
+	}
+	ident.Password = password
+	ident.PrivateKey = ""
+	ident.PublicKey = ""
+	ident.SetAgentSocket(nil)
+	ident.SetPrivate(true)
+	ident.AuthenticAutomatically = false
+	if err := e.app.SaveIdentity(ident); err != nil {
+		return uuid.Nil, fmt.Errorf("save server password: %w", err)
+	}
+	return ident.ID, nil
+}
+
+func (e *editorController) ensureAgentIdentity(socket string) (uuid.UUID, error) {
+	for _, existing := range e.app.Identities.Peek() {
 		if existing.UsesAgent {
 			existingSock := ""
 			if existing.AgentSocket != nil {
@@ -286,7 +429,7 @@ func (c *controller) ensureAgentIdentity(socket string) (uuid.UUID, error) {
 	}
 	ident := domain.Identity{
 		ID:       uuid.New(),
-		Username: strings.TrimSpace(c.username.Peek()),
+		Username: strings.TrimSpace(e.username.Peek()),
 	}
 	sockCopy := socket
 	ident.SetAgentSocket(&sockCopy)
@@ -295,55 +438,515 @@ func (c *controller) ensureAgentIdentity(socket string) (uuid.UUID, error) {
 	} else {
 		ident.SetName("System SSH Agent")
 	}
-	if err := c.app.SaveIdentity(ident); err != nil {
+	if err := e.app.SaveIdentity(ident); err != nil {
 		return uuid.Nil, fmt.Errorf("create agent identity: %w", err)
 	}
 	return ident.ID, nil
 }
 
-func identityOptionLabel(id domain.RedactedIdentity) string {
-	return fmt.Sprintf("%s [%s]", id.DisplayName, id.ID.String()[:8])
+// EditorHost renders Tamigo's global ServerEditorDialog modal over a dimmed scrim
+// whenever app.EditorTarget is non-nil. Mount once at the app shell root.
+func EditorHost(app *state.AppState) ui.Element {
+	if app == nil {
+		return ui.Box().Style(s.Size(0, 0))
+	}
+	ec := newEditorController(app)
+	openSig := ui.NewSignal(false)
+	winSize := ui.Current().Size()
+	isCompact := ui.NewMemo(func() bool {
+		return theme.IsCompact(winSize.Get().Width)
+	})
+
+	// Sync AppState.EditorTarget -> DialogBase open signal.
+	ui.Watch(app.EditorTarget.Get, func(req, _ *state.EditorRequest) {
+		if req != nil {
+			ec.loadRequest(req)
+			openSig.Set(true)
+		} else {
+			openSig.Set(false)
+		}
+	})
+
+	// Sync DialogBase dismiss (Esc / backdrop click) -> discard check or CloseServerEditor.
+	ui.Watch(openSig.Get, func(open, _ bool) {
+		if !open && app.EditorTarget.Peek() != nil {
+			if ec.isDirty() && !ec.allowClose {
+				ec.confirmDiscard.Set(true)
+				openSig.Set(true)
+				return
+			}
+			ec.allowClose = false
+			ec.passwordInput.Set("")
+			app.CloseServerEditor()
+		}
+	})
+
+	return ui.Box().Style(s.Size(0, 0)).Children(func() {
+		ui.DialogBase(openSig, func(backdrop, panel ui.Element) {
+			backdrop.Style(
+				s.Background(theme.CScrim),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Padding(func() float32 {
+					if isCompact.Get() {
+						return 0
+					}
+					return theme.S5
+				}),
+			)
+			panel.Style(
+				s.Width(func() s.Length {
+					if isCompact.Get() {
+						return s.Fill
+					}
+					return s.Px(theme.EditorWidth)
+				}),
+				s.Height(func() s.Length {
+					if isCompact.Get() {
+						return s.Fill
+					}
+					return s.Auto
+				}),
+				s.MaxHeight(func() s.Length {
+					if isCompact.Get() {
+						return s.Fill
+					}
+					return s.Px(760)
+				}),
+				s.Background(theme.CSurfaceSolid),
+				s.Radius(func() float32 {
+					if isCompact.Get() {
+						return 0
+					}
+					return theme.RadiusCard
+				}),
+				s.BorderWidth(0.5),
+				s.BorderColor(theme.CHairlineSolid),
+				s.Shadow(s.BoxShadow{Y: 16, Blur: 60, Color: s.RGBA(0, 0, 0, 0.22)}),
+				s.Overflow(s.Clip),
+				ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
+				s.Enter(s.Opacity(0), s.Scale(0.96)),
+				s.Exit(s.Opacity(0), s.Scale(0.96)),
+			)
+
+			ec.dialogBody()
+		})
+	})
 }
 
-func (c *controller) resolveIdentityByLabel(label string) (uuid.UUID, bool) {
-	if label == "" || label == noIdentityOption {
-		return uuid.Nil, false
+func (e *editorController) dialogBody() {
+	existingGroups := ui.NewMemoFunc(func() []string {
+		seen := make(map[string]struct{})
+		for _, m := range e.app.Machines.Get() {
+			if g := strings.TrimSpace(m.Group); g != "" {
+				seen[g] = struct{}{}
+			}
+		}
+		out := make([]string, 0, len(seen))
+		for g := range seen {
+			out = append(out, g)
+		}
+		slices.Sort(out)
+		return out
+	}, slices.Equal)
+
+	// Header (52pt height, 18pt bold SheetTitle + circular close button)
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(theme.ToolbarBand),
+		s.PaddingX(theme.S5),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Shrink(0),
+	).Children(func() {
+		ui.Text(func() string {
+			if e.editingID.Get() == uuid.Nil {
+				return "New Server"
+			}
+			return "Edit Server"
+		}).Style(theme.FSheetTitle)
+		theme.IconButton(theme.IconX, "Close", theme.ButtonGhost, theme.ButtonRegular, e.requestClose)
+	})
+
+	theme.Hairline(false)
+
+	// Optional unsaved-changes discard confirmation strip
+	ui.Show(e.confirmDiscard, func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S5),
+			s.PaddingY(theme.S2),
+			s.Background(theme.CDangerFill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(theme.S2),
+		).Children(func() {
+			ui.Text("Discard unsaved changes?").Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
+			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+				theme.SmallButton("Keep Editing", theme.ButtonSecondary, func() {
+					e.confirmDiscard.Set(false)
+				})
+				theme.SmallButton("Discard", theme.ButtonDanger, e.forceClose)
+			})
+		})
+		theme.Hairline(false)
+	})
+
+	// Scrollable form body
+	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S5), s.Gap(theme.S5)).Children(func() {
+			// Error banner
+			ui.Show(func() bool { return e.editorErr.Get() != "" }, func() {
+				ui.Row().Style(errorBannerStyle).Children(func() {
+					theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+					ui.Text(e.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
+				})
+			})
+
+			// Hero Address input (38pt height, 14pt monospace, sunken, radius 10)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.TextInput(e.address).
+					Placeholder("IP or hostname").
+					OnSubmit(func() { e.save(true) }).
+					Label("Address").
+					Style(
+						s.Width(s.Fill),
+						s.Height(38),
+						s.PaddingX(theme.S3),
+						s.Radius(theme.RadiusLG),
+						s.Background(theme.CSurfaceSunken),
+						s.BorderWidth(0.5),
+						s.BorderColor(theme.CFill8),
+						s.Font("monospace"),
+						s.FontSize(14),
+						s.TextColor(s.Palette.Text),
+						s.PlaceholderColor(s.Palette.TextMuted),
+					)
+			})
+
+			// General Section
+			editorSection("General", func() {
+				theme.DividedStack(
+					func() {
+						editorRow("Label", func() {
+							theme.TextField(e.label, "prod-web-01", false).Label("Server label")
+						})
+					},
+					func() {
+						editorRow("Group", func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
+								theme.TextField(e.group, "None", false).Label("Server group").Style(s.Grow(1))
+								ui.Show(func() bool { return len(existingGroups.Get()) > 0 }, func() {
+									ui.ButtonBase().Style(
+										s.Width(theme.ControlHeight),
+										s.Height(theme.ControlHeight),
+										s.Radius(theme.RadiusPill),
+										s.Background(theme.CFill7),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.Shrink(0),
+										s.Cursor(s.CursorPointer),
+										s.Hover(s.Background(theme.CFill11)),
+									).Tooltip("Choose an existing group").Label("Existing Groups").Menu(func(m *ui.Menu) {
+										for _, g := range existingGroups.Peek() {
+											grp := g
+											m.Item(grp).OnClick(func() { e.group.Set(grp) })
+										}
+									}).Children(func() {
+										theme.Icon(theme.IconChevronDown, 13, s.Palette.TextMuted)
+									})
+								})
+							})
+						})
+					},
+					func() {
+						editorRow("Tags", func() {
+							theme.TextField(e.tags, "prod, tokyo", false).Label("Server tags")
+						})
+					},
+				)
+			})
+
+			// SSH Section
+			editorSection("SSH", func() {
+				theme.DividedStack(
+					func() {
+						editorRow("Username", func() {
+							theme.TextField(e.username, domain.DefaultSSHUsername, true).Label("SSH username")
+						})
+					},
+					func() {
+						editorRow("Port", func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+								theme.TextField(e.port, "22", true).Label("SSH port").Style(s.Width(96), s.Shrink(0))
+								ui.Show(func() bool { return !isValidPortString(e.port.Get()) }, func() {
+									theme.HelpText("1–65535", true)
+								})
+							})
+						})
+					},
+				)
+			})
+
+			// Credentials Section
+			editorSection("Credentials", func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+					editorRow("Sign in with", func() {
+						theme.Segmented(e.cred, []theme.Option[credMode]{
+							{Value: credIdentity, Label: "Identity"},
+							{Value: credPassword, Label: "Password"},
+							{Value: credAgent, Label: "Agent"},
+							{Value: credNone, Label: "None"},
+						}, true)
+					})
+
+					ui.DynamicOn(e.cred.Get, func(mode credMode) {
+						switch mode {
+						case credNone:
+							editorNote(func() {
+								theme.HelpText("Signs in with no password or key, for servers that trust the connection itself (such as Tailscale SSH).", false)
+							})
+						case credPassword:
+							editorRow("Password", func() {
+								theme.TextField(e.passwordInput, "Write-only password", true).
+									Password(true).
+									Label("Server password")
+							})
+							editorNote(func() {
+								ui.Show(e.hasStoredPassword, func() {
+									theme.Tag("Password stored (leave blank to keep)", theme.IconLock, theme.TagSuccess)
+								}, func() {
+									theme.HelpText("Kept privately with this server only (never displayed after saving).", false)
+								})
+							})
+						case credAgent:
+							editorRow("SSH Agent", func() {
+								theme.Picker(e.agent, []theme.Option[agentChoice]{
+									{Value: agentSystem, Label: "System agent (SSH_AUTH_SOCK)", Icon: theme.IconShieldCheck},
+									{Value: agent1Password, Label: "1Password SSH Agent", Icon: theme.IconKeyRound},
+								}).Style(s.Width(s.Fill))
+							})
+							editorNote(func() {
+								theme.HelpText("Authenticates via your local SSH agent. Private keys never enter Tamigo.", false)
+							})
+						default: // credIdentity
+							ui.DynamicOn(func() int { return len(e.app.Identities.Get()) }, func(_ int) {
+								opts := e.sharedIdentityOptions()
+								editorRow("Key / Identity", func() {
+									theme.Picker(e.identityID, opts).Style(s.Width(s.Fill))
+								})
+							})
+							editorNote(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+									theme.HelpText("Reuses a saved credential from Identities.", false)
+									ui.Show(func() bool { return e.selectedPublicKey() != "" }, func() {
+										theme.SmallButton("Copy Public Key", theme.ButtonSecondary, func() {
+											if pub := e.selectedPublicKeyPeek(); pub != "" {
+												ui.Current().WriteClipboard(pub)
+												e.app.ShowToast("Copied public key", theme.ToneOK)
+											}
+										})
+									})
+								})
+							})
+						}
+					})
+				})
+			})
+
+			// Advanced Disclosure Section
+			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+				ui.ButtonBase().Style(
+					s.Width(s.Fill),
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Gap(6),
+					s.PaddingY(2),
+					s.Cursor(s.CursorPointer),
+				).OnClick(func() {
+					e.showsAdvanced.Set(!e.showsAdvanced.Peek())
+				}).Children(func() {
+					ui.Show(e.showsAdvanced, func() {
+						theme.Icon(theme.IconChevronDown, 11, s.Palette.TextMuted)
+					}, func() {
+						theme.Icon(theme.IconChevronRight, 11, s.Palette.TextMuted)
+					})
+					theme.CapsLabel("Advanced", s.Color{})
+				})
+
+				ui.Show(e.showsAdvanced, func() {
+					theme.DividedStack(
+						func() {
+							editorRow("SFTP folder", func() {
+								theme.TextField(e.sftpStartDir, "Home folder", true).Label("SFTP Start Directory")
+							})
+						},
+						func() {
+							ui.DynamicOn(func() int { return len(e.app.Snippets.Get()) }, func(_ int) {
+								editorRow("Startup snippet", func() {
+									theme.Picker(e.snippetID, e.snippetOptions()).Style(s.Width(s.Fill))
+								})
+							})
+						},
+						func() {
+							editorRow("Proxy command", func() {
+								theme.TextField(e.proxyCommand, "cloudflared access ssh --hostname %h", true).Label("ProxyCommand")
+							})
+						},
+						func() {
+							theme.SwitchRow(
+								"Shell integration",
+								"Files follows the terminal's folder via OSC 7; nothing is changed on the server.",
+								e.shellIntegration,
+							)
+						},
+						func() {
+							editorRow("Comment", func() {
+								theme.TextField(e.comment, "Optional notes", false).Label("Server comment")
+							})
+						},
+						func() {
+							ui.Show(func() bool { return e.lastBanner.Get() != "" }, func() {
+								editorRow("Last banner", func() {
+									theme.Box(func() {
+										ui.Text(e.lastBanner).Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
+									})
+								})
+							})
+						},
+					)
+				})
+			})
+		})
+	})
+
+	theme.Hairline(false)
+
+	// Footer (56pt height): left status + Save (secondary) + Connect (primary)
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(56),
+		s.PaddingX(theme.S5),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(theme.S2),
+		s.Shrink(0),
+	).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+			ui.Show(func() bool {
+				return strings.TrimSpace(e.address.Get()) != "" && isValidPortString(e.port.Get())
+			}, func() {
+				theme.Icon(theme.IconCheck, 13, theme.CSuccess)
+				ui.Text("Ready").Style(theme.FHelp, s.TextColor(theme.CSuccess))
+			}, func() {
+				ui.Text("Enter address to save").Style(theme.FHelp)
+			})
+		})
+
+		ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+			theme.Button(func() string { return e.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
+				e.save(false)
+			})
+			theme.Button("Connect", theme.ButtonPrimary, func() {
+				e.save(true)
+			})
+		})
+	})
+}
+
+func (e *editorController) sharedIdentityOptions() []theme.Option[string] {
+	all := e.app.Identities.Peek()
+	opts := make([]theme.Option[string], 0, len(all)+1)
+	opts = append(opts, theme.Option[string]{Value: "", Label: "None / Automatic"})
+	for _, id := range all {
+		if id.IsPrivate {
+			continue
+		}
+		label := id.DisplayName
+		if id.KeyAlgorithm != "" {
+			label = fmt.Sprintf("%s · %s", label, strings.ToUpper(id.KeyAlgorithm))
+		}
+		icon := theme.IconKeyRound
+		if id.UsesAgent {
+			icon = theme.IconShieldCheck
+		} else if id.AuthKind == domain.IdentityAuthPassword {
+			icon = theme.IconLock
+		}
+		opts = append(opts, theme.Option[string]{Value: id.ID.String(), Label: label, Icon: icon})
 	}
-	for _, id := range c.app.Identities.Peek() {
-		if identityOptionLabel(id) == label {
-			return id.ID, true
+	return opts
+}
+
+func (e *editorController) snippetOptions() []theme.Option[string] {
+	all := e.app.Snippets.Peek()
+	opts := make([]theme.Option[string], 0, len(all)+1)
+	opts = append(opts, theme.Option[string]{Value: "", Label: "None"})
+	for _, sn := range all {
+		opts = append(opts, theme.Option[string]{Value: sn.ID.String(), Label: sn.Name, Icon: theme.IconCodeXML})
+	}
+	return opts
+}
+
+func (e *editorController) selectedPublicKey() string {
+	raw := strings.TrimSpace(e.identityID.Get())
+	if raw == "" {
+		return ""
+	}
+	for _, id := range e.app.Identities.Get() {
+		if id.ID.String() == raw {
+			return strings.TrimSpace(id.PublicKey)
 		}
 	}
-	return uuid.Nil, false
+	return ""
 }
 
-func snippetOptionLabel(sn domain.Snippet) string {
-	return fmt.Sprintf("%s [%s]", sn.Name, sn.ID.String()[:8])
-}
-
-func (c *controller) snippetLabelByID(id uuid.UUID) string {
-	for _, sn := range c.app.Snippets.Peek() {
-		if sn.ID == id {
-			return snippetOptionLabel(sn)
+func (e *editorController) selectedPublicKeyPeek() string {
+	raw := strings.TrimSpace(e.identityID.Peek())
+	if raw == "" {
+		return ""
+	}
+	for _, id := range e.app.Identities.Peek() {
+		if id.ID.String() == raw {
+			return strings.TrimSpace(id.PublicKey)
 		}
 	}
-	return noSnippetOption
+	return ""
 }
 
-func (c *controller) resolveSnippetByLabel(label string) (uuid.UUID, bool) {
-	if label == "" || label == noSnippetOption {
-		return uuid.Nil, false
-	}
-	for _, sn := range c.app.Snippets.Peek() {
-		if snippetOptionLabel(sn) == label {
-			return sn.ID, true
-		}
-	}
-	return uuid.Nil, false
+func editorSection(title string, content func()) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+		theme.CapsLabel(title, s.Color{})
+		content()
+	})
 }
 
-func labeledInput(label string, sig *ui.Signal[string], placeholder string, width float32) {
-	ui.Field(label, func() {
-		ui.TextInput(sig).Placeholder(placeholder).Style(s.Width(s.Fill))
-	}).Style(s.MinWidth(width), s.Grow(1))
+func editorRow(label string, control func()) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.MinHeight(40),
+		s.PaddingY(6),
+		s.Align(s.Center),
+		s.Gap(theme.S3),
+	).Children(func() {
+		ui.Text(label).Style(
+			theme.FBody,
+			s.TextColor(s.Palette.TextMuted),
+			s.Width(112),
+			s.Shrink(0),
+		)
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(control)
+	})
+}
+
+func editorNote(content func()) {
+	ui.Row().Style(s.Width(s.Fill), s.PaddingLeft(124), s.Align(s.Center)).Children(content)
+}
+
+func isValidPortString(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true // defaults to 22 on save
+	}
+	p, err := strconv.Atoi(trimmed)
+	return err == nil && p >= 1 && p <= 65535
 }

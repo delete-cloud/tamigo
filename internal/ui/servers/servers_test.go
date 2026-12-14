@@ -11,6 +11,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -46,11 +47,23 @@ func assertHealthy(t *testing.T, tt *ui.Tester) {
 	}
 }
 
-func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
+func mountServersWithHost(app *state.AppState) func() {
+	return func() {
+		app.SetPostFn(ui.Current().Post)
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.ZStack().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				Page(app)
+				EditorHost(app)
+			})
+		})
+	}
+}
+
+func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 	app := newTestApp(t)
 
 	// Seed one identity & one snippet so editor pickers are populated.
-	privPEM, pubAuth, err := app.GenerateEd25519Key("ops@tamio")
+	privPEM, pubAuth, err := app.GenerateEd25519Key("ops@tamigo")
 	if err != nil {
 		t.Fatalf("GenerateEd25519Key: %v", err)
 	}
@@ -72,14 +85,7 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("SaveSnippet: %v", err)
 	}
 
-	view := func() {
-		app.SetPostFn(ui.Current().Post)
-		ui.Themed(theme.Dark()).Style(theme.PageStyle).Children(func() {
-			Page(app)
-		})
-	}
-
-	tt := ui.NewTester(view, 1200, 800)
+	tt := ui.NewTester(mountServersWithHost(app), 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
@@ -88,16 +94,16 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("expected empty state message, got texts: %v", tt.Texts())
 	}
 
-	// Open Add Server editor and verify fail-fast validation rejects empty host.
-	if err := tt.Click("Add Server"); err != nil {
-		t.Fatalf("Click(Add Server): %v", err)
+	// Open New Server via ToolbarPrimary -> EditorHost dialog opens; empty address fails fast.
+	if err := tt.Click("New Server"); err != nil {
+		t.Fatalf("Click(New Server): %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Add SSH Server") {
-		t.Fatalf("editor panel did not open: %v", tt.Texts())
+	if !tt.HasText("Enter address to save") {
+		t.Fatalf("editor dialog did not open: %v", tt.Texts())
 	}
 	if err := tt.Click("Save"); err != nil {
-		t.Fatalf("Click(Save): %v", err)
+		t.Fatalf("Click(Save empty): %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("remoteAddress must not be empty") {
@@ -107,25 +113,29 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("invalid server must not be persisted, got %d", len(app.Machines.Peek()))
 	}
 
-	// Fill valid fields and save (clicking a ui.Field label focuses its input control).
-	if err := tt.Click("Label / Name"); err != nil {
-		t.Fatalf("Click(Label / Name): %v", err)
-	}
-	tt.Type("prod-tokyo-01")
-	if err := tt.Click("Host / Address"); err != nil {
-		t.Fatalf("Click(Host / Address): %v", err)
+	// Fill valid fields including Advanced SFTP folder and save.
+	if err := tt.Focus("Address"); err != nil {
+		t.Fatalf("Focus(Address): %v", err)
 	}
 	tt.Type("203.0.113.10")
-	if err := tt.Click("Group"); err != nil {
-		t.Fatalf("Click(Group): %v", err)
+	if err := tt.Focus("Server label"); err != nil {
+		t.Fatalf("Focus(Server label): %v", err)
+	}
+	tt.Type("JP prod-tokyo-01")
+	if err := tt.Focus("Server group"); err != nil {
+		t.Fatalf("Focus(Server group): %v", err)
 	}
 	tt.Type("Production")
-	if err := tt.Click("Tags (comma-separated)"); err != nil {
-		t.Fatalf("Click(Tags): %v", err)
+	if err := tt.Focus("Server tags"); err != nil {
+		t.Fatalf("Focus(Server tags): %v", err)
 	}
 	tt.Type("web, tokyo")
-	if err := tt.Click("SFTP Start Directory"); err != nil {
-		t.Fatalf("Click(SFTP Start Directory): %v", err)
+	if err := tt.Click("ADVANCED"); err != nil {
+		t.Fatalf("Click(ADVANCED): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Focus("SFTP Start Directory"); err != nil {
+		t.Fatalf("Focus(SFTP Start Directory): %v", err)
 	}
 	tt.Type("/var/www")
 	tt.Frame()
@@ -140,7 +150,7 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("Machines len = %d, want 1 (texts: %v)", len(machines), tt.Texts())
 	}
 	m := machines[0]
-	if m.Name != "prod-tokyo-01" || m.RemoteAddress != "203.0.113.10" || m.RemotePort != "22" || m.Group != "Production" {
+	if m.Name != "JP prod-tokyo-01" || m.RemoteAddress != "203.0.113.10" || m.RemotePort != "22" || m.Group != "Production" {
 		t.Fatalf("unexpected saved machine: %+v", m)
 	}
 	if m.FileTransferLoginPath() != "/var/www" {
@@ -150,14 +160,25 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("Tags = %v, want [web tokyo]", m.Tags())
 	}
 
-	// Verify desktop table row shows machine + group filter pill + endpoint.
-	for _, want := range []string{"prod-tokyo-01", "root@203.0.113.10", "Production", "web"} {
+	// Feed live metrics and verify desktop table renders flag, endpoint, tags, and live CPU/Mem/Disk %.
+	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
+		m.ID: {
+			Processor: domain.ProcessorInfo{Summary: domain.CorePercentInfo{SumUsed: 42}},
+			Memory:    domain.MemoryInfo{MemTotal: 1000, PhyUsed: 780},
+			FileSystem: domain.FileSystemInfo{
+				Mounts: []domain.FileSystemMount{{MountPoint: "/", Percent: 91}},
+			},
+		},
+	})
+	tt.Frame()
+
+	for _, want := range []string{"🇯🇵", "JP prod-tokyo-01", "root@203.0.113.10", "Production", "#web", "42%", "78%", "91%"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected desktop table to contain %q, got %v", want, tt.Texts())
 		}
 	}
 
-	// Quick launch Terminal & SFTP buttons.
+	// Quick launch Terminal, SFTP, and Monitor icon buttons.
 	if err := tt.Click("Terminal"); err != nil {
 		t.Fatalf("Click(Terminal): %v", err)
 	}
@@ -182,31 +203,53 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("unexpected SFTPRequests: %+v", sftpReqs)
 	}
 
-	// Switch to mobile compact width (390x844) and verify compact cards render cleanly.
-	tt.Resize(390, 844)
-	tt.Frame()
-	if !tt.HasText("prod-tokyo-01") || !tt.HasText("root@203.0.113.10") {
-		t.Fatalf("compact mobile layout missing server card: %v", tt.Texts())
+	if err := tt.Click("Monitor"); err != nil {
+		t.Fatalf("Click(Monitor): %v", err)
 	}
-	// Desktop table header "SERVER" must not appear in compact card layout.
-	if tt.HasExactText("ENDPOINT") {
-		t.Fatalf("desktop table header should be hidden on compact width")
+	tt.Frame()
+	if app.ActiveRoute.Peek() != state.RouteMonitor {
+		t.Fatalf("ActiveRoute = %q, want monitor", app.ActiveRoute.Peek())
 	}
 
-	// Edit existing server and verify changes persist.
-	tt.Resize(1200, 800)
+	// Switch to mobile compact width (390x844) and verify compact list hides desktop table header.
+	tt.Resize(390, 844)
+	tt.Frame()
+	if !tt.HasText("JP prod-tokyo-01") || !tt.HasText("root@203.0.113.10") {
+		t.Fatalf("compact mobile layout missing server row: %v", tt.Texts())
+	}
+	if tt.HasExactText("ADDRESS") {
+		t.Fatalf("desktop table header ADDRESS should be hidden on compact width")
+	}
+
+	// Back to desktop, open Edit via EditorHost, verify dirty-close guard, then save ProxyCommand.
+	tt.Resize(1280, 820)
 	tt.Frame()
 	if err := tt.Click("Edit"); err != nil {
 		t.Fatalf("Click(Edit): %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Edit SSH Server") {
-		t.Fatalf("Edit panel did not open: %v", tt.Texts())
+	if !tt.HasText("Edit Server") {
+		t.Fatalf("Edit Server dialog did not open: %v", tt.Texts())
 	}
-	if err := tt.Click("ProxyCommand"); err != nil {
-		t.Fatalf("Click(ProxyCommand): %v", err)
+	if err := tt.Focus("ProxyCommand"); err != nil {
+		t.Fatalf("Focus(ProxyCommand): %v", err)
 	}
 	tt.Type("cloudflared access ssh --hostname %h")
+	tt.Frame()
+
+	// Closing with unsaved edits prompts for discard confirmation.
+	if err := tt.Click("Close"); err != nil {
+		t.Fatalf("Click(Close dirty): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Discard unsaved changes?") {
+		t.Fatalf("expected discard confirmation banner, got: %v", tt.Texts())
+	}
+	if err := tt.Click("Keep Editing"); err != nil {
+		t.Fatalf("Click(Keep Editing): %v", err)
+	}
+	tt.Frame()
+
 	if err := tt.Click("Save"); err != nil {
 		t.Fatalf("Click(Save edit): %v", err)
 	}
@@ -228,10 +271,68 @@ func TestServersPageCRUDValidationLaunchAndResponsive(t *testing.T) {
 	assertHealthy(t, tt)
 }
 
+func TestServersEditorWriteOnlyPasswordNeverLeaks(t *testing.T) {
+	app := newTestApp(t)
+	tt := ui.NewTester(mountServersWithHost(app), 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	const secretPassword = "server-private-secret-991122"
+
+	OpenEditor(app, nil)
+	tt.Frame()
+
+	if err := tt.Focus("Address"); err != nil {
+		t.Fatalf("Focus(Address): %v", err)
+	}
+	tt.Type("198.51.100.42")
+	if err := tt.Focus("Server label"); err != nil {
+		t.Fatalf("Focus(Server label): %v", err)
+	}
+	tt.Type("pw-box")
+	if err := tt.Click("Password"); err != nil {
+		t.Fatalf("Click(Password segment): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Focus("Server password"); err != nil {
+		t.Fatalf("Focus(Server password): %v", err)
+	}
+	tt.Type(secretPassword)
+	if err := tt.Click("Save"); err != nil {
+		t.Fatalf("Click(Save): %v", err)
+	}
+	tt.Frame()
+
+	machines := app.Machines.Peek()
+	if len(machines) != 1 {
+		t.Fatalf("expected 1 machine, got %d", len(machines))
+	}
+	id, ok, err := machines[0].AssociatedIdentityID()
+	if err != nil || !ok {
+		t.Fatalf("expected private identity attached, got ok=%v err=%v", ok, err)
+	}
+	stored, err := app.Vault().Identity(id)
+	if err != nil || !stored.IsPrivate() || stored.Password != secretPassword {
+		t.Fatalf("vault did not persist private password identity properly: err=%v private=%v", err, stored.IsPrivate())
+	}
+
+	// Re-open Edit Server and verify secret password NEVER leaks into rendered UI text.
+	OpenEditor(app, &machines[0].ID)
+	tt.Frame()
+	if !tt.HasText("Password stored (leave blank to keep)") {
+		t.Fatalf("expected stored-password indicator, got: %v", tt.Texts())
+	}
+	joined := strings.Join(tt.Texts(), "\n")
+	if strings.Contains(joined, secretPassword) {
+		t.Fatalf("server editor leaked private password into UI tree!")
+	}
+
+	assertHealthy(t, tt)
+}
+
 func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 	app := newTestApp(t)
 
-	// Seed two machines in distinct groups.
 	m1 := domain.Machine{ID: uuid.New(), Name: "api-prod", RemoteAddress: "10.0.1.10", RemotePort: "22", Group: "Prod"}
 	m2 := domain.Machine{ID: uuid.New(), Name: "db-staging", RemoteAddress: "10.0.2.20", RemotePort: "2222", Group: "Staging"}
 	if err := app.SaveMachine(m1); err != nil {
@@ -241,13 +342,7 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("SaveMachine(m2): %v", err)
 	}
 
-	view := func() {
-		app.SetPostFn(ui.Current().Post)
-		ui.Themed(theme.Dark()).Style(theme.PageStyle).Children(func() {
-			Page(app)
-		})
-	}
-	tt := ui.NewTester(view, 1200, 800)
+	tt := ui.NewTester(mountServersWithHost(app), 1280, 820)
 	defer tt.Close()
 	tt.Frame()
 
@@ -279,13 +374,15 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("search filter failed; texts=%v", tt.Texts())
 	}
 
-	// Open ~/.ssh/config import panel and import pasted hosts (ignoring wildcard Host *).
+	// Open ~/.ssh/config import sheet and verify preview checklist & import.
 	if err := tt.Click("Import SSH Config"); err != nil {
 		t.Fatalf("Click(Import SSH Config): %v", err)
 	}
 	tt.Frame()
+	if !tt.HasText("Import from SSH Config") {
+		t.Fatalf("import sheet did not open; texts=%v", tt.Texts())
+	}
 
-	// Empty preview fails fast with a clear message.
 	if err := tt.Click("Preview Hosts"); err != nil {
 		t.Fatalf("Click(Preview Hosts empty): %v", err)
 	}
@@ -294,7 +391,6 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("expected empty ssh config error, got: %v", tt.Texts())
 	}
 
-	// Paste OpenSSH config text and preview.
 	if err := tt.Focus("SSH Config"); err != nil {
 		t.Fatalf("Focus(SSH Config): %v", err)
 	}
@@ -305,7 +401,7 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("Click(Preview Hosts): %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Parsed 2 host(s)") || !tt.HasText("edge-lon") || !tt.HasText("bastion-nyc") {
+	if !tt.HasText("Parsed 2 host(s) · 2 selected") || !tt.HasText("edge-lon") || !tt.HasText("bastion-nyc") {
 		t.Fatalf("expected 2 parsed hosts in preview, got: %v", tt.Texts())
 	}
 
