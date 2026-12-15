@@ -100,7 +100,6 @@ type AppState struct {
 
 	syncMu          sync.Mutex
 	syncRunMu       sync.Mutex
-	backupCredMu    sync.Mutex
 	activeProfileID *uuid.UUID
 	syncEngines     map[uuid.UUID]*syncengine.Engine
 
@@ -613,20 +612,10 @@ func (s *AppState) recordSuccessfulConnection(machineID uuid.UUID, client *tssh.
 	}
 }
 
-// recordMachineConnectionInVault persists connection telemetry for machineID.
-// TODO(fix2-integrator): swap body to s.vault.RecordMachineConnection(machineID, when, banner)
-// once fix2/sync-store lands so telemetry updates atomically without bumping SyncGeneration
-// or resurrecting deleted machines.
+// recordMachineConnectionInVault atomically persists connection telemetry for
+// machineID without bumping SyncGeneration or resurrecting deleted machines.
 func (s *AppState) recordMachineConnectionInVault(machineID uuid.UUID, when time.Time, banner string) error {
-	m, err := s.vault.Machine(machineID)
-	if err != nil {
-		return err
-	}
-	m.LastConnection = when
-	if banner != "" {
-		m.LastBanner = banner
-	}
-	return s.vault.UpsertMachine(m)
+	return s.vault.RecordMachineConnection(machineID, when, banner)
 }
 
 // OpenSFTPClient opens an owned SFTP session for machineID whose Close() also
@@ -636,7 +625,7 @@ func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sf
 	if err != nil {
 		return nil, err
 	}
-	return sftp.NewClientOwned(sshClient)
+	return sftp.NewClientOwnedContext(ctx, sshClient)
 }
 
 // RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.

@@ -1070,3 +1070,281 @@ func TestImportLegacyV2SerializedWithSyncAndAppliesPreferencesAtomically(t *test
 		t.Fatalf("TerminalFontSize = %d, want 17 from legacy v2 import", got)
 	}
 }
+
+type hookObjectStore struct {
+	backup.ObjectStore
+	onList  func(prefix string)
+	onWrite func(path string)
+}
+
+func (h *hookObjectStore) List(ctx context.Context, prefix string) ([]backup.ObjectMeta, error) {
+	if h.onList != nil {
+		h.onList(prefix)
+	}
+	return h.ObjectStore.List(ctx, prefix)
+}
+
+func (h *hookObjectStore) Write(ctx context.Context, objectPath string, data []byte) error {
+	err := h.ObjectStore.Write(ctx, objectPath, data)
+	if err == nil && h.onWrite != nil {
+		h.onWrite(objectPath)
+	}
+	return err
+}
+
+func (h *hookObjectStore) Close() error { return nil }
+
+func TestC2TriggerSyncConcurrentEditSameNewMachineUUIDNeverClobbered(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		editOnFetch bool
+		editedName  string
+	}{
+		{name: "edit_during_fetch_aborted_by_BeforePublish", editOnFetch: true, editedName: "prod-v2-during-fetch"},
+		{name: "edit_during_publish_preserved_by_PriorPublishedState", editOnFetch: false, editedName: "prod-v2-during-publish"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedMem := backup.NewMemStore()
+			var (
+				st          *AppState
+				machineID   = uuid.New()
+				editOnce    sync.Once
+				writeCounts int
+				mu          sync.Mutex
+			)
+
+			openHooked := func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+				return &hookObjectStore{
+					ObjectStore: nonClosingStore{sharedMem},
+					onList: func(prefix string) {
+						if !tc.editOnFetch || !strings.HasSuffix(prefix, "heads/") {
+							return
+						}
+						editOnce.Do(func() {
+							m, ok := st.MachineByID(machineID)
+							if !ok {
+								return
+							}
+							m.Name = tc.editedName
+							_ = st.SaveMachine(m)
+						})
+					},
+					onWrite: func(objectPath string) {
+						if strings.Contains(objectPath, "heads/") {
+							mu.Lock()
+							writeCounts++
+							mu.Unlock()
+							if !tc.editOnFetch {
+								editOnce.Do(func() {
+									m, ok := st.MachineByID(machineID)
+									if !ok {
+										return
+									}
+									m.Name = tc.editedName
+									_ = st.SaveMachine(m)
+								})
+							}
+						}
+					},
+				}, nil
+			}
+
+			st = newTestAppState(t, openHooked)
+			prof := domain.BackupProfile{ID: uuid.New(), Name: "S3", Scheme: "s3", Bucket: "b", Endpoint: "https://s3.example.com", Region: "auto", AccessKeyID: "ak"}
+			sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+			if err := st.SaveBackupProfile(prof, sec); err != nil {
+				t.Fatalf("SaveBackupProfile: %v", err)
+			}
+			const pass = "sync-c2-live-passphrase-123"
+			if err := st.SetSyncPassphrase(pass); err != nil {
+				t.Fatalf("SetSyncPassphrase: %v", err)
+			}
+
+			// Brand-new machine UUID with NO prior SyncStamp in VaultStore.
+			if err := st.SaveMachine(domain.Machine{
+				ID:            machineID,
+				Name:          "prod-v1-initial",
+				RemoteAddress: "10.0.0.99",
+				RemotePort:    "22",
+			}); err != nil {
+				t.Fatalf("SaveMachine: %v", err)
+			}
+
+			if _, err := st.TriggerSync(context.Background()); err != nil {
+				t.Fatalf("TriggerSync: %v", err)
+			}
+
+			gotLocal, ok := st.MachineByID(machineID)
+			if !ok {
+				t.Fatal("machine missing locally after TriggerSync")
+			}
+			if gotLocal.Name != tc.editedName {
+				t.Fatalf("local machine Name = %q, want %q (concurrent edit was clobbered!)", gotLocal.Name, tc.editedName)
+			}
+
+			if tc.editOnFetch {
+				mu.Lock()
+				wc := writeCounts
+				mu.Unlock()
+				if wc != 1 {
+					t.Fatalf("expected BeforePublish to prevent stale head publish (want 1 head write, got %d)", wc)
+				}
+			}
+
+			// Verify a second device syncing from the same remote store also converges to the edited name.
+			devB := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+				return nonClosingStore{sharedMem}, nil
+			})
+			if err := devB.SaveBackupProfile(prof, sec); err != nil {
+				t.Fatalf("devB SaveBackupProfile: %v", err)
+			}
+			if err := devB.SetSyncPassphrase(pass); err != nil {
+				t.Fatalf("devB SetSyncPassphrase: %v", err)
+			}
+			if _, err := devB.TriggerSync(context.Background()); err != nil {
+				t.Fatalf("devB TriggerSync: %v", err)
+			}
+			gotRemote, ok := devB.MachineByID(machineID)
+			if !ok {
+				t.Fatal("machine missing on devB after sync")
+			}
+			if gotRemote.Name != tc.editedName {
+				t.Fatalf("remote machine Name on devB = %q, want %q", gotRemote.Name, tc.editedName)
+			}
+		})
+	}
+}
+
+func TestH1H2RecordMachineConnectionAtomicAndDoesNotBumpSyncGeneration(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	var (
+		st          *AppState
+		machineID   = uuid.New()
+		listCalls   int
+		recordOnce  sync.Once
+		telemetryTS = time.Now().UTC().Truncate(time.Second)
+	)
+
+	st = newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return &hookObjectStore{
+			ObjectStore: nonClosingStore{sharedMem},
+			onList: func(prefix string) {
+				if strings.HasSuffix(prefix, "heads/") {
+					listCalls++
+					recordOnce.Do(func() {
+						if err := st.recordMachineConnectionInVault(machineID, telemetryTS, "SSH-2.0-OpenSSH_9.9"); err != nil {
+							t.Errorf("recordMachineConnectionInVault during sync: %v", err)
+						}
+					})
+				}
+			},
+		}, nil
+	})
+
+	prof := domain.BackupProfile{ID: uuid.New(), Name: "S3", Scheme: "s3", Bucket: "b", Endpoint: "https://s3.example.com", Region: "auto", AccessKeyID: "ak"}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	if err := st.SetSyncPassphrase("sync-h1h2-passphrase-123"); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+	if err := st.SaveMachine(domain.Machine{
+		ID:            machineID,
+		Name:          "edge-telemetry",
+		RemoteAddress: "10.20.30.40",
+		RemotePort:    "22",
+	}); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+
+	syncGenBefore := st.vault.SyncGeneration()
+	if _, err := st.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync: %v", err)
+	}
+	if listCalls != 2 {
+		// 1 for loadVerifiedHeads + 1 for RunGC (ZERO CAS retries!)
+		t.Fatalf("expected 2 heads/ list calls (1 sync + 1 GC, zero retries), got %d", listCalls)
+	}
+	if got, ok := st.MachineByID(machineID); !ok || !got.LastConnection.Equal(telemetryTS) || got.LastBanner != "SSH-2.0-OpenSSH_9.9" {
+		t.Fatalf("telemetry lost during sync: ok=%v lastConn=%v banner=%q", ok, got.LastConnection, got.LastBanner)
+	}
+
+	syncGenAfterSync := st.vault.SyncGeneration()
+	if syncGenAfterSync <= syncGenBefore {
+		t.Fatalf("expected SyncGeneration to advance on sync commit: before=%d after=%d", syncGenBefore, syncGenAfterSync)
+	}
+	if err := st.recordMachineConnectionInVault(machineID, telemetryTS.Add(time.Minute), "SSH-2.0-OpenSSH_10.0"); err != nil {
+		t.Fatalf("recordMachineConnectionInVault: %v", err)
+	}
+	if st.vault.SyncGeneration() != syncGenAfterSync {
+		t.Fatalf("RecordMachineConnection bumped SyncGeneration from %d to %d", syncGenAfterSync, st.vault.SyncGeneration())
+	}
+
+	// Deleting the machine and recording telemetry afterward must NEVER resurrect it.
+	if err := st.DeleteMachine(machineID); err != nil {
+		t.Fatalf("DeleteMachine: %v", err)
+	}
+	if err := st.recordMachineConnectionInVault(machineID, telemetryTS.Add(2*time.Minute), "SSH-2.0-Ghost"); err != nil {
+		t.Fatalf("recordMachineConnectionInVault on deleted machine returned error: %v", err)
+	}
+	if _, ok := st.MachineByID(machineID); ok {
+		t.Fatal("deleted machine was resurrected by RecordMachineConnection")
+	}
+}
+
+func TestH4BackupProfileAndSecretVersionBoundAtomically(t *testing.T) {
+	st := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{backup.NewMemStore()}, nil
+	})
+	if err := st.SetSyncPassphrase("sync-h4-passphrase-123"); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	prof := domain.BackupProfile{
+		ID:          uuid.New(),
+		Name:        "Primary R2",
+		Scheme:      "s3",
+		Bucket:      "bucket-a",
+		Endpoint:    "https://r2-a.example.com",
+		Region:      "auto",
+		AccessKeyID: "ak-a",
+	}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk-a"}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile v1: %v", err)
+	}
+
+	gotProf, gotSec, ok, err := st.activeBackupProfileWithSecret()
+	if err != nil || !ok {
+		t.Fatalf("activeBackupProfileWithSecret v1: ok=%v err=%v", ok, err)
+	}
+	if gotProf.CredentialVersion == 0 || gotProf.CredentialVersion != gotSec.CredentialVersion {
+		t.Fatalf("expected matching non-zero CredentialVersion, got prof=%d sec=%d", gotProf.CredentialVersion, gotSec.CredentialVersion)
+	}
+	v1 := gotProf.CredentialVersion
+
+	// Update endpoint + secret atomically: CredentialVersion must advance identically.
+	prof.Endpoint = "https://r2-b.example.com"
+	sec.SecretAccessKey = "sk-b"
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile v2: %v", err)
+	}
+	gotProf2, gotSec2, err := st.BackupProfileWithSecret(prof.ID)
+	if err != nil {
+		t.Fatalf("BackupProfileWithSecret v2: %v", err)
+	}
+	if gotProf2.CredentialVersion != v1+1 || gotSec2.CredentialVersion != v1+1 {
+		t.Fatalf("expected CredentialVersion=%d on both, got prof=%d sec=%d", v1+1, gotProf2.CredentialVersion, gotSec2.CredentialVersion)
+	}
+
+	// Simulate mismatched stored version: TriggerSync must fail fast instead of pairing mismatched credentials.
+	mismatchSec := gotSec2
+	mismatchSec.CredentialVersion = v1
+	if err := st.vault.SetBackupSecret(mismatchSec); err != nil {
+		t.Fatalf("SetBackupSecret mismatch: %v", err)
+	}
+	if _, err := st.TriggerSync(context.Background()); err == nil {
+		t.Fatal("expected TriggerSync to fail on BackupProfile/BackupSecret CredentialVersion mismatch")
+	}
+}
