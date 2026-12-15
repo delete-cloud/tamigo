@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -542,8 +543,11 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAppState A1: %v", err)
 	}
-	if err := stA1.SetMCPEnabled(false); err != nil {
-		t.Fatalf("SetMCPEnabled: %v", err)
+	if stA1.MCPEnabled() {
+		t.Fatal("MCPEnabled should default to false (opt-in) on fresh vault")
+	}
+	if err := stA1.SetMCPEnabled(true); err != nil {
+		t.Fatalf("SetMCPEnabled(true): %v", err)
 	}
 	if err := stA1.SetBiometricLockEnabled(true); err != nil {
 		t.Fatalf("SetBiometricLockEnabled: %v", err)
@@ -581,8 +585,14 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 		t.Fatalf("NewAppState A2: %v", err)
 	}
 	defer stA2.Close()
+	if !stA2.MCPEnabled() {
+		t.Fatal("MCPEnabled=true did not persist across restart")
+	}
+	if err := stA2.SetMCPEnabled(false); err != nil {
+		t.Fatalf("SetMCPEnabled(false): %v", err)
+	}
 	if stA2.MCPEnabled() {
-		t.Fatal("MCPEnabled=false did not persist across restart")
+		t.Fatal("MCPEnabled should be false after disabling")
 	}
 	if !stA2.BiometricLockEnabled() {
 		t.Fatal("BiometricLockEnabled=true did not persist across restart")
@@ -592,7 +602,7 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 		t.Fatalf("ActiveProfileID = %v, want %s", activeID, prof.ID)
 	}
 
-	// Device B syncs: receives synced Preferences (zh-CN, fontSize 16, showHidden), NOT device-local biometric flag.
+	// Device B syncs: receives synced Preferences (zh-CN, fontSize 16, showHidden), NOT device-local flags.
 	devB := newTestAppState(t, openFn)
 	if err := devB.SaveBackupProfile(prof, sec); err != nil {
 		t.Fatalf("SaveBackupProfile B: %v", err)
@@ -612,5 +622,100 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 	}
 	if devB.BiometricLockEnabled() {
 		t.Fatal("device-local BiometricLock must not leak across devices via sync")
+	}
+	if devB.MCPEnabled() {
+		t.Fatal("device-local MCPEnabled must not leak across devices via sync")
+	}
+}
+
+type hookListStore struct {
+	backup.ObjectStore
+	once   sync.Once
+	onList func()
+}
+
+func (h *hookListStore) List(ctx context.Context, prefix string) ([]backup.ObjectMeta, error) {
+	if h.onList != nil {
+		h.once.Do(h.onList)
+	}
+	return h.ObjectStore.List(ctx, prefix)
+}
+
+func TestTriggerSyncCASRetriesOnConcurrentLocalMutation(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	prof := domain.BackupProfile{ID: uuid.New(), Name: "CAS", Scheme: "s3", Bucket: "b", Endpoint: "https://s3.example.com", Region: "auto", AccessKeyID: "ak"}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+
+	// Seed a remote machine from Device B.
+	devB := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{sharedMem}, nil
+	})
+	remoteMachine := domain.Machine{ID: uuid.New(), Name: "Remote-B", RemoteAddress: "10.0.0.2", RemotePort: "22"}
+	if err := devB.SaveMachine(remoteMachine); err != nil {
+		t.Fatalf("SaveMachine B: %v", err)
+	}
+	if err := devB.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile B: %v", err)
+	}
+	if err := devB.SetSyncPassphrase("cas-sync-passphrase-123"); err != nil {
+		t.Fatalf("SetSyncPassphrase B: %v", err)
+	}
+	if _, err := devB.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync B: %v", err)
+	}
+
+	// Device A triggers sync while a concurrent local mutation lands mid-sync (during List).
+	var devA *AppState
+	localConcurrent := domain.Machine{ID: uuid.New(), Name: "Local-Concurrent", RemoteAddress: "10.0.0.9", RemotePort: "22"}
+	devA = newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return &hookListStore{
+			ObjectStore: nonClosingStore{sharedMem},
+			onList: func() {
+				_ = devA.SaveMachine(localConcurrent)
+			},
+		}, nil
+	})
+	if err := devA.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile A: %v", err)
+	}
+	if err := devA.SetSyncPassphrase("cas-sync-passphrase-123"); err != nil {
+		t.Fatalf("SetSyncPassphrase A: %v", err)
+	}
+	if _, err := devA.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync A (with CAS retry): %v", err)
+	}
+
+	if _, ok := devA.MachineByID(remoteMachine.ID); !ok {
+		t.Fatal("remote machine missing after CAS retry sync")
+	}
+	if _, ok := devA.MachineByID(localConcurrent.ID); !ok {
+		t.Fatal("concurrent local machine was clobbered during sync")
+	}
+}
+
+func TestDefaultOpenStoreScrubsInlineSFTPPEMFromErrors(t *testing.T) {
+	privPEM, _, err := tssh.GenerateEd25519Key("test@sftp")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	prof := domain.BackupProfile{
+		ID:       uuid.New(),
+		Name:     "Bad SFTP",
+		Scheme:   "sftp",
+		Host:     "127.0.0.1",
+		Port:     1,
+		Username: "ops",
+	}
+	sec := domain.BackupSecret{
+		ProfileID:  prof.ID,
+		PrivateKey: privPEM,
+		Password:   "both-not-allowed",
+	}
+	_, openErr := DefaultOpenStore(prof, sec)
+	if openErr == nil {
+		t.Fatal("expected error for invalid SFTP profile with both key and password")
+	}
+	if strings.Contains(openErr.Error(), "BEGIN OPENSSH PRIVATE KEY") || strings.Contains(openErr.Error(), "both-not-allowed") {
+		t.Fatalf("DefaultOpenStore leaked secret into error: %v", openErr)
 	}
 }

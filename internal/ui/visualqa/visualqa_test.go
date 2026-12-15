@@ -510,8 +510,45 @@ func TestVisualQAIntegratedDesktopAndMobile(t *testing.T) {
 		assertReactiveClean(t, "mobile-end-"+modeName, tt)
 	}
 
+	runZHCN := func() {
+		st, jpID, _ := newRichDemoState(t)
+		if err := st.SetLocale(i18n.LocaleZHCN); err != nil {
+			t.Fatalf("SetLocale(zh-CN): %v", err)
+		}
+		ttDesktop := ui.NewTesterWith(func() {
+			ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				app.Shell(st, pages)
+			})
+		}, 1280, 820, ui.TesterOptions{Dark: true})
+		defer ttDesktop.Close()
+		ttDesktop.SetScale(2)
+		ttDesktop.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 34, ControlsLeft: 20})
+
+		jpCopy := jpID
+		st.SelectMachine(&jpCopy)
+		ttDesktop.Frame()
+		ttDesktop.Advance(350 * time.Millisecond)
+		ttDesktop.Frame()
+		assertBrandingAndSecurity(t, "desktop-home-zhcn", ttDesktop.Texts())
+		assertReactiveClean(t, "desktop-home-zhcn", ttDesktop)
+		savePNG(t, ttDesktop, outDir, "desktop-home-zhcn.png")
+
+		ttMobile := ui.NewTesterWith(func() {
+			ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				app.Shell(st, pages)
+			})
+		}, 390, 844, ui.TesterOptions{Dark: false})
+		defer ttMobile.Close()
+		ttMobile.SetScale(2)
+		ttMobile.Frame()
+		assertBrandingAndSecurity(t, "mobile-home-zhcn", ttMobile.Texts())
+		assertReactiveClean(t, "mobile-home-zhcn", ttMobile)
+		savePNG(t, ttMobile, outDir, "mobile-home-zhcn.png")
+	}
+
 	runDesktop("light", false)
 	runDesktop("dark", true)
 	runMobile("light", false)
 	runMobile("dark", true)
+	runZHCN()
 }

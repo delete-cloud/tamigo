@@ -19,19 +19,32 @@ import (
 // DefaultOpenStore opens an Apache OpenDAL ObjectStore via internal/opendalnative.
 // When the native OpenDAL library is unavailable on a dev host AND scheme is "fs",
 // it explicitly uses backup.NewLocalFSStore; all remote schemes fail fast.
+// Inline SFTP PEM keys are materialized to a 0600 temp file cleaned up on Close().
 func DefaultOpenStore(profile domain.BackupProfile, secret domain.BackupSecret) (backup.ObjectStore, error) {
 	scheme, opts, err := backup.BuildOperatorConfig(profile, secret)
 	if err != nil {
-		return nil, err
+		return nil, backup.ScrubError(err, secret)
+	}
+	var cleanup func()
+	if scheme == string(backup.SchemeSFTP) && backup.IsInlinePrivateKey(secret.PrivateKey) {
+		keyPath, cleanFn, kErr := backup.MaterializeTempKeyFile(secret.PrivateKey)
+		if kErr != nil {
+			return nil, backup.ScrubError(kErr, secret)
+		}
+		opts["key"] = keyPath
+		cleanup = cleanFn
 	}
 	st, err := opendalnative.Open(scheme, opts)
 	if err == nil {
-		return st, nil
+		return backup.WrapStoreCleanup(st, cleanup), nil
+	}
+	if cleanup != nil {
+		cleanup()
 	}
 	if errors.Is(err, opendalnative.ErrUnavailable) && scheme == string(backup.SchemeFS) {
 		return backup.NewLocalFSStore(opts["root"])
 	}
-	return nil, err
+	return nil, backup.ScrubError(err, secret)
 }
 
 // SaveBackupProfile persists a non-secret BackupProfile and its BackupSecret
@@ -64,7 +77,7 @@ func (s *AppState) SaveBackupProfile(profile domain.BackupProfile, secret domain
 	}
 	activeID := copyUUIDPtr(s.activeProfileID)
 	s.syncMu.Unlock()
-	_ = saveLocalUUIDPref(s.vault, localPrefActiveBackupProfileID, activeID)
+	_ = s.persistActiveBackupProfileID(activeID)
 
 	profiles := s.vault.BackupProfiles()
 	s.post(func() {
@@ -99,7 +112,7 @@ func (s *AppState) DeleteBackupProfile(id uuid.UUID) error {
 	}
 	activeID := copyUUIDPtr(s.activeProfileID)
 	s.syncMu.Unlock()
-	_ = saveLocalUUIDPref(s.vault, localPrefActiveBackupProfileID, activeID)
+	_ = s.persistActiveBackupProfileID(activeID)
 
 	s.post(func() {
 		s.BackupProfiles.Set(profiles)
@@ -122,7 +135,7 @@ func (s *AppState) SetActiveBackupProfile(id uuid.UUID) error {
 	cp := id
 	s.activeProfileID = &cp
 	s.syncMu.Unlock()
-	if err := saveLocalUUIDPref(s.vault, localPrefActiveBackupProfileID, &cp); err != nil {
+	if err := s.persistActiveBackupProfileID(&cp); err != nil {
 		return err
 	}
 
@@ -267,8 +280,9 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		return syncengine.SyncResult{}, err
 	}
 
+	const maxSyncCASAttempts = 3
 	var res syncengine.SyncResult
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < maxSyncCASAttempts; attempt++ {
 		genBefore := s.vault.Generation()
 		local := s.localSnapshot()
 		syncState := s.vault.SyncState()
@@ -288,21 +302,19 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 			return syncengine.SyncResult{}, fmt.Errorf("%w: %s", err, msg)
 		}
 
-		// If a concurrent local edit mutated the vault while remote I/O was in flight,
-		// retry once against the fresh local snapshot before committing the sync batch.
-		if s.vault.Generation() != genBefore && attempt == 0 {
+		applyErr := s.applySyncResultCAS(genBefore, res)
+		if applyErr == nil {
+			now := time.Now().UTC()
+			s.setSyncStatus(domain.BackupStatusSynced, &profile.ID, "", res.SnapshotID, &now)
+			return res, nil
+		}
+		if errors.Is(applyErr, store.ErrVaultGenerationMismatch) && attempt+1 < maxSyncCASAttempts {
 			continue
 		}
-		break
+		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, applyErr.Error(), "", nil)
+		return syncengine.SyncResult{}, applyErr
 	}
 
-	if err := s.applySyncResult(res); err != nil {
-		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, err.Error(), "", nil)
-		return syncengine.SyncResult{}, err
-	}
-
-	now := time.Now().UTC()
-	s.setSyncStatus(domain.BackupStatusSynced, &profile.ID, "", res.SnapshotID, &now)
 	return res, nil
 }
 
@@ -344,9 +356,56 @@ func (s *AppState) localSnapshot() syncengine.LocalSnapshot {
 		Snippets:     s.vault.Snippets(),
 		PortForwards: s.vault.PortForwards(),
 		KnownHosts:   s.vault.KnownHosts(),
-		Preferences:  filterSyncedPreferenceItems(s.vault.PreferenceItems()),
+		Preferences:  s.vault.PreferenceItems(),
 		Activity:     s.vault.Activity(),
 	}
+}
+
+func (s *AppState) persistActiveBackupProfileID(id *uuid.UUID) error {
+	prefs := s.vault.Preferences()
+	if id != nil && *id != uuid.Nil {
+		prefs.ActiveBackupProfileID = id.String()
+	} else {
+		prefs.ActiveBackupProfileID = ""
+	}
+	if err := s.vault.SetPreferences(prefs); err != nil {
+		return err
+	}
+	s.post(func() { s.Preferences.Set(prefs) })
+	return nil
+}
+
+func (s *AppState) applySyncResultCAS(expectedGen uint64, res syncengine.SyncResult) error {
+	batch := store.SyncApplyBatch{
+		Machines:        res.Changes.Machines,
+		Identities:      res.Changes.Identities,
+		Snippets:        res.Changes.Snippets,
+		PortForwards:    res.Changes.PortForwards,
+		KnownHosts:      res.Changes.KnownHosts,
+		PreferenceItems: res.Changes.Preferences,
+		Activity:        res.Changes.Activity,
+		NextSyncState:   res.NextState,
+	}
+	var prevPrefs, nextPrefs domain.Preferences
+	var prefsChanged bool
+	err := s.vault.ApplySyncBatchCAS(expectedGen, func(d *store.VaultData) {
+		prevPrefs = d.Preferences
+		store.ApplyBatchToVaultData(d, batch)
+		if len(res.Changes.Preferences) > 0 {
+			merged, changed := applySyncItemsToPreferences(d.Preferences, d.PreferenceItems)
+			if changed {
+				d.Preferences = merged
+				nextPrefs = merged
+				prefsChanged = true
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	s.finalizeAppliedPreferences(prevPrefs, nextPrefs, prefsChanged)
+	s.reloadAllSignals()
+	return nil
 }
 
 func (s *AppState) applySyncResult(res syncengine.SyncResult) error {
@@ -360,28 +419,39 @@ func (s *AppState) applySyncResult(res syncengine.SyncResult) error {
 		Activity:        res.Changes.Activity,
 		NextSyncState:   res.NextState,
 	}
+	prevPrefs := s.vault.Preferences()
 	if err := s.vault.ApplySyncBatch(batch); err != nil {
 		return err
 	}
+	var nextPrefs domain.Preferences
+	var prefsChanged bool
 	if len(res.Changes.Preferences) > 0 {
-		prevPrefs := s.vault.Preferences()
 		merged, changed := applySyncItemsToPreferences(prevPrefs, s.vault.PreferenceItems())
 		if changed {
 			if err := s.vault.SetPreferences(merged); err != nil {
 				return err
 			}
-			if loc, err := i18n.ParseLocale(merged.Locale); err == nil {
-				if err := s.catalog.SetLocale(loc); err == nil {
-					s.post(func() { s.Locale.Set(loc) })
-				}
-			}
-			if prevPrefs.LiveMonitorEnabled != merged.LiveMonitorEnabled || prevPrefs.MonitorIntervalSeconds != merged.MonitorIntervalSeconds {
-				s.ReconfigureLiveMonitor()
-			}
+			nextPrefs = merged
+			prefsChanged = true
 		}
 	}
+	s.finalizeAppliedPreferences(prevPrefs, nextPrefs, prefsChanged)
 	s.reloadAllSignals()
 	return nil
+}
+
+func (s *AppState) finalizeAppliedPreferences(prevPrefs, nextPrefs domain.Preferences, prefsChanged bool) {
+	if !prefsChanged {
+		return
+	}
+	if loc, err := i18n.ParseLocale(nextPrefs.Locale); err == nil {
+		if err := s.catalog.SetLocale(loc); err == nil {
+			s.post(func() { s.Locale.Set(loc) })
+		}
+	}
+	if prevPrefs.LiveMonitorEnabled != nextPrefs.LiveMonitorEnabled || prevPrefs.MonitorIntervalSeconds != nextPrefs.MonitorIntervalSeconds {
+		s.ReconfigureLiveMonitor()
+	}
 }
 
 func (s *AppState) setSyncStatus(

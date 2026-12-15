@@ -80,7 +80,8 @@ type identitiesController struct {
 	keygenHasKey     *ui.Signal[bool]
 	keygenErr        *ui.Signal[string]
 	// keygenPrivatePEM stays completely outside the UI tree so PEM material is NEVER rendered.
-	keygenPrivatePEM string
+	keygenPrivatePEM        string
+	keygenAppliedPassphrase string
 }
 
 func newIdentitiesController(app *state.AppState) *identitiesController {
@@ -307,6 +308,7 @@ func (c *identitiesController) openKeygen() {
 	c.keygenPublicKey.Set("")
 	c.keygenHasKey.Set(false)
 	c.keygenPrivatePEM = ""
+	c.keygenAppliedPassphrase = ""
 	c.keygenErr.Set("")
 	c.keygenOpen.Set(true)
 	c.runKeygen()
@@ -320,13 +322,15 @@ func (c *identitiesController) runKeygen() {
 	if comment == "" {
 		comment = "tamigo"
 	}
-	privPEM, pubAuth, err := c.app.GenerateEd25519Key(comment)
+	passphrase := c.keygenPassphrase.Peek()
+	privPEM, pubAuth, err := c.app.GenerateEd25519KeyWithPassphrase(comment, passphrase)
 	if err != nil {
 		c.keygenErr.Set("Ed25519 keygen failed: " + err.Error())
 		return
 	}
 	// Private key stays strictly outside the UI tree.
 	c.keygenPrivatePEM = privPEM
+	c.keygenAppliedPassphrase = passphrase
 	c.keygenPublicKey.Set(strings.TrimSpace(pubAuth))
 	c.keygenHasKey.Set(true)
 	c.keygenErr.Set("")
@@ -377,19 +381,39 @@ func (c *identitiesController) loadKeyFileInto(
 	}()
 }
 
+func reEncryptPEMWithPassphrase(rawPEM, oldPassphrase, comment, newPassphrase string) (string, error) {
+	if oldPassphrase == newPassphrase && newPassphrase != "" {
+		return rawPEM, nil
+	}
+	var (
+		rawKey any
+		err    error
+	)
+	if oldPassphrase != "" {
+		rawKey, err = xssh.ParseRawPrivateKeyWithPassphrase([]byte(rawPEM), []byte(oldPassphrase))
+	} else {
+		rawKey, err = xssh.ParseRawPrivateKey([]byte(rawPEM))
+	}
+	if err != nil {
+		return "", fmt.Errorf("parse generated key: %w", err)
+	}
+	var block *pem.Block
+	if newPassphrase != "" {
+		block, err = xssh.MarshalPrivateKeyWithPassphrase(rawKey, comment, []byte(newPassphrase))
+	} else {
+		block, err = xssh.MarshalPrivateKey(rawKey, comment)
+	}
+	if err != nil {
+		return "", fmt.Errorf("marshal generated key: %w", err)
+	}
+	return string(pem.EncodeToMemory(block)), nil
+}
+
 func encryptPEMWithPassphrase(rawPEM, comment, passphrase string) (string, error) {
 	if passphrase == "" {
 		return rawPEM, nil
 	}
-	rawKey, err := xssh.ParseRawPrivateKey([]byte(rawPEM))
-	if err != nil {
-		return "", fmt.Errorf("parse generated key: %w", err)
-	}
-	block, err := xssh.MarshalPrivateKeyWithPassphrase(rawKey, comment, []byte(passphrase))
-	if err != nil {
-		return "", fmt.Errorf("encrypt generated key: %w", err)
-	}
-	return string(pem.EncodeToMemory(block)), nil
+	return reEncryptPEMWithPassphrase(rawPEM, "", comment, passphrase)
 }
 
 func formatPublicKeyWithComment(pubAuthorized, comment string) string {
@@ -417,8 +441,8 @@ func (c *identitiesController) saveKeygen() {
 	passphrase := c.keygenPassphrase.Peek()
 
 	privPEM := c.keygenPrivatePEM
-	if passphrase != "" {
-		encrypted, err := encryptPEMWithPassphrase(privPEM, comment, passphrase)
+	if passphrase != c.keygenAppliedPassphrase {
+		encrypted, err := reEncryptPEMWithPassphrase(privPEM, c.keygenAppliedPassphrase, comment, passphrase)
 		if err != nil {
 			c.keygenErr.Set(err.Error())
 			return
@@ -446,6 +470,7 @@ func (c *identitiesController) saveKeygen() {
 	}
 	// Scrub private key and passphrase immediately.
 	c.keygenPrivatePEM = ""
+	c.keygenAppliedPassphrase = ""
 	c.keygenPassphrase.Set("")
 	c.keygenHasKey.Set(false)
 	c.keygenErr.Set("")

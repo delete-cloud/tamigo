@@ -192,7 +192,7 @@ func NewAppState(opts Options) (*AppState, error) {
 		PendingApproval:        ui.NewSignal[*domain.MCPApprovalRequest](nil),
 		MCPRunning:             ui.NewSignal(false),
 		MCPApprovalsSig:        ui.NewSignalFunc([]domain.MCPApproval{}, nil),
-		BiometricLock:          ui.NewSignal(loadLocalBoolPref(opts.Vault, localPrefBiometricLock, false)),
+		BiometricLock:          ui.NewSignal(opts.Vault.Preferences().BiometricLock),
 		Toast:                  ui.NewSignal[*ToastMessage](nil),
 		Locked:                 ui.NewSignal(false),
 		TerminalRequests:       ui.NewSignalFunc([]TerminalRequest{}, nil),
@@ -282,7 +282,7 @@ func NewAppState(opts Options) (*AppState, error) {
 	profiles := opts.Vault.BackupProfiles()
 	if len(profiles) > 0 {
 		selectedID := profiles[0].ID
-		if savedID := loadLocalUUIDPref(opts.Vault, localPrefActiveBackupProfileID); savedID != nil {
+		if savedID := parseOptionalUUID(opts.Vault.Preferences().ActiveBackupProfileID); savedID != nil {
 			for _, p := range profiles {
 				if p.ID == *savedID {
 					selectedID = p.ID
@@ -376,27 +376,38 @@ func (s *AppState) SetLocked(locked bool) {
 
 // BiometricLockEnabled reports whether biometric app lock is persisted as enabled.
 func (s *AppState) BiometricLockEnabled() bool {
-	return loadLocalBoolPref(s.vault, localPrefBiometricLock, false)
+	return s.vault.Preferences().BiometricLock
 }
 
 // SetBiometricLockEnabled persists the device-local biometric app lock setting.
 func (s *AppState) SetBiometricLockEnabled(enabled bool) error {
-	if err := saveLocalBoolPref(s.vault, localPrefBiometricLock, enabled); err != nil {
+	prefs := s.vault.Preferences()
+	prefs.BiometricLock = enabled
+	if err := s.vault.SetPreferences(prefs); err != nil {
 		return err
 	}
-	s.post(func() { s.BiometricLock.Set(enabled) })
+	s.post(func() {
+		s.BiometricLock.Set(enabled)
+		s.Preferences.Set(prefs)
+	})
 	return nil
 }
 
 // MCPEnabled reports whether desktop auto-start for the local MCP server is enabled.
-// Defaults to true until the user explicitly stops the server in Settings.
+// Defaults to false (explicit opt-in) on fresh installs and persists across restarts.
 func (s *AppState) MCPEnabled() bool {
-	return loadLocalBoolPref(s.vault, localPrefMCPEnabled, true)
+	return s.vault.Preferences().MCPEnabled
 }
 
 // SetMCPEnabled persists whether the local MCP server should auto-start on desktop launch.
 func (s *AppState) SetMCPEnabled(enabled bool) error {
-	return saveLocalBoolPref(s.vault, localPrefMCPEnabled, enabled)
+	prefs := s.vault.Preferences()
+	prefs.MCPEnabled = enabled
+	if err := s.vault.SetPreferences(prefs); err != nil {
+		return err
+	}
+	s.post(func() { s.Preferences.Set(prefs) })
+	return nil
 }
 
 // TrustHostKey records an explicitly approved TOFU host key line, updates the
@@ -583,18 +594,14 @@ func (s *AppState) recordSuccessfulConnection(machineID uuid.UUID, client *tssh.
 	}
 }
 
-// OpenSFTPClient opens an SFTP session for machineID.
+// OpenSFTPClient opens an owned SFTP session for machineID whose Close() also
+// tears down the underlying SSH client so no SSH connections leak.
 func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sftp.Client, error) {
 	sshClient, err := s.DialMachine(ctx, machineID)
 	if err != nil {
 		return nil, err
 	}
-	sftpClient, err := sftp.NewClient(sshClient)
-	if err != nil {
-		_ = sshClient.Close()
-		return nil, err
-	}
-	return sftpClient, nil
+	return sftp.NewClientOwned(sshClient)
 }
 
 // RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.
@@ -749,6 +756,12 @@ func (s *AppState) DeleteIdentity(id uuid.UUID) error {
 // GenerateEd25519Key generates a new OpenSSH Ed25519 key pair.
 func (s *AppState) GenerateEd25519Key(comment string) (privatePEM, publicAuthorized string, err error) {
 	return tssh.GenerateEd25519Key(comment)
+}
+
+// GenerateEd25519KeyWithPassphrase generates a new OpenSSH Ed25519 key pair,
+// encrypting the private key PEM when passphrase is non-empty.
+func (s *AppState) GenerateEd25519KeyWithPassphrase(comment, passphrase string) (privatePEM, publicAuthorized string, err error) {
+	return tssh.GenerateEd25519KeyWithPassphrase(comment, passphrase)
 }
 
 // --- Snippets CRUD ---
