@@ -110,26 +110,47 @@ type ApprovalStore interface {
 	SaveApprovals(ctx context.Context, approvals []domain.MCPApproval) error
 }
 
+const (
+	// DefaultMaxConnConcurrentRequests caps concurrent in-flight requests per MCP connection.
+	DefaultMaxConnConcurrentRequests = 16
+	// DefaultMaxGlobalConcurrentTools caps concurrent MCP tool invocations across all connections.
+	DefaultMaxGlobalConcurrentTools = 64
+	// DefaultMaxRunOutputBytes caps per-host command output returned via MCP (64 KiB).
+	DefaultMaxRunOutputBytes = 64 * 1024
+	// DefaultMaxTotalRunOutputBytes caps total command output across all hosts in one MCP response (512 KiB).
+	DefaultMaxTotalRunOutputBytes = 512 * 1024
+	// MinRunTimeoutSeconds is the minimum allowed per-server timeout for run_command / run_snippet.
+	MinRunTimeoutSeconds = 1
+	// DefaultRunTimeoutSeconds is the default per-server timeout for run_command / run_snippet.
+	DefaultRunTimeoutSeconds = 300
+	// MaxRunTimeoutSeconds is the maximum allowed per-server timeout (prevents duration overflow and runaway sessions).
+	MaxRunTimeoutSeconds = 3600
+)
+
 // Backend groups all sub-interfaces wired by the host application in Wave 2.
 // Sub-interfaces are cleanly decoupled from internal/ssh and internal/store.
 type Backend struct {
-	Hosts               HostStore
-	Identities          IdentityStore
-	KeyGen              KeyGenerator
-	Snippets            SnippetStore
-	PortForwards        PortForwardStore
-	PortForwardControl  PortForwardController
-	Runner              CommandRunner
-	Metrics             MetricsProvider
-	Activities          ActivityStore
-	Approver            Approver
-	Approvals           ApprovalStore
-	ServerVersion       string
-	DeviceName          string
-	ApprovalTimeout     time.Duration
-	OnActivityRecorded  func(domain.AgentActivity)
-	OnActivityError     func(error)
-	Now                 func() time.Time
+	Hosts                       HostStore
+	Identities                  IdentityStore
+	KeyGen                      KeyGenerator
+	Snippets                    SnippetStore
+	PortForwards                PortForwardStore
+	PortForwardControl          PortForwardController
+	Runner                      CommandRunner
+	Metrics                     MetricsProvider
+	Activities                  ActivityStore
+	Approver                    Approver
+	Approvals                   ApprovalStore
+	ServerVersion               string
+	DeviceName                  string
+	ApprovalTimeout             time.Duration
+	MaxConnConcurrentRequests   int
+	MaxConcurrentTools          int
+	MaxRunOutputBytes           int
+	RequireClientTokenForAlways bool
+	OnActivityRecorded          func(domain.AgentActivity)
+	OnActivityError             func(error)
+	Now                         func() time.Time
 }
 
 // DefaultKeyGenerator creates real OpenSSH Ed25519 keypairs using crypto/ed25519 + x/crypto/ssh.
@@ -137,6 +158,9 @@ type DefaultKeyGenerator struct{}
 
 // GenerateEd25519 generates an OpenSSH-format Ed25519 private key and authorized_keys public key.
 func (DefaultKeyGenerator) GenerateEd25519(comment string) (string, string, error) {
+	if strings.ContainsAny(comment, "\r\n") {
+		return "", "", fmt.Errorf("%w: key comment must not contain newlines", ErrInvalidArguments)
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", "", fmt.Errorf("generate ed25519 key: %w", err)

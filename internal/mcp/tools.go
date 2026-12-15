@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/google/uuid"
@@ -170,7 +172,7 @@ func ToolDefinitions() []ToolDefinition {
 				"targets":     targetsSchema,
 				"command":     strType(),
 				"sudo":        desc(boolType(), "Run with sudo -n"),
-				"timeout":     desc(intType(), "Seconds per server, 300 by default"),
+				"timeout":     desc(intType(), "Seconds per server, 300 by default (1-3600)"),
 				"concurrency": desc(intType(), "Servers at once, 8 by default"),
 			}, "targets", "command"), false),
 		tool("run_snippet", "Run a saved snippet on servers, like run_command.",
@@ -178,7 +180,7 @@ func ToolDefinitions() []ToolDefinition {
 				"targets":     targetsSchema,
 				"snippet":     desc(strType(), "Snippet id or name"),
 				"sudo":        boolType(),
-				"timeout":     intType(),
+				"timeout":     desc(intType(), "Seconds per server, 300 by default (1-3600)"),
 				"concurrency": intType(),
 			}, "targets", "snippet"), false),
 		tool("add_host", "Add a server. Sign-in is a key identity, a password kept with the server, or none (auth: \"none\") for a server that trusts the connection itself.",
@@ -242,18 +244,32 @@ func ToolDefinitions() []ToolDefinition {
 
 // callState tracks per-invocation approval/activity state so concurrent calls never race.
 type callState struct {
+	session         *Session
 	client          string
 	task            string
 	pendingActivity *domain.MCPApprovalRequest
-	inputSecrets    []string
+	inputPasswords  []string
+	inputKeys       []string
+	targetSecrets   []string
+}
+
+func (c *callState) scopedSecrets() []string {
+	out := collectIdentitySecrets(c.inputPasswords, c.inputKeys)
+	if len(c.targetSecrets) > 0 {
+		out = append(out, c.targetSecrets...)
+	}
+	return out
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]any, state *callState) (any, error) {
-	// Capture any write-only secret inputs so error sanitization can never echo them back.
-	for _, key := range []string{"password", "private_key", "passphrase"} {
+	// Capture any write-only secret inputs so downstream error sanitization can never echo them back.
+	for _, key := range []string{"password", "passphrase"} {
 		if v, ok := argString(args, key); ok && v != "" {
-			state.inputSecrets = append(state.inputSecrets, v)
+			state.inputPasswords = append(state.inputPasswords, v)
 		}
+	}
+	if v, ok := argString(args, "private_key"); ok && v != "" {
+		state.inputKeys = append(state.inputKeys, v)
 	}
 
 	switch name {
@@ -294,7 +310,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 	case "log_activity":
 		return s.toolLogActivity(ctx, args, state)
 	default:
-		return nil, NewToolError(fmt.Sprintf("No tool named %s.", name))
+		return nil, NewToolError("Unknown tool.")
 	}
 }
 
@@ -396,12 +412,9 @@ func (s *Server) toolRun(ctx context.Context, name string, args map[string]any, 
 		return nil, NewToolError("The command is empty.")
 	}
 	sudo, _ := argBool(args, "sudo")
-	timeoutSec := 300
-	if t, ok := argInt(args, "timeout"); ok {
-		if t <= 0 {
-			return nil, NewToolError("timeout must be a positive integer.")
-		}
-		timeoutSec = t
+	timeoutSec, err := parseRunTimeoutSeconds(args)
+	if err != nil {
+		return nil, err
 	}
 	concurrency := 8
 	if c, ok := argInt(args, "concurrency"); ok {
@@ -431,6 +444,10 @@ func (s *Server) toolRun(ctx context.Context, name string, args map[string]any, 
 		return nil, err
 	}
 
+	// Scope redaction strictly to input secrets + the approved target hosts' own identities
+	// so downstream SSH/command outputs and errors cannot act as a vault-wide secret oracle.
+	state.targetSecrets = s.collectTargetSecrets(ctx, machines, nil, nil)
+
 	results, err := s.backend.Runner.RunCommand(ctx, RunCommandRequest{
 		Machines:    machines,
 		Command:     command,
@@ -444,12 +461,34 @@ func (s *Server) toolRun(ctx context.Context, name string, args map[string]any, 
 	if results == nil {
 		results = []RunResult{}
 	}
-	// Defense-in-depth: scrub any vault secrets from command outputs / errors.
-	secrets := s.collectKnownSecrets(ctx, state.inputSecrets)
+
+	scopedSecrets := state.scopedSecrets()
+	perHostCap := s.maxRunOutputBytes
+	if perHostCap <= 0 {
+		perHostCap = DefaultMaxRunOutputBytes
+	}
+	totalBudget := DefaultMaxTotalRunOutputBytes
+	const maxRunErrorBytes = 4 * 1024
+
 	for i := range results {
-		results[i].Output = RedactText(results[i].Output, secrets)
+		// Redact BEFORE truncating so partial secrets cannot survive across a cut boundary.
+		redactedOut := RedactText(results[i].Output, scopedSecrets)
+		limit := min(perHostCap, totalBudget)
+		if len(redactedOut) > limit {
+			redactedOut = truncateUTF8Bytes(redactedOut, limit)
+			results[i].Truncated = true
+		}
+		results[i].Output = redactedOut
+		totalBudget -= len(redactedOut)
+		if totalBudget < 0 {
+			totalBudget = 0
+		}
+
 		if results[i].Error != nil {
-			cleaned := RedactText(*results[i].Error, secrets)
+			cleaned := RedactText(*results[i].Error, scopedSecrets)
+			if len(cleaned) > maxRunErrorBytes {
+				cleaned = truncateUTF8Bytes(cleaned, maxRunErrorBytes)
+			}
 			results[i].Error = &cleaned
 		}
 	}
@@ -755,17 +794,6 @@ func (s *Server) toolAddIdentity(ctx context.Context, args map[string]any, state
 
 	var detail string
 	if generate {
-		gen := s.backend.KeyGen
-		if gen == nil {
-			gen = DefaultKeyGenerator{}
-		}
-		comment := strings.ReplaceAll(label, " ", "-")
-		privPEM, pubAuth, err := gen.GenerateEd25519(comment)
-		if err != nil {
-			return AgentIdentity{}, fmt.Errorf("generate ssh key: %w", err)
-		}
-		identity.PrivateKey = privPEM
-		identity.PublicKey = pubAuth
 		detail = "A new Ed25519 key, made by Tamigo"
 	} else {
 		rawKey, _ := argString(args, "private_key")
@@ -785,11 +813,11 @@ func (s *Server) toolAddIdentity(ctx context.Context, args map[string]any, state
 		} else {
 			detail = "A private key the agent provided"
 		}
+		if err := identity.Validate(); err != nil {
+			return AgentIdentity{}, err
+		}
 	}
 
-	if err := identity.Validate(); err != nil {
-		return AgentIdentity{}, err
-	}
 	if err := s.requireApproval(ctx, state, domain.MCPApprovalRequest{
 		ID:      uuid.New(),
 		Client:  state.client,
@@ -798,6 +826,25 @@ func (s *Server) toolAddIdentity(ctx context.Context, args map[string]any, state
 		Detail:  detail,
 	}); err != nil {
 		return AgentIdentity{}, err
+	}
+
+	if generate {
+		gen := s.backend.KeyGen
+		if gen == nil {
+			gen = DefaultKeyGenerator{}
+		}
+		comment := strings.NewReplacer(" ", "-", "\r", "", "\n", "").Replace(label)
+		privPEM, pubAuth, err := gen.GenerateEd25519(comment)
+		if err != nil {
+			// Never expose raw internal keygen errors or key bytes to MCP clients.
+			return AgentIdentity{}, WrapToolError("Failed to generate SSH key.", err)
+		}
+		state.inputKeys = append(state.inputKeys, privPEM)
+		identity.PrivateKey = privPEM
+		identity.PublicKey = pubAuth
+		if err := identity.Validate(); err != nil {
+			return AgentIdentity{}, err
+		}
 	}
 
 	if err := s.backend.Identities.SaveIdentity(ctx, identity); err != nil {
@@ -1155,13 +1202,40 @@ func (s *Server) toolLogActivity(ctx context.Context, args map[string]any, state
 		parts = append(parts, strings.Join(prefixed, "\n"))
 	}
 
-	secrets := s.collectKnownSecrets(ctx, state.inputSecrets)
 	hostIDs := make([]string, len(machines))
 	hostNames := make([]string, len(machines))
 	for i, m := range machines {
 		hostIDs[i] = m.ID.String()
 		hostNames[i] = m.Name
 	}
+
+	rawDetail := strings.Join(parts, "\n\n")
+	promptDetail := RedactText(summary, state.scopedSecrets())
+	if rawDetail != "" {
+		promptDetail += "\n\n" + RedactText(rawDetail, state.scopedSecrets())
+	}
+
+	// Require user approval before writing to cross-device synced activity history.
+	// Use a static approval summary so denied/timeout errors never reflect caller input
+	// or act as a secret redaction oracle.
+	approvalErr := s.requireApproval(ctx, state, domain.MCPApprovalRequest{
+		ID:        uuid.New(),
+		Client:    state.client,
+		Tool:      "log_activity",
+		Summary:   formatLogActivityTitle(len(machines)),
+		Detail:    promptDetail,
+		Hosts:     hostIDs,
+		HostNames: hostNames,
+	})
+	// Clear pendingActivity so denied calls write zero entries and approved calls
+	// do not duplicate the explicit report entry recorded below.
+	state.pendingActivity = nil
+	if approvalErr != nil {
+		return nil, approvalErr
+	}
+
+	secrets := s.collectTargetSecrets(ctx, machines, state.inputPasswords, state.inputKeys)
+	state.targetSecrets = secrets
 
 	entry := domain.AgentActivity{
 		ID:        uuid.New(),
@@ -1172,7 +1246,7 @@ func (s *Server) toolLogActivity(ctx context.Context, args map[string]any, state
 		Hosts:     hostIDs,
 		HostNames: hostNames,
 		Summary:   RedactText(summary, secrets),
-		Detail:    RedactText(strings.Join(parts, "\n\n"), secrets),
+		Detail:    RedactText(rawDetail, secrets),
 		Outcome:   "reported",
 		Results:   []domain.AgentActivityResult{},
 	}
@@ -1181,6 +1255,13 @@ func (s *Server) toolLogActivity(ctx context.Context, args map[string]any, state
 		return nil, err
 	}
 	return map[string]string{"recorded": recorded.ID.String()}, nil
+}
+
+func formatLogActivityTitle(count int) string {
+	if count == 1 {
+		return "Log activity on 1 server"
+	}
+	return fmt.Sprintf("Log activity on %d servers", count)
 }
 
 // --- Resolution & projection helpers ---
@@ -1292,9 +1373,9 @@ func (s *Server) resolveMachine(ctx context.Context, reference string) (domain.M
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		return domain.Machine{}, NewToolError(fmt.Sprintf("%d servers match %s; use its id.", len(matches), reference))
+		return domain.Machine{}, NewToolError(fmt.Sprintf("%d servers match; use an id.", len(matches)))
 	}
-	return domain.Machine{}, WrapToolError(fmt.Sprintf("No server named %s. list_hosts shows them.", reference), ErrNotFound)
+	return domain.Machine{}, WrapToolError("host not found. list_hosts shows them.", ErrNotFound)
 }
 
 func (s *Server) resolveMachineListOrAll(ctx context.Context, refs []string) ([]domain.Machine, error) {
@@ -1401,9 +1482,9 @@ func (s *Server) resolveSharedIdentity(ctx context.Context, reference string) (d
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		return domain.Identity{}, NewToolError(fmt.Sprintf("%d identities are called %s; use its id.", len(matches), reference))
+		return domain.Identity{}, NewToolError(fmt.Sprintf("%d identities match; use an id.", len(matches)))
 	}
-	return domain.Identity{}, WrapToolError(fmt.Sprintf("No identity named %s. list_identities shows them.", reference), ErrNotFound)
+	return domain.Identity{}, WrapToolError("identity not found. list_identities shows them.", ErrNotFound)
 }
 
 func (s *Server) resolveSnippet(ctx context.Context, reference string) (domain.Snippet, error) {
@@ -1431,9 +1512,9 @@ func (s *Server) resolveSnippet(ctx context.Context, reference string) (domain.S
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		return domain.Snippet{}, NewToolError(fmt.Sprintf("%d snippets are called %s; use its id.", len(matches), reference))
+		return domain.Snippet{}, NewToolError(fmt.Sprintf("%d snippets match; use an id.", len(matches)))
 	}
-	return domain.Snippet{}, WrapToolError(fmt.Sprintf("No snippet named %s.", reference), ErrNotFound)
+	return domain.Snippet{}, WrapToolError("snippet not found.", ErrNotFound)
 }
 
 func (s *Server) resolvePortForward(ctx context.Context, reference string) (domain.PortForward, error) {
@@ -1442,14 +1523,14 @@ func (s *Server) resolvePortForward(ctx context.Context, reference string) (doma
 	}
 	id, err := uuid.Parse(reference)
 	if err != nil {
-		return domain.PortForward{}, WrapToolError(fmt.Sprintf("No port forward %s. list_port_forwards shows them.", reference), ErrNotFound)
+		return domain.PortForward{}, WrapToolError("port forward not found. list_port_forwards shows them.", ErrNotFound)
 	}
 	pf, found, err := s.backend.PortForwards.GetPortForward(ctx, id)
 	if err != nil {
 		return domain.PortForward{}, err
 	}
 	if !found {
-		return domain.PortForward{}, WrapToolError(fmt.Sprintf("No port forward %s. list_port_forwards shows them.", reference), ErrNotFound)
+		return domain.PortForward{}, WrapToolError("port forward not found. list_port_forwards shows them.", ErrNotFound)
 	}
 	return pf, nil
 }
@@ -1495,6 +1576,77 @@ func summarizeRunOutcome(results []RunResult) ([]domain.AgentActivityResult, str
 	}
 	sort.Strings(parts)
 	return actResults, strings.Join(parts, ", ")
+}
+
+func parseRunTimeoutSeconds(args map[string]any) (int, error) {
+	if args == nil {
+		return DefaultRunTimeoutSeconds, nil
+	}
+	raw, exists := args["timeout"]
+	if !exists || raw == nil {
+		return DefaultRunTimeoutSeconds, nil
+	}
+	const invalidMsg = "timeout must be a positive integer (1-3600 seconds)."
+	switch n := raw.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, NewToolError(invalidMsg)
+		}
+		if n < float64(MinRunTimeoutSeconds) {
+			return 0, NewToolError(invalidMsg)
+		}
+		if n > float64(MaxRunTimeoutSeconds) {
+			return MaxRunTimeoutSeconds, nil
+		}
+		return int(n), nil
+	case int:
+		if n < MinRunTimeoutSeconds {
+			return 0, NewToolError(invalidMsg)
+		}
+		return min(n, MaxRunTimeoutSeconds), nil
+	case int64:
+		if n < int64(MinRunTimeoutSeconds) {
+			return 0, NewToolError(invalidMsg)
+		}
+		if n > int64(MaxRunTimeoutSeconds) {
+			return MaxRunTimeoutSeconds, nil
+		}
+		return int(n), nil
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			if i < int64(MinRunTimeoutSeconds) {
+				return 0, NewToolError(invalidMsg)
+			}
+			if i > int64(MaxRunTimeoutSeconds) {
+				return MaxRunTimeoutSeconds, nil
+			}
+			return int(i), nil
+		}
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, NewToolError(invalidMsg)
+		}
+		if f < float64(MinRunTimeoutSeconds) {
+			return 0, NewToolError(invalidMsg)
+		}
+		return MaxRunTimeoutSeconds, nil
+	default:
+		return 0, NewToolError(invalidMsg)
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // --- JSON argument extraction helpers ---

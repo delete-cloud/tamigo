@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 const defaultBundleID = "sb.moe.tamigo"
@@ -166,11 +167,26 @@ func (t *Transport) Close() error {
 
 func (t *Transport) acceptLoop() {
 	defer t.wg.Done()
+	defer func() {
+		t.mu.Lock()
+		t.running = false
+		t.mu.Unlock()
+	}()
+	var backoff time.Duration
 	for {
 		conn, err := t.listener.AcceptUnix()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) || t.ctx.Err() != nil || !t.IsRunning() {
+				return
+			}
+			var ok bool
+			backoff, ok = waitAcceptBackoff(t.ctx, backoff)
+			if !ok {
+				return
+			}
+			continue
 		}
+		backoff = 0
 		if err := verifyPeerUID(conn); err != nil {
 			_ = conn.Close()
 			continue

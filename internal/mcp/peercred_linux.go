@@ -29,6 +29,9 @@ func verifyPeerUID(conn *net.UnixConn) error {
 	if sockErr != nil {
 		return fmt.Errorf("%w: SO_PEERCRED: %w", ErrUnauthorizedPeer, sockErr)
 	}
+	if cred == nil {
+		return fmt.Errorf("%w: empty SO_PEERCRED response", ErrUnauthorizedPeer)
+	}
 	if cred.Uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("%w: peer uid %d does not match process euid %d", ErrUnauthorizedPeer, cred.Uid, os.Geteuid())
 	}

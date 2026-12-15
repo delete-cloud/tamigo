@@ -10,8 +10,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// darwinXucredVersion matches XUCRED_VERSION (0) from Darwin <sys/ucred.h>.
+const darwinXucredVersion uint32 = 0
+
 // verifyPeerUID checks the Unix domain socket peer's effective UID using LOCAL_PEERCRED
-// (the Darwin kernel mechanism underlying getpeereid) and rejects any other user (including root).
+// (the Darwin kernel mechanism underlying getpeereid), verifying XUCRED_VERSION and
+// rejecting any other user (including root).
 func verifyPeerUID(conn *net.UnixConn) error {
 	raw, err := conn.SyscallConn()
 	if err != nil {
@@ -29,8 +33,18 @@ func verifyPeerUID(conn *net.UnixConn) error {
 	if sockErr != nil {
 		return fmt.Errorf("%w: getpeereid/LOCAL_PEERCRED: %w", ErrUnauthorizedPeer, sockErr)
 	}
-	if cred.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("%w: peer uid %d does not match process euid %d", ErrUnauthorizedPeer, cred.Uid, os.Geteuid())
+	return validateDarwinXucred(cred, uint32(os.Geteuid()))
+}
+
+func validateDarwinXucred(cred *unix.Xucred, expectedUID uint32) error {
+	if cred == nil {
+		return fmt.Errorf("%w: empty LOCAL_PEERCRED response", ErrUnauthorizedPeer)
+	}
+	if cred.Version != darwinXucredVersion {
+		return fmt.Errorf("%w: unexpected XUCRED_VERSION %d (want %d)", ErrUnauthorizedPeer, cred.Version, darwinXucredVersion)
+	}
+	if cred.Uid != expectedUID {
+		return fmt.Errorf("%w: peer uid %d does not match process euid %d", ErrUnauthorizedPeer, cred.Uid, expectedUID)
 	}
 	return nil
 }

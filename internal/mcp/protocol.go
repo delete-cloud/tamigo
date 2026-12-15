@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"strings"
 	"sync"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -32,14 +35,75 @@ const serverInstructions = "Tamigo holds the user's SSH servers. Use list_hosts 
 	"the commands you ran, and the same task, so the next agent knows."
 
 // Session tracks per-connection MCP client metadata safely across concurrent requests.
+// Each connection gets a unique Session ID so temporary approvals (such as "hour")
+// remain bound strictly to the connection that was approved.
 type Session struct {
-	mu         sync.RWMutex
-	clientName string
+	id              uuid.UUID
+	mu              sync.RWMutex
+	initialized     bool
+	clientName      string
+	clientTokenHash [32]byte
+	hasClientToken  bool
 }
 
-// NewSession creates a new MCP client session with the default client name.
+// NewSession creates a new uninitialized MCP client session with a unique ID and default client name.
 func NewSession() *Session {
-	return &Session{clientName: DefaultClientName}
+	return &Session{
+		id:         uuid.New(),
+		clientName: DefaultClientName,
+	}
+}
+
+// ID returns the unique per-connection session identifier.
+func (s *Session) ID() uuid.UUID {
+	if s == nil {
+		return uuid.Nil
+	}
+	return s.id
+}
+
+// IsInitialized reports whether the client has completed the MCP initialize handshake.
+func (s *Session) IsInitialized() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.initialized
+}
+
+// TryInitialize marks the session initialized exactly once, setting clientName (when non-blank)
+// and hashing any optional per-client verification token. Returns false if already initialized.
+func (s *Session) TryInitialize(name, clientToken string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.initialized {
+		return false
+	}
+	s.initialized = true
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		s.clientName = trimmed
+	} else {
+		s.clientName = DefaultClientName
+	}
+	if tok := strings.TrimSpace(clientToken); tok != "" {
+		s.clientTokenHash = sha256.Sum256([]byte(tok))
+		s.hasClientToken = true
+	}
+	return true
+}
+
+// ClientTokenHash returns the SHA-256 hash of the session's per-client verification token, if provided.
+func (s *Session) ClientTokenHash() ([32]byte, bool) {
+	if s == nil {
+		return [32]byte{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.clientTokenHash, s.hasClientToken
 }
 
 // ClientName returns the client name advertised during initialize (or DefaultClientName).
