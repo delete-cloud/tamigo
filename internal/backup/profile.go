@@ -146,6 +146,10 @@ func BuildOperatorConfig(profile domain.BackupProfile, secret domain.BackupSecre
 		return "", nil, fmt.Errorf("%w: backupSecret carrying credentials must bind profileId %s",
 			ErrInvalidConfig, profile.ID)
 	}
+	if profile.CredentialVersion != 0 && secret.CredentialVersion != 0 && profile.CredentialVersion != secret.CredentialVersion {
+		return "", nil, fmt.Errorf("%w: secret credentialVersion %d does not match profile credentialVersion %d",
+			ErrInvalidConfig, secret.CredentialVersion, profile.CredentialVersion)
+	}
 
 	opts := make(map[string]string, len(profile.Options)+8)
 	maps.Copy(opts, profile.Options)

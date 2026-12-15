@@ -48,19 +48,22 @@ func (c SyncChanges) Empty() bool {
 }
 
 // MergeOutcome holds the merged remote document, next device sync state, local
-// changes to apply, and whether the merged document differs from the remote baseline.
+// changes to apply, whether the merged document differs from the remote baseline,
+// and the subset of NextState stamps authored from local data during this merge.
 type MergeOutcome struct {
-	Document  domain.SyncDocument
-	NextState domain.SyncState
-	Changes   SyncChanges
-	Dirty     bool
+	Document            domain.SyncDocument
+	NextState           domain.SyncState
+	PublishedLocalState domain.SyncState
+	Changes             SyncChanges
+	Dirty               bool
 }
 
 // MapReconcileResult holds the per-category reconciliation outcome.
 type MapReconcileResult[T domain.SyncItem[T]] struct {
-	Entries map[string]domain.SyncEntry[T]
-	Changes []domain.SyncChange[T]
-	Dirty   bool
+	Entries         map[string]domain.SyncEntry[T]
+	Changes         []domain.SyncChange[T]
+	PublishedStamps map[string]domain.SyncStamp
+	Dirty           bool
 }
 
 // Digest computes a deterministic hex SHA-256 hash of item.SyncContent().
@@ -185,6 +188,7 @@ func reconcileMapWithPinned[T domain.SyncItem[T]](
 
 	// Step 2: Reconcile union of local state keys and remote entry keys in deterministic order.
 	entries := cloneEntryMap(remote)
+	publishedStamps := make(map[string]domain.SyncStamp)
 	var changes []domain.SyncChange[T]
 	dirty := false
 
@@ -205,12 +209,14 @@ func reconcileMapWithPinned[T domain.SyncItem[T]](
 					continue
 				}
 				entries[id] = domain.SyncEntry[T]{Modified: mine.Modified.UTC(), Value: nil}
+				publishedStamps[id] = cloneStamp(mine)
 				dirty = true
 				continue
 			}
 			val := items[id]
 			vc := val.SyncContent()
 			entries[id] = domain.SyncEntry[T]{Modified: mine.Modified.UTC(), Value: &vc}
+			publishedStamps[id] = cloneStamp(mine)
 			dirty = true
 
 		case !hasMine && hasTheirs:
@@ -244,6 +250,7 @@ func reconcileMapWithPinned[T domain.SyncItem[T]](
 					valPtr = &vc
 				}
 				entries[id] = domain.SyncEntry[T]{Modified: mine.Modified.UTC(), Value: valPtr}
+				publishedStamps[id] = cloneStamp(mine)
 				dirty = true
 			}
 		}
@@ -259,14 +266,16 @@ func reconcileMapWithPinned[T domain.SyncItem[T]](
 			}
 			delete(entries, id)
 			delete(nextState, id)
+			delete(publishedStamps, id)
 			dirty = true
 		}
 	}
 
 	return MapReconcileResult[T]{
-		Entries: entries,
-		Changes: changes,
-		Dirty:   dirty,
+		Entries:         entries,
+		Changes:         changes,
+		PublishedStamps: publishedStamps,
+		Dirty:           dirty,
 	}, nextState, nil
 }
 
@@ -412,6 +421,7 @@ func MergeSnapshotWithPinned(
 ) (MergeOutcome, error) {
 	outDoc := domain.NewSyncDocument()
 	nextState := domain.NewSyncState()
+	publishedLocal := domain.NewSyncState()
 	nextState.ActivityClearedAt = state.ActivityClearedAt
 
 	var changes SyncChanges
@@ -424,6 +434,7 @@ func MergeSnapshotWithPinned(
 		}
 		outDoc.Machines = res.Entries
 		nextState.Machines = st
+		publishedLocal.Machines = res.PublishedStamps
 		changes.Machines = res.Changes
 		dirty = dirty || res.Dirty
 	} else {
@@ -438,6 +449,7 @@ func MergeSnapshotWithPinned(
 		}
 		outDoc.Identities = res.Entries
 		nextState.Identities = st
+		publishedLocal.Identities = res.PublishedStamps
 		changes.Identities = res.Changes
 		dirty = dirty || res.Dirty
 	} else {
@@ -452,6 +464,7 @@ func MergeSnapshotWithPinned(
 		}
 		outDoc.Snippets = res.Entries
 		nextState.Snippets = st
+		publishedLocal.Snippets = res.PublishedStamps
 		changes.Snippets = res.Changes
 		dirty = dirty || res.Dirty
 	} else {
@@ -466,6 +479,7 @@ func MergeSnapshotWithPinned(
 		}
 		outDoc.PortForwards = res.Entries
 		nextState.PortForwards = st
+		publishedLocal.PortForwards = res.PublishedStamps
 		changes.PortForwards = res.Changes
 		dirty = dirty || res.Dirty
 	} else {
@@ -480,6 +494,7 @@ func MergeSnapshotWithPinned(
 		}
 		outDoc.KnownHosts = res.Entries
 		nextState.KnownHosts = st
+		publishedLocal.KnownHosts = res.PublishedStamps
 		changes.KnownHosts = res.Changes
 		dirty = dirty || res.Dirty
 	} else {
@@ -494,6 +509,7 @@ func MergeSnapshotWithPinned(
 		}
 		outDoc.Preferences = res.Entries
 		nextState.Preferences = st
+		publishedLocal.Preferences = res.PublishedStamps
 		changes.Preferences = res.Changes
 		dirty = dirty || res.Dirty
 	} else {
@@ -511,10 +527,11 @@ func MergeSnapshotWithPinned(
 	}
 
 	return MergeOutcome{
-		Document:  outDoc,
-		NextState: nextState,
-		Changes:   changes,
-		Dirty:     dirty,
+		Document:            outDoc,
+		NextState:           nextState,
+		PublishedLocalState: publishedLocal,
+		Changes:             changes,
+		Dirty:               dirty,
 	}, nil
 }
 
@@ -609,15 +626,49 @@ func derefStr(p *string) string {
 	return *p
 }
 
+// MergeRetrySyncState overlays locally-authored SyncStamps from an earlier
+// published (but locally uncommitted) attempt onto base without introducing
+// remote-adopted items that were never committed locally.
+func MergeRetrySyncState(base domain.SyncState, priorPublished domain.SyncState) domain.SyncState {
+	out := domain.SyncState{
+		Machines:     overlayStampMap(base.Machines, priorPublished.Machines),
+		Identities:   overlayStampMap(base.Identities, priorPublished.Identities),
+		Snippets:     overlayStampMap(base.Snippets, priorPublished.Snippets),
+		PortForwards: overlayStampMap(base.PortForwards, priorPublished.PortForwards),
+		KnownHosts:   overlayStampMap(base.KnownHosts, priorPublished.KnownHosts),
+		Preferences:  overlayStampMap(base.Preferences, priorPublished.Preferences),
+	}
+	if base.ActivityClearedAt != nil {
+		t := *base.ActivityClearedAt
+		out.ActivityClearedAt = &t
+	}
+	return out
+}
+
+func overlayStampMap(base, overlay map[string]domain.SyncStamp) map[string]domain.SyncStamp {
+	out := cloneStampMap(base)
+	for id, ps := range overlay {
+		existing, ok := out[id]
+		if !ok || !ps.Modified.UTC().Before(existing.Modified.UTC()) {
+			out[id] = cloneStamp(ps)
+		}
+	}
+	return out
+}
+
+func cloneStamp(v domain.SyncStamp) domain.SyncStamp {
+	cp := v
+	if v.Digest != nil {
+		d := *v.Digest
+		cp.Digest = &d
+	}
+	return cp
+}
+
 func cloneStampMap(in map[string]domain.SyncStamp) map[string]domain.SyncStamp {
 	out := make(map[string]domain.SyncStamp, len(in))
 	for k, v := range in {
-		cp := v
-		if v.Digest != nil {
-			d := *v.Digest
-			cp.Digest = &d
-		}
-		out[k] = cp
+		out[k] = cloneStamp(v)
 	}
 	return out
 }

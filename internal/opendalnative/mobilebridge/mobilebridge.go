@@ -14,6 +14,7 @@ type Engine interface {
 	Check(handle int64) error
 	Read(handle int64, path string) ([]byte, error)
 	Write(handle int64, path string, data []byte) error
+	WriteIfNotExists(handle int64, path string, data []byte) error
 	Delete(handle int64, path string) error
 	List(handle int64, prefix string) (string, error)
 	Stat(handle int64, path string) (string, error)

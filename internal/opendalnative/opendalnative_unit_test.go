@@ -65,8 +65,9 @@ func (f *blockingFakeBackend) read(uint64, string) ([]byte, error) {
 	<-f.releaseRead
 	return []byte("ok"), nil
 }
-func (f *blockingFakeBackend) write(uint64, string, []byte) error { return nil }
-func (f *blockingFakeBackend) deleteObj(uint64, string) error     { return nil }
+func (f *blockingFakeBackend) write(uint64, string, []byte) error            { return nil }
+func (f *blockingFakeBackend) writeIfNotExists(uint64, string, []byte) error { return nil }
+func (f *blockingFakeBackend) deleteObj(uint64, string) error                { return nil }
 func (f *blockingFakeBackend) list(uint64, string) (string, error) {
 	return "[]", nil
 }

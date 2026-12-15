@@ -44,6 +44,7 @@ type nativeBackend interface {
 	check(handle uint64) error
 	read(handle uint64, path string) ([]byte, error)
 	write(handle uint64, path string, data []byte) error
+	writeIfNotExists(handle uint64, path string, data []byte) error
 	deleteObj(handle uint64, path string) error
 	list(handle uint64, prefix string) (string, error)
 	stat(handle uint64, path string) (string, error)
@@ -196,6 +197,18 @@ func (s *nativeStore) Write(ctx context.Context, objectPath string, data []byte)
 		return err
 	}
 	return s.be.write(h, norm, data)
+}
+
+func (s *nativeStore) WriteIfNotExists(ctx context.Context, objectPath string, data []byte) error {
+	norm, err := backup.NormalizeObjectPath(objectPath)
+	if err != nil {
+		return err
+	}
+	h, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	return s.be.writeIfNotExists(h, norm, data)
 }
 
 func (s *nativeStore) Delete(ctx context.Context, objectPath string) error {

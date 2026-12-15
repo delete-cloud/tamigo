@@ -58,6 +58,19 @@ int32_t tamio_opendal_write(
     size_t len,
     char **out_err);
 
+/*
+ * Atomically writes len bytes from data to path ONLY if path does not already
+ * exist (data may be NULL iff len == 0). Returns TAMIO_OD_ERR_CONFLICT if the
+ * object already exists, or TAMIO_OD_ERR_UNSUPPORTED_OP if the backend does
+ * not support conditional create-if-absent.
+ */
+int32_t tamio_opendal_write_if_not_exists(
+    uint64_t handle,
+    const char *path,
+    const uint8_t *data,
+    size_t len,
+    char **out_err);
+
 /* Deletes the object at path. */
 int32_t tamio_opendal_delete(
     uint64_t handle,

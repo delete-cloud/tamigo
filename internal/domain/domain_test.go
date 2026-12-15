@@ -653,3 +653,54 @@ func TestPreferencesSyncItemsContractAndPersistedFields(t *testing.T) {
 		t.Fatalf("Preferences invalid after applying bad items: %v", err)
 	}
 }
+
+func TestGhosttyConfigClearPreservedAcrossJSONAndSyncItems(t *testing.T) {
+	// Device A clears GhosttyConfig (empty non-nil []byte{} or nil).
+	clearedPrefs := DefaultPreferences()
+	clearedPrefs.GhosttyConfig = []byte{}
+
+	items := PreferencesToSyncItems(clearedPrefs)
+	ghosttyItem, ok := items[PrefKeyGhosttyConfiguration]
+	if !ok {
+		t.Fatalf("missing %s item", PrefKeyGhosttyConfiguration)
+	}
+	if ghosttyItem.Value.Data == nil || len(ghosttyItem.Value.Data) != 0 {
+		t.Fatalf("expected non-nil empty Data slice, got %#v", ghosttyItem.Value.Data)
+	}
+
+	// SyncContent() must preserve non-nil empty []byte{} (not turn it into nil).
+	sc := ghosttyItem.SyncContent()
+	if sc.Value.Data == nil || len(sc.Value.Data) != 0 {
+		t.Fatalf("SyncContent() lost non-nil empty Data: %#v", sc.Value.Data)
+	}
+
+	// JSON round-trip (as sent through SyncDocument / vault.enc) must emit explicit
+	// empty payload ("data":"") and decode back as non-nil empty []byte{}.
+	raw, err := json.Marshal(sc)
+	if err != nil {
+		t.Fatalf("marshal cleared PreferenceItem: %v", err)
+	}
+	if !strings.Contains(string(raw), `"data":""`) {
+		t.Fatalf("marshaled cleared PreferenceItem missing explicit empty data field: %s", raw)
+	}
+	var decoded PreferenceItem
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal cleared PreferenceItem: %v", err)
+	}
+	if err := decoded.Validate(); err != nil {
+		t.Fatalf("decoded cleared PreferenceItem failed Validate(): %v (raw=%s)", err, raw)
+	}
+	if decoded.Value.Data == nil || len(decoded.Value.Data) != 0 {
+		t.Fatalf("decoded Data = %#v, want non-nil empty []byte{}", decoded.Value.Data)
+	}
+
+	// Device B had a non-empty GhosttyConfig; applying the decoded cleared item must clear it.
+	devB := DefaultPreferences()
+	devB.GhosttyConfig = []byte("theme = Dracula\nfont-size = 15\n")
+	applied := ApplySyncItemsToPreferences(devB, map[string]PreferenceItem{
+		PrefKeyGhosttyConfiguration: decoded,
+	})
+	if applied.GhosttyConfig == nil || len(applied.GhosttyConfig) != 0 {
+		t.Fatalf("ApplySyncItemsToPreferences did not clear GhosttyConfig: got %#v (%q)", applied.GhosttyConfig, applied.GhosttyConfig)
+	}
+}

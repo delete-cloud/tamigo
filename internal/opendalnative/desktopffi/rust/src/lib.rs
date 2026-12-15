@@ -307,6 +307,19 @@ fn write_impl(handle: u64, raw_path: &str, data: &[u8]) -> Result<(), FfiError> 
         .map_err(map_opendal_err)
 }
 
+fn write_if_not_exists_impl(handle: u64, raw_path: &str, data: &[u8]) -> Result<(), FfiError> {
+    let op = lookup_operator(handle)?;
+    let path = normalize_relative_path(raw_path, false)?;
+    let rt = runtime()?;
+    let bytes = data.to_vec();
+    // Explicitly never fall back to unconditional op.write() when unsupported:
+    // ErrorKind::Unsupported maps cleanly to TAMIO_OD_ERR_UNSUPPORTED_OP so callers
+    // handle lack of atomic create-if-absent without silent corruption.
+    rt.block_on(async move { op.write_with(&path, bytes).if_not_exists(true).await })
+        .map(|_| ())
+        .map_err(map_opendal_err)
+}
+
 fn delete_impl(handle: u64, raw_path: &str) -> Result<(), FfiError> {
     let op = lookup_operator(handle)?;
     let path = normalize_relative_path(raw_path, false)?;
@@ -518,6 +531,31 @@ pub unsafe extern "C" fn tamio_opendal_write(
             std::slice::from_raw_parts(data, len)
         };
         write_impl(handle, path_str, slice)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tamio_opendal_write_if_not_exists(
+    handle: u64,
+    path: *const c_char,
+    data: *const u8,
+    len: usize,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    guard_ffi(out_err, || {
+        let path_str = cstr_to_str(path, "path")?;
+        let slice = if len == 0 {
+            &[][..]
+        } else {
+            if data.is_null() {
+                return Err(FfiError::new(
+                    TAMIO_OD_ERR_INVALID_CONFIG,
+                    "data pointer is null with non-zero len",
+                ));
+            }
+            std::slice::from_raw_parts(data, len)
+        };
+        write_if_not_exists_impl(handle, path_str, slice)
     })
 }
 
@@ -955,5 +993,58 @@ mod tests {
             "operation-level Unsupported must not masquerade as unsupported scheme"
         );
         assert_eq!(err.code, TAMIO_OD_ERR_UNSUPPORTED_OP);
+    }
+
+    #[test]
+    fn fs_write_if_not_exists_enforces_atomic_create_and_returns_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = serde_json::json!({ "root": dir.path().to_string_lossy() }).to_string();
+        let h = open_operator_impl("fs", &cfg).expect("open fs");
+
+        let first = b"{\"salt\":\"AAAA\"}";
+        let second = b"{\"salt\":\"BBBB\"}";
+        write_if_not_exists_impl(h, "tamio-sync/v3/repo.json", first)
+            .expect("first write_if_not_exists must succeed");
+
+        let err = write_if_not_exists_impl(h, "tamio-sync/v3/repo.json", second)
+            .expect_err("second write_if_not_exists must fail with conflict");
+        assert_eq!(err.code, TAMIO_OD_ERR_CONFLICT);
+
+        // Existing contents must remain untouched.
+        let got = read_impl(h, "tamio-sync/v3/repo.json").expect("read repo.json");
+        assert_eq!(got, first);
+
+        // Also exercise the C ABI entrypoint directly.
+        let c_path = CString::new("tamio-sync/v3/repo.json").unwrap();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        unsafe {
+            let rc = tamio_opendal_write_if_not_exists(
+                h,
+                c_path.as_ptr(),
+                second.as_ptr(),
+                second.len(),
+                &mut err_ptr,
+            );
+            assert_eq!(rc, TAMIO_OD_ERR_CONFLICT);
+            assert!(!err_ptr.is_null());
+            tamio_opendal_free_str(err_ptr);
+        }
+
+        // Unsupported backend (e.g. b2 without write_with_if_not_exists) must return
+        // TAMIO_OD_ERR_UNSUPPORTED_OP rather than silently overwriting.
+        let b2_cfg = serde_json::json!({
+            "bucket": "tamio-b2",
+            "bucket_id": "b2-id",
+            "application_key_id": "kid",
+            "application_key": "ksec",
+        })
+        .to_string();
+        let h_b2 = open_operator_impl("b2", &b2_cfg).expect("open b2");
+        let b2_err = write_if_not_exists_impl(h_b2, "tamio-sync/v3/repo.json", first)
+            .expect_err("b2 write_if_not_exists should report unsupported");
+        assert_eq!(b2_err.code, TAMIO_OD_ERR_UNSUPPORTED_OP);
+        close_operator_impl(h_b2);
+
+        close_operator_impl(h);
     }
 }

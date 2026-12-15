@@ -57,6 +57,20 @@ func TestFSFullLifecycleAndErrors(t *testing.T) {
 		t.Fatalf("Check: %v", err)
 	}
 
+	if err := store.WriteIfNotExists(ctx, "tamio-sync/v3/repo.json", []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("WriteIfNotExists initial: %v", err)
+	}
+	if err := store.WriteIfNotExists(ctx, "tamio-sync/v3/repo.json", []byte(`{"v":2}`)); !errors.Is(err, backup.ErrConflict) {
+		t.Fatalf("WriteIfNotExists duplicate = %v, want backup.ErrConflict", err)
+	}
+	gotRepo, err := store.Read(ctx, "tamio-sync/v3/repo.json")
+	if err != nil || string(gotRepo) != `{"v":1}` {
+		t.Fatalf("WriteIfNotExists overwrote existing file: got (%q, %v)", gotRepo, err)
+	}
+	if err := store.Delete(ctx, "tamio-sync/v3/repo.json"); err != nil {
+		t.Fatalf("Delete repo.json: %v", err)
+	}
+
 	// Write nested snapshot + device head
 	snapPath := "tamio-sync/v3/snapshots/1734180000000_devA_01J.tbk"
 	snapData := []byte("TMO3\x00\x01encrypted-ciphertext-bytes")
@@ -287,6 +301,13 @@ func TestWebDAVEndToEndOverHTTP(t *testing.T) {
 				return
 			}
 			mu.Lock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[cleanPath]; exists {
+					mu.Unlock()
+					http.Error(w, "precondition failed", http.StatusPreconditionFailed)
+					return
+				}
+			}
 			objects[cleanPath] = body
 			modTime[cleanPath] = time.Now().UTC()
 			mu.Unlock()
@@ -386,8 +407,11 @@ func TestWebDAVEndToEndOverHTTP(t *testing.T) {
 
 	ctx := context.Background()
 	wantPayload := []byte("tamio-webdav-e2ee-payload-v3")
-	if err := store.Write(ctx, "tamio-sync/v3/repo.json", wantPayload); err != nil {
-		t.Fatalf("WebDAV Write: %v", err)
+	if err := store.WriteIfNotExists(ctx, "tamio-sync/v3/repo.json", wantPayload); err != nil {
+		t.Fatalf("WebDAV WriteIfNotExists (initial): %v", err)
+	}
+	if err := store.WriteIfNotExists(ctx, "tamio-sync/v3/repo.json", []byte("must-not-overwrite")); !errors.Is(err, backup.ErrConflict) {
+		t.Fatalf("WebDAV WriteIfNotExists (duplicate) = %v, want backup.ErrConflict", err)
 	}
 	got, err := store.Read(ctx, "tamio-sync/v3/repo.json")
 	if err != nil {

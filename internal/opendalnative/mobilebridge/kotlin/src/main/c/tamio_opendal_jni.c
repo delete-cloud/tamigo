@@ -250,15 +250,14 @@ JNIEXPORT jint JNICALL JNI_FN(nativeRead)(
     return rc;
 }
 
-JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(
+static jint native_write_common(
     JNIEnv *env,
-    jclass cls,
     jlong handle,
     jbyteArray jpath,
     jbyteArray jdata,
-    jobjectArray out_err
+    jobjectArray out_err,
+    bool if_not_exists
 ) {
-    (void)cls;
     char *path = NULL;
     int32_t rc = copy_jbytes_to_cstr(env, jpath, "path byte array is null", &path, out_err);
     if (rc != TAMIO_OD_OK) {
@@ -286,7 +285,11 @@ JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(
     }
 
     char *err = NULL;
-    rc = tamio_opendal_write((uint64_t)handle, path, (const uint8_t *)bytes, (size_t)len, &err);
+    if (if_not_exists) {
+        rc = tamio_opendal_write_if_not_exists((uint64_t)handle, path, (const uint8_t *)bytes, (size_t)len, &err);
+    } else {
+        rc = tamio_opendal_write((uint64_t)handle, path, (const uint8_t *)bytes, (size_t)len, &err);
+    }
 
     if (bytes != NULL) {
         (*env)->ReleaseByteArrayElements(env, jdata, bytes, JNI_ABORT);
@@ -294,6 +297,30 @@ JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(
     free(path);
     set_out_err(env, out_err, err);
     return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jbyteArray jpath,
+    jbyteArray jdata,
+    jobjectArray out_err
+) {
+    (void)cls;
+    return native_write_common(env, handle, jpath, jdata, out_err, false);
+}
+
+JNIEXPORT jint JNICALL JNI_FN(nativeWriteIfNotExists)(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jbyteArray jpath,
+    jbyteArray jdata,
+    jobjectArray out_err
+) {
+    (void)cls;
+    return native_write_common(env, handle, jpath, jdata, out_err, true);
 }
 
 JNIEXPORT jint JNICALL JNI_FN(nativeDelete)(
