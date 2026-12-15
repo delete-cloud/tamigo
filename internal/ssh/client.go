@@ -24,6 +24,8 @@ const (
 	DefaultClientVersion = "SSH-2.0-Tamio"
 	// DefaultMaxCommandOutputBytes caps stdout/stderr captured per RunCommand call (16 MiB).
 	DefaultMaxCommandOutputBytes = 16 * 1024 * 1024
+	// DefaultCommandTeardownTimeout bounds waiting for SSH session cleanup when a command is cancelled.
+	DefaultCommandTeardownTimeout = 200 * time.Millisecond
 )
 
 type cappedBuffer struct {
@@ -310,35 +312,127 @@ func (c *Client) Close() error {
 	return firstErr
 }
 
+// RunCommandOptions configures cancellation and teardown behavior for RunCommandWithOptions.
+type RunCommandOptions struct {
+	// CloseClientOnCancel closes the underlying SSH client transport if ctx is cancelled
+	// while NewSession, Start, Wait, or Close is blocked on a stalled/blackholed peer.
+	CloseClientOnCancel bool
+	// TeardownTimeout bounds waiting for session cleanup on cancellation or close
+	// (defaults to DefaultCommandTeardownTimeout).
+	TeardownTimeout time.Duration
+}
+
 // RunCommand executes cmd in a fresh SSH exec session and returns its captured
 // stdout, stderr, and exit code.
 //
 // When the remote command runs and exits with a non-zero status code, RunCommand
 // returns (stdout, stderr, exitCode, nil). Transport failures, context cancellation,
 // or signal termination without exit code return a non-nil error.
+// Context cancellation covers the full lifecycle: NewSession, Start, Wait, and Close.
 func (c *Client) RunCommand(ctx context.Context, cmd string) (stdout, stderr string, exitCode int, err error) {
+	return c.RunCommandWithOptions(ctx, cmd, RunCommandOptions{})
+}
+
+// RunCommandWithOptions executes cmd with configurable cancellation and teardown behavior.
+func (c *Client) RunCommandWithOptions(ctx context.Context, cmd string, opts RunCommandOptions) (stdout, stderr string, exitCode int, err error) {
 	if c == nil || c.raw == nil {
 		return "", "", -1, ErrSessionClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return "", "", -1, err
 	}
 
-	session, err := c.raw.NewSession()
-	if err != nil {
-		return "", "", -1, fmt.Errorf("ssh: open exec session: %w", err)
+	teardown := opts.TeardownTimeout
+	if teardown <= 0 {
+		teardown = DefaultCommandTeardownTimeout
 	}
-	defer session.Close()
+
+	closeSessionBounded := func(s *ssh.Session) {
+		if s == nil {
+			return
+		}
+		closed := make(chan struct{})
+		go func() {
+			_ = s.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(teardown):
+			if opts.CloseClientOnCancel {
+				_ = c.Close()
+			}
+		}
+	}
+
+	// Stage 1: NewSession under ctx.
+	type sessionResult struct {
+		session *ssh.Session
+		err     error
+	}
+	sessCh := make(chan sessionResult, 1)
+	go func() {
+		s, sErr := c.raw.NewSession()
+		sessCh <- sessionResult{session: s, err: sErr}
+	}()
+
+	var session *ssh.Session
+	select {
+	case res := <-sessCh:
+		if res.err != nil {
+			return "", "", -1, fmt.Errorf("ssh: open exec session: %w", res.err)
+		}
+		session = res.session
+	case <-ctx.Done():
+		if opts.CloseClientOnCancel {
+			_ = c.Close()
+		}
+		go func() {
+			if res := <-sessCh; res.session != nil {
+				_ = res.session.Close()
+			}
+		}()
+		return "", "", -1, ctx.Err()
+	}
 
 	outBuf := &cappedBuffer{max: DefaultMaxCommandOutputBytes}
 	errBuf := &cappedBuffer{max: DefaultMaxCommandOutputBytes}
 	session.Stdout = outBuf
 	session.Stderr = errBuf
 
-	if err := session.Start(cmd); err != nil {
-		return "", "", -1, fmt.Errorf("ssh: start command: %w", err)
+	// Stage 2: session.Start under ctx.
+	startCh := make(chan error, 1)
+	go func() {
+		startCh <- session.Start(cmd)
+	}()
+
+	select {
+	case startErr := <-startCh:
+		if startErr != nil {
+			closeSessionBounded(session)
+			return "", "", -1, fmt.Errorf("ssh: start command: %w", startErr)
+		}
+	case <-ctx.Done():
+		if opts.CloseClientOnCancel {
+			_ = c.Close()
+		}
+		go func() {
+			_ = session.Close()
+		}()
+		select {
+		case <-startCh:
+		case <-time.After(teardown):
+			if opts.CloseClientOnCancel {
+				_ = c.Close()
+			}
+		}
+		return outBuf.String(), errBuf.String(), -1, ctx.Err()
 	}
 
+	// Stage 3: session.Wait under ctx.
 	done := make(chan error, 1)
 	go func() {
 		done <- session.Wait()
@@ -346,6 +440,7 @@ func (c *Client) RunCommand(ctx context.Context, cmd string) (stdout, stderr str
 
 	select {
 	case waitErr := <-done:
+		closeSessionBounded(session)
 		if waitErr == nil {
 			return outBuf.String(), errBuf.String(), 0, nil
 		}
@@ -361,7 +456,10 @@ func (c *Client) RunCommand(ctx context.Context, cmd string) (stdout, stderr str
 		}()
 		select {
 		case <-done:
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(teardown):
+			if opts.CloseClientOnCancel {
+				_ = c.Close()
+			}
 		}
 		return outBuf.String(), errBuf.String(), -1, ctx.Err()
 	}

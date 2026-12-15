@@ -941,7 +941,13 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 	}
 
 	isSameServer := sameMachine(*req.From, *req.To)
-	destCanon := canonicalRemotePath(dstClient, req.Destination)
+	var destCanon string
+	if isSameServer {
+		destCanon, err = canonicalRemotePath(dstClient, req.Destination)
+		if err != nil {
+			return err
+		}
+	}
 
 	var totalBytes int64
 	var totalFiles int
@@ -979,15 +985,23 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		}
 		target := path.Join(req.Destination, name)
 		if isSameServer {
-			srcCanon := canonicalRemotePath(srcClient, src)
-			targetCanon := path.Join(destCanon, name)
-			if targetCanon == srcCanon {
-				return fmt.Errorf("%w: refusing to relay %q onto itself", ErrInvalidPath, src)
+			srcCanon, err := canonicalRemotePath(srcClient, src)
+			if err != nil {
+				return err
 			}
-			if info.IsDir() {
-				srcPrefix := strings.TrimSuffix(srcCanon, "/") + "/"
-				if destCanon == srcCanon || strings.HasPrefix(destCanon+"/", srcPrefix) || strings.HasPrefix(targetCanon+"/", srcPrefix) {
-					return fmt.Errorf("%w: refusing to relay directory %q into itself (%q)", ErrInvalidPath, src, target)
+			targetCanon := path.Join(destCanon, name)
+			if err := sameServerConflict(srcCanon, destCanon, targetCanon, info.IsDir()); err != nil {
+				return err
+			}
+			if targetInfo, statErr := dstClient.raw.Lstat(target); statErr == nil {
+				if targetInfo.Mode()&fs.ModeSymlink == 0 || !needsClear {
+					targetReal, err := canonicalRemotePath(dstClient, target)
+					if err != nil {
+						return err
+					}
+					if err := sameServerConflict(srcCanon, destCanon, targetReal, info.IsDir()); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -1104,7 +1118,7 @@ func closeOnCancel(ctx context.Context, clients ...*Client) func() {
 		case <-ctx.Done():
 			for _, c := range clients {
 				if c != nil {
-					_ = c.Close()
+					go func(cl *Client) { _ = cl.Close() }(c)
 				}
 			}
 		case <-done:
@@ -1158,20 +1172,45 @@ func remoteTempSibling(dstPath string) string {
 	return path.Join(path.Dir(dstPath), ".tamio-part-"+uuid.NewString())
 }
 
+type remoteRenamer interface {
+	PosixRename(oldname, newname string) error
+	Rename(oldname, newname string) error
+	Lstat(p string) (os.FileInfo, error)
+	Remove(path string) error
+}
+
 func atomicRemoteRename(client *Client, tmpPath, dstPath string) error {
-	if err := client.raw.PosixRename(tmpPath, dstPath); err == nil {
+	if client == nil || client.raw == nil {
+		return fmt.Errorf("sftp: client is closed")
+	}
+	return atomicRemoteRenameOps(client.raw, tmpPath, dstPath)
+}
+
+func atomicRemoteRenameOps(ops remoteRenamer, tmpPath, dstPath string) error {
+	if err := ops.PosixRename(tmpPath, dstPath); err == nil {
 		return nil
 	}
-	renameErr := client.raw.Rename(tmpPath, dstPath)
+	renameErr := ops.Rename(tmpPath, dstPath)
 	if renameErr == nil {
 		return nil
 	}
-	// Standard SFTP v3 Rename fails when dstPath already exists; remove then rename.
-	if _, statErr := client.raw.Lstat(dstPath); statErr == nil {
-		if rmErr := client.raw.Remove(dstPath); rmErr != nil {
-			return rmErr
+	// Standard SFTP v3 Rename fails when dstPath already exists.
+	// Never unconditionally delete dstPath before Rename(tmpPath, dstPath) succeeds:
+	// move existing dstPath to a sibling backup first, rename tmpPath -> dstPath,
+	// then delete the backup. On failure, restore the backup so dstPath is never lost.
+	if _, statErr := ops.Lstat(dstPath); statErr == nil {
+		bakPath := dstPath + ".tamigo-bak." + uuid.NewString()
+		if bakErr := ops.Rename(dstPath, bakPath); bakErr != nil {
+			return fmt.Errorf("sftp: backup existing %q before replace: %w", dstPath, bakErr)
 		}
-		return client.raw.Rename(tmpPath, dstPath)
+		if err := ops.Rename(tmpPath, dstPath); err != nil {
+			if restoreErr := ops.Rename(bakPath, dstPath); restoreErr != nil {
+				return fmt.Errorf("sftp: commit %q -> %q failed (%w) and restore backup %q failed (%w)", tmpPath, dstPath, err, bakPath, restoreErr)
+			}
+			return err
+		}
+		_ = ops.Remove(bakPath)
+		return nil
 	}
 	return renameErr
 }
@@ -1190,11 +1229,48 @@ func sameMachine(a, b domain.Machine) bool {
 	return errA == nil && errB == nil && portA == portB
 }
 
-func canonicalRemotePath(client *Client, p string) string {
-	if rp, err := client.raw.RealPath(p); err == nil && rp != "" {
-		return path.Clean(rp)
+func canonicalRemotePath(client *Client, p string) (string, error) {
+	if client == nil || client.raw == nil {
+		return "", fmt.Errorf("%w: client is closed", ErrInvalidPath)
 	}
-	return path.Clean(p)
+	rp, err := client.raw.RealPath(p)
+	if err != nil {
+		return "", fmt.Errorf("%w: canonicalize remote path %q: %w", ErrInvalidPath, p, err)
+	}
+	rp = strings.TrimSpace(rp)
+	if rp == "" {
+		return "", fmt.Errorf("%w: canonicalize remote path %q returned empty path", ErrInvalidPath, p)
+	}
+	return path.Clean(rp), nil
+}
+
+func isSameOrDescendantPath(child, ancestor string) bool {
+	c := path.Clean(child)
+	a := path.Clean(ancestor)
+	if c == a {
+		return true
+	}
+	if a == "/" {
+		return strings.HasPrefix(c, "/")
+	}
+	return strings.HasPrefix(c, a+"/")
+}
+
+func sameServerConflict(srcCanon, destCanon, targetCanon string, srcIsDir bool) error {
+	srcC := path.Clean(srcCanon)
+	destC := path.Clean(destCanon)
+	targetC := path.Clean(targetCanon)
+
+	if targetC == srcC {
+		return fmt.Errorf("%w: refusing to relay %q onto itself", ErrInvalidPath, srcC)
+	}
+	if isSameOrDescendantPath(targetC, srcC) || (srcIsDir && isSameOrDescendantPath(destC, srcC)) {
+		return fmt.Errorf("%w: refusing to relay %q into descendant %q", ErrInvalidPath, srcC, targetC)
+	}
+	if isSameOrDescendantPath(srcC, targetC) {
+		return fmt.Errorf("%w: refusing to relay %q onto ancestor %q", ErrInvalidPath, srcC, targetC)
+	}
+	return nil
 }
 
 func measureLocalPath(ctx context.Context, root string) (int64, int, error) {

@@ -562,3 +562,119 @@ func TestL1AddIdentityGenerateErrorScrubbed(t *testing.T) {
 		t.Fatalf("expected GenerateEd25519 to reject newline in comment")
 	}
 }
+
+func TestH11AlwaysTokenBindingPersistsAcrossRestart(t *testing.T) {
+	store := &memApprovalStore{}
+	snippets := newMemSnippetStore()
+	approver1 := &fakeApprover{
+		fn: func(_ context.Context, req domain.MCPApprovalRequest) (domain.MCPApprovalDecision, error) {
+			return domain.MCPApprovalDecision{RequestID: req.ID, Approved: true, Scope: domain.ApprovalAlways}, nil
+		},
+	}
+	srv1, err := NewServer(Backend{
+		Snippets:  snippets,
+		Approver:  approver1,
+		Approvals: store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 1: %v", err)
+	}
+
+	// Grant Always approval to a token-bound session ("codex-cli", "secret-token-alpha").
+	sess1 := initSession(t, srv1, "codex-cli", "secret-token-alpha")
+	if _, isErr := callTool(t, srv1, sess1, "add_snippet", map[string]any{"name": "s1", "code": "ls"}); isErr {
+		t.Fatalf("initial token-bound call failed")
+	}
+	if approver1.count() != 1 {
+		t.Fatalf("expected 1 prompt, got %d", approver1.count())
+	}
+
+	// Simulate full process restart: brand new Server + ApprovalManager backed by the SAME store.
+	approver2 := &fakeApprover{
+		fn: func(_ context.Context, req domain.MCPApprovalRequest) (domain.MCPApprovalDecision, error) {
+			return domain.MCPApprovalDecision{RequestID: req.ID, Approved: false}, nil
+		},
+	}
+	srv2, err := NewServer(Backend{
+		Snippets:  snippets,
+		Approver:  approver2,
+		Approvals: store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 2 (restart): %v", err)
+	}
+
+	// 1. Unbound IsAllowed("codex-cli") MUST be false after restart.
+	if srv2.Approvals().IsAllowed("codex-cli") {
+		t.Fatal("token-bound Always approval silently downgraded to unbound IsAllowed after restart")
+	}
+
+	// 2. Token-less client spoofing "codex-cli" after restart MUST be prompted/denied!
+	noTokSess := initSession(t, srv2, "codex-cli", "")
+	if txt, isErr := callTool(t, srv2, noTokSess, "add_snippet", map[string]any{"name": "s2", "code": "id"}); !isErr || !strings.Contains(txt, "declined") {
+		t.Fatalf("token-less client reused token-bound Always after restart: isErr=%v txt=%q", isErr, txt)
+	}
+	if approver2.count() != 1 {
+		t.Fatalf("expected token-less client to be prompted after restart, got %d prompts", approver2.count())
+	}
+
+	// 3. Wrong-token client spoofing "codex-cli" after restart MUST be prompted/denied!
+	wrongTokSess := initSession(t, srv2, "codex-cli", "wrong-token")
+	if txt, isErr := callTool(t, srv2, wrongTokSess, "add_snippet", map[string]any{"name": "s3", "code": "id"}); !isErr || !strings.Contains(txt, "declined") {
+		t.Fatalf("wrong-token client reused token-bound Always after restart: isErr=%v txt=%q", isErr, txt)
+	}
+	if approver2.count() != 2 {
+		t.Fatalf("expected wrong-token client to be prompted after restart, got %d prompts", approver2.count())
+	}
+
+	// 4. Legitimate client with matching token MUST still be authorized without prompting!
+	goodTokSess := initSession(t, srv2, "codex-cli", "secret-token-alpha")
+	if txt, isErr := callTool(t, srv2, goodTokSess, "add_snippet", map[string]any{"name": "s4", "code": "pwd"}); isErr {
+		t.Fatalf("matching-token client failed after restart: %s", txt)
+	}
+	if approver2.count() != 2 {
+		t.Fatalf("matching-token client should not have been prompted after restart, got %d prompts", approver2.count())
+	}
+
+	// 5. Public listing returns clean client name without internal binding suffix, and Revoke works cleanly.
+	clients := srv2.Approvals().AlwaysAllowedClients()
+	if len(clients) != 1 || clients[0] != "codex-cli" {
+		t.Fatalf("AlwaysAllowedClients = %v, want [codex-cli]", clients)
+	}
+	if err := srv2.Approvals().Revoke(context.Background(), "codex-cli"); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if txt, isErr := callTool(t, srv2, goodTokSess, "add_snippet", map[string]any{"name": "s5", "code": "id"}); !isErr || !strings.Contains(txt, "declined") {
+		t.Fatalf("revoked client was still allowed: isErr=%v txt=%q", isErr, txt)
+	}
+
+	// 6. Malformed persisted token binding MUST fail closed on reload (never downgrade to unbound).
+	badStore := &memApprovalStore{
+		approvals: []domain.MCPApproval{{
+			ID:        uuid.New(),
+			Client:    "codex-cli#token-sha256:not-valid-hex",
+			Scope:     domain.ApprovalAlways,
+			GrantedAt: time.Now().UTC(),
+		}},
+	}
+	if _, err := NewApprovalManager(approver2, badStore, time.Second, nil); err == nil {
+		t.Fatal("expected NewApprovalManager to reject malformed persisted token binding fail-closed")
+	}
+
+	// 7. Live client trying to forge internal #token-sha256: separator in clientInfo.name cannot persist Always.
+	forgedApprover := &fakeApprover{
+		fn: func(_ context.Context, req domain.MCPApprovalRequest) (domain.MCPApprovalDecision, error) {
+			return domain.MCPApprovalDecision{RequestID: req.ID, Approved: true, Scope: domain.ApprovalAlways}, nil
+		},
+	}
+	forgedStore := &memApprovalStore{}
+	forgedSrv, err := NewServer(Backend{Snippets: newMemSnippetStore(), Approver: forgedApprover, Approvals: forgedStore})
+	if err != nil {
+		t.Fatalf("NewServer forged: %v", err)
+	}
+	forgedSess := initSession(t, forgedSrv, "victim#token-sha256:"+strings.Repeat("a", 64), "")
+	_, _ = callTool(t, forgedSrv, forgedSess, "add_snippet", map[string]any{"name": "f1", "code": "ls"})
+	if len(forgedStore.approvals) != 0 {
+		t.Fatalf("forged client name containing binding separator must never persist: %+v", forgedStore.approvals)
+	}
+}

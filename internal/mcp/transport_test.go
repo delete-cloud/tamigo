@@ -279,3 +279,82 @@ func TestDefaultEndpointPathBrand(t *testing.T) {
 		}
 	}
 }
+
+func TestH11UnixSocketMaxConnectionsCapEnforced(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket transport test runs on unix platforms")
+	}
+
+	srv, err := NewServer(Backend{
+		MaxConnections: 4,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	sockPath := filepath.Join(shortTempDir(t), "cap.sock")
+	tr, err := StartTransport(srv, sockPath)
+	if err != nil {
+		t.Fatalf("StartTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// Open 4 idle Unix socket connections (filling the configured cap of 4).
+	conns := make([]net.Conn, 0, 4)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < 4; i++ {
+		c, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatalf("dial unix #%d: %v", i, err)
+		}
+		// Send one ping to ensure the server has accepted and registered the connection.
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(c, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
+		if _, err := bufio.NewReader(c).ReadString('\n'); err != nil {
+			t.Fatalf("ping #%d: %v", i, err)
+		}
+		_ = c.SetDeadline(time.Time{})
+		conns = append(conns, c)
+	}
+
+	// 5th connection MUST be closed immediately by the server without replying to ping.
+	extra, err := net.Dial("unix", sockPath)
+	if err == nil {
+		_ = extra.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = io.WriteString(extra, `{"jsonrpc":"2.0","id":99,"method":"ping"}`+"\n")
+		line, rerr := bufio.NewReader(extra).ReadString('\n')
+		_ = extra.Close()
+		if rerr == nil && strings.Contains(line, `"id":99`) {
+			t.Fatalf("5th unix connection succeeded despite MaxConnections=4: %s", line)
+		}
+	}
+
+	// Closing one idle connection frees a slot so a new connection succeeds.
+	_ = conns[0].Close()
+	conns = conns[1:]
+
+	var ok bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, derr := net.Dial("unix", sockPath)
+		if derr != nil {
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
+		_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = io.WriteString(c, `{"jsonrpc":"2.0","id":100,"method":"ping"}`+"\n")
+		line, rerr := bufio.NewReader(c).ReadString('\n')
+		_ = c.Close()
+		if rerr == nil && strings.Contains(line, `"id":100`) {
+			ok = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !ok {
+		t.Fatal("failed to serve new unix connection after freeing a slot below MaxConnections")
+	}
+}

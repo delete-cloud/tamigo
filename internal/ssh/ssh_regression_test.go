@@ -6,10 +6,13 @@ import (
 	"crypto/rsa"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -268,4 +271,136 @@ func TestRunCommandOutputCapAndCancelPromptness(t *testing.T) {
 	if len(out) > DefaultMaxCommandOutputBytes {
 		t.Fatalf("RunCommand output exceeded cap: len=%d cap=%d", len(out), DefaultMaxCommandOutputBytes)
 	}
+}
+
+func startStallingSSHPeer(t *testing.T, stallStage string) (string, int) {
+	t.Helper()
+	sc := &ssh.ServerConfig{NoClientAuth: true}
+	sc.AddHostKey(newSigner(t))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, sc)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					if stallStage == "new_session" {
+						// Never accept or reject NewSession until connection closes.
+						_ = sConn.Wait()
+						return
+					}
+					ch, chReqs, err := newCh.Accept()
+					if err != nil {
+						return
+					}
+					defer ch.Close()
+					for req := range chReqs {
+						if req.Type == "exec" {
+							if stallStage == "start" {
+								// Never reply to exec request until connection closes.
+								_ = sConn.Wait()
+								return
+							}
+							_ = req.Reply(true, nil)
+							// Never send exit-status or close channel until connection closes.
+							_ = sConn.Wait()
+							return
+						}
+					}
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	h, pStr, _ := net.SplitHostPort(ln.Addr().String())
+	p, _ := strconv.Atoi(pStr)
+	return h, p
+}
+
+func TestH7RunCommandCancelCoversNewSessionStartAndWaitOnStalledPeer(t *testing.T) {
+	for _, stage := range []string{"new_session", "start", "wait"} {
+		t.Run("stall_at_"+stage, func(t *testing.T) {
+			host, port := startStallingSSHPeer(t, stage)
+			m := makeMachine(host, port)
+			m.SetSignsInWithoutCredentials(true)
+			checker, _ := NewTOFUChecker(NewMemoryKnownHostStore(), true)
+			c, err := Dial(context.Background(), DialOptions{
+				Machine:        m,
+				HostKeyChecker: checker,
+			})
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer c.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+			defer cancel()
+
+			done := make(chan error, 1)
+			go func() {
+				_, _, _, runErr := c.RunCommand(ctx, "echo hello")
+				done <- runErr
+			}()
+
+			select {
+			case runErr := <-done:
+				if !errors.Is(runErr, context.DeadlineExceeded) {
+					t.Fatalf("stage %s: expected DeadlineExceeded, got %v", stage, runErr)
+				}
+			case <-time.After(1 * time.Second):
+				_ = c.Close()
+				t.Fatalf("stage %s: RunCommand hung past ctx deadline on stalled SSH peer", stage)
+			}
+		})
+	}
+
+	t.Run("close_client_on_cancel_unblocks_stalled_transport", func(t *testing.T) {
+		host, port := startStallingSSHPeer(t, "new_session")
+		m := makeMachine(host, port)
+		m.SetSignsInWithoutCredentials(true)
+		checker, _ := NewTOFUChecker(NewMemoryKnownHostStore(), true)
+		c, err := Dial(context.Background(), DialOptions{
+			Machine:        m,
+			HostKeyChecker: checker,
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer c.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+
+		_, _, _, runErr := c.RunCommandWithOptions(ctx, "echo hi", RunCommandOptions{
+			CloseClientOnCancel: true,
+			TeardownTimeout:     50 * time.Millisecond,
+		})
+		if !errors.Is(runErr, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", runErr)
+		}
+		// Underlying client must now be closed so subsequent requests fail immediately.
+		if _, _, reqErr := c.RawClient().SendRequest("keepalive@openssh.com", true, nil); reqErr == nil {
+			t.Fatal("expected CloseClientOnCancel to close underlying SSH transport")
+		}
+	})
 }

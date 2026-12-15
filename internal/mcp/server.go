@@ -23,6 +23,7 @@ type Server struct {
 	now                func() time.Time
 	definitions        []ToolDefinition
 	toolSem            chan struct{}
+	maxConnections     int
 	maxConnConcurrency int
 	maxRunOutputBytes  int
 }
@@ -54,6 +55,10 @@ func NewServer(backend Backend) (*Server, error) {
 			deviceName = "tamigo"
 		}
 	}
+	maxConns := backend.MaxConnections
+	if maxConns <= 0 {
+		maxConns = MaxConnections
+	}
 	maxGlobalTools := backend.MaxConcurrentTools
 	if maxGlobalTools <= 0 {
 		maxGlobalTools = DefaultMaxGlobalConcurrentTools
@@ -75,6 +80,7 @@ func NewServer(backend Backend) (*Server, error) {
 		now:                now,
 		definitions:        ToolDefinitions(),
 		toolSem:            make(chan struct{}, maxGlobalTools),
+		maxConnections:     maxConns,
 		maxConnConcurrency: maxConn,
 		maxRunOutputBytes:  maxRunOut,
 	}, nil

@@ -111,6 +111,8 @@ type ApprovalStore interface {
 }
 
 const (
+	// MaxConnections is the default cap on concurrent accepted MCP transport connections.
+	MaxConnections = 64
 	// DefaultMaxConnConcurrentRequests caps concurrent in-flight requests per MCP connection.
 	DefaultMaxConnConcurrentRequests = 16
 	// DefaultMaxGlobalConcurrentTools caps concurrent MCP tool invocations across all connections.
@@ -144,6 +146,7 @@ type Backend struct {
 	ServerVersion               string
 	DeviceName                  string
 	ApprovalTimeout             time.Duration
+	MaxConnections              int
 	MaxConnConcurrentRequests   int
 	MaxConcurrentTools          int
 	MaxRunOutputBytes           int
