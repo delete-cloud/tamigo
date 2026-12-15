@@ -1979,3 +1979,147 @@ func TestC2bPendingPublishedScopeIsolatesSFTPUsernameAndOptions(t *testing.T) {
 		t.Fatal("DeleteBackupProfile did not purge pending published scope with matching profile ID prefix")
 	}
 }
+
+func TestC2bPendingPublishedScopePreservesRawWhitespace(t *testing.T) {
+	profID := uuid.New()
+	base := domain.BackupProfile{
+		ID:          profID,
+		Name:        "Raw Scope",
+		Scheme:      "webdav",
+		Endpoint:    "https://dav.example.com",
+		Bucket:      "team-bucket",
+		Region:      "us-east-1",
+		Host:        "sftp.example.com",
+		Port:        22,
+		Root:        "tamio-sync",
+		Username:    "alice",
+		AccessKeyID: "AKIAEXAMPLE",
+		ClientID:    "client-1",
+		Options: map[string]string{
+			"extra_ns": "ns-a",
+			"prefix":   "v1",
+		},
+	}
+	baseKey := pendingPublishedScopeKey(base)
+	if !strings.HasPrefix(baseKey, profID.String()+"|") {
+		t.Fatalf("scope key missing profile ID prefix: %q", baseKey)
+	}
+
+	variants := []struct {
+		name   string
+		mutate func(*domain.BackupProfile)
+	}{
+		{
+			name: "leading whitespace in Root",
+			mutate: func(p *domain.BackupProfile) {
+				p.Root = " tamio-sync"
+			},
+		},
+		{
+			name: "trailing whitespace in Root",
+			mutate: func(p *domain.BackupProfile) {
+				p.Root = "tamio-sync "
+			},
+		},
+		{
+			name: "leading whitespace in Username",
+			mutate: func(p *domain.BackupProfile) {
+				p.Username = " alice"
+			},
+		},
+		{
+			name: "trailing whitespace in Username",
+			mutate: func(p *domain.BackupProfile) {
+				p.Username = "alice "
+			},
+		},
+		{
+			name: "whitespace in Options value",
+			mutate: func(p *domain.BackupProfile) {
+				p.Options = map[string]string{
+					"extra_ns": "ns-a ",
+					"prefix":   "v1",
+				}
+			},
+		},
+		{
+			name: "whitespace in Options key",
+			mutate: func(p *domain.BackupProfile) {
+				p.Options = map[string]string{
+					" extra_ns ": "ns-a",
+					"prefix":     "v1",
+				}
+			},
+		},
+		{
+			name: "whitespace in Endpoint",
+			mutate: func(p *domain.BackupProfile) {
+				p.Endpoint = " https://dav.example.com "
+			},
+		},
+		{
+			name: "whitespace in Bucket",
+			mutate: func(p *domain.BackupProfile) {
+				p.Bucket = "team-bucket "
+			},
+		},
+		{
+			name: "whitespace in Region",
+			mutate: func(p *domain.BackupProfile) {
+				p.Region = " us-east-1"
+			},
+		},
+		{
+			name: "whitespace in Host",
+			mutate: func(p *domain.BackupProfile) {
+				p.Host = "sftp.example.com "
+			},
+		},
+		{
+			name: "whitespace in AccessKeyID",
+			mutate: func(p *domain.BackupProfile) {
+				p.AccessKeyID = " AKIAEXAMPLE"
+			},
+		},
+		{
+			name: "whitespace in ClientID",
+			mutate: func(p *domain.BackupProfile) {
+				p.ClientID = "client-1 "
+			},
+		},
+		{
+			name: "whitespace and casing in Scheme",
+			mutate: func(p *domain.BackupProfile) {
+				p.Scheme = " WebDAV "
+			},
+		},
+	}
+
+	seen := map[string]string{baseKey: "base"}
+	for _, tc := range variants {
+		p := base
+		tc.mutate(&p)
+		got := pendingPublishedScopeKey(p)
+		if prev, dup := seen[got]; dup {
+			t.Errorf("%s collided with %s on scope key %q", tc.name, prev, got)
+		}
+		seen[got] = tc.name
+	}
+
+	// Forbidden secret option keys (even with surrounding whitespace/mixed case)
+	// MUST still be filtered out and never leak into the scope key.
+	withSecrets := base
+	withSecrets.Options = map[string]string{
+		"extra_ns":            "ns-a",
+		"prefix":              "v1",
+		" password ":          "top-secret-password",
+		" SECRET_ACCESS_KEY ": "top-secret-key",
+	}
+	secretKey := pendingPublishedScopeKey(withSecrets)
+	if secretKey != baseKey {
+		t.Fatalf("forbidden secret options altered scope key:\ngot:  %q\nwant: %q", secretKey, baseKey)
+	}
+	if strings.Contains(secretKey, "top-secret") {
+		t.Fatalf("scope key leaked secret option value: %q", secretKey)
+	}
+}

@@ -453,11 +453,11 @@ func pendingPublishedScopeKey(p domain.BackupProfile) string {
 	if len(p.Options) > 0 {
 		opts = make([]scopeOption, 0, len(p.Options))
 		for k, v := range p.Options {
-			if domain.IsForbiddenProfileOptionKey(k) {
+			if domain.IsForbiddenProfileOptionKey(strings.TrimSpace(k)) {
 				continue
 			}
 			opts = append(opts, scopeOption{
-				K: strings.TrimSpace(k),
+				K: k,
 				V: v,
 			})
 		}
@@ -469,6 +469,7 @@ func pendingPublishedScopeKey(p domain.BackupProfile) string {
 		})
 	}
 	payload := struct {
+		ID          string        `json:"id"`
 		Scheme      string        `json:"scheme"`
 		Endpoint    string        `json:"endpoint,omitempty"`
 		Bucket      string        `json:"bucket,omitempty"`
@@ -481,16 +482,17 @@ func pendingPublishedScopeKey(p domain.BackupProfile) string {
 		ClientID    string        `json:"clientId,omitempty"`
 		Options     []scopeOption `json:"options,omitempty"`
 	}{
-		Scheme:      strings.ToLower(strings.TrimSpace(p.Scheme)),
-		Endpoint:    strings.TrimSpace(p.Endpoint),
-		Bucket:      strings.TrimSpace(p.Bucket),
-		Region:      strings.TrimSpace(p.Region),
-		Host:        strings.TrimSpace(p.Host),
+		ID:          p.ID.String(),
+		Scheme:      p.Scheme,
+		Endpoint:    p.Endpoint,
+		Bucket:      p.Bucket,
+		Region:      p.Region,
+		Host:        p.Host,
 		Port:        p.Port,
-		Root:        strings.TrimSpace(p.Root),
-		Username:    strings.TrimSpace(p.Username),
-		AccessKeyID: strings.TrimSpace(p.AccessKeyID),
-		ClientID:    strings.TrimSpace(p.ClientID),
+		Root:        p.Root,
+		Username:    p.Username,
+		AccessKeyID: p.AccessKeyID,
+		ClientID:    p.ClientID,
 		Options:     opts,
 	}
 	raw, err := json.Marshal(payload)
