@@ -135,7 +135,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: ${{ runner.environment != 'self-hosted' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_targets }}
@@ -148,6 +148,7 @@ jobs:
         with:
           tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
         with:
           workspaces: internal/opendalnative/desktopffi/rust
           key: release-${{ matrix.id }}
@@ -242,9 +243,10 @@ jobs:
   build-ios:
     name: Release iOS (unsigned IPA)
     needs: [prepare, verify]
-    # Release workflow only runs on maintainer tag pushes (v*) or workflow_dispatch.
-    # Route upstream iOS builds to kinadeAir and fall back to macos-latest on forks.
-    runs-on: ${{ (github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') || 'macos-latest' }}
+    # Use GitHub-hosted macos-latest (which ships the pre-installed Xcode iOS platform
+    # disk image required by xcodebuild -destination generic/platform=iOS). Switch to
+    # kinadeAir once `xcodebuild -downloadPlatform iOS` is installed on that host.
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
