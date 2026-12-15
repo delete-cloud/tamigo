@@ -69,10 +69,10 @@ fn operators() -> &'static RwLock<HashMap<u64, Arc<Operator>>> {
 
 fn ensure_initialized() {
     INIT_ONCE.call_once(|| {
-        // Install rustls ring provider process-wide so no TLS caller panics when
-        // aws-lc-rs is disabled. Ignore Err if another component installed one first.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install rustls aws-lc-rs provider process-wide (reusing the same
+        // aws-lc-rs crypto backend already pulled in by russh/sftp so we don't
+        // ship a duplicate ring stack). Ignore Err if another component installed one first.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         // Explicitly register OpenDAL services & default transports: required when
         // default-features = false and prevents linker stripping of ctor hooks in staticlib.
         opendal::install_default();
@@ -98,8 +98,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, FfiError> {
 fn shared_http_client() -> Result<reqwest::Client, FfiError> {
     ensure_initialized();
     let res = HTTP_CLIENT.get_or_init(|| {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let root_store = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };

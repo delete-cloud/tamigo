@@ -66,12 +66,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS Universal
+          - name: macOS Apple Silicon (arm64)
             os: macos-latest
-            artifact_name: tamigo-macos-universal
-            mygo_platform: darwin/universal
-            out_dir: build/darwin-universal
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact_name: tamigo-macos-arm64
+            mygo_platform: darwin/arm64
+            goarch: arm64
+            out_dir: build/darwin-arm64
+            rust_targets: aarch64-apple-darwin
+          - name: macOS Intel (x64)
+            os: macos-latest
+            artifact_name: tamigo-macos-x64
+            mygo_platform: darwin/amd64
+            goarch: amd64
+            out_dir: build/darwin-amd64
+            rust_targets: x86_64-apple-darwin
           - name: Linux x86_64
             os: ubuntu-latest
             artifact_name: tamigo-linux-amd64
@@ -107,13 +115,11 @@ jobs:
         shell: bash
         run: go tool mygo build -platform ${{ matrix.mygo_platform }} -skip-installer
 
-      - name: Build tamigo-mcp stdio relay (macOS universal)
+      - name: Build tamigo-mcp stdio relay (macOS)
         if: runner.os == 'macOS'
         run: |
           mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-arm64" ./cmd/tamio-mcp
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-amd64" ./cmd/tamio-mcp
-          lipo -create -output "${{ matrix.out_dir }}/tamigo-mcp" "$RUNNER_TEMP/tamigo-mcp-arm64" "$RUNNER_TEMP/tamigo-mcp-amd64"
+          CGO_ENABLED=0 GOOS=darwin GOARCH="${{ matrix.goarch }}" go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp" ./cmd/tamio-mcp
           chmod +x "${{ matrix.out_dir }}/tamigo-mcp"
 
       - name: Build tamigo-mcp stdio relay (Linux)

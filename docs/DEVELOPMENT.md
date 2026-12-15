@@ -39,14 +39,18 @@ go tool mygo vet
 
 All native build outputs are written under `build/` (configured in [`mygo.json`](../mygo.json)).
 
-### macOS Universal (`Tamigo.app` + `tamigo-*.dmg`)
+### macOS (`arm64` & `x64` separate DMGs)
 
-Requires both `aarch64-apple-darwin` and `x86_64-apple-darwin` Rust targets:
+Build Apple Silicon (`aarch64-apple-darwin`) and Intel (`x86_64-apple-darwin`) disk images separately so each DMG only bundles its own native libraries (`build/darwin-arm64/tamigo-<ver>-arm64.dmg` and `build/darwin-amd64/tamigo-<ver>-amd64.dmg`; releases stage them as `tamigo-<ver>-macos-arm64.dmg` and `tamigo-<ver>-macos-x64.dmg`):
 
 ```sh
+# Apple Silicon (arm64)
 RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
+go tool mygo build -platform darwin/arm64
+
+# Intel (x64 / amd64)
 RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-go tool mygo build -platform darwin/universal
+go tool mygo build -platform darwin/amd64
 ```
 
 ### Linux x86_64 (`.tar.gz`, `.deb`, `.rpm`, `PKGBUILD`)
@@ -73,13 +77,18 @@ go tool mygo build -platform ios
 go tool mygo build -platform ios/simulator
 ```
 
-### Android (16 KB Page-Aligned `tamigo-*.apk` + `tamigo-*.aab`)
+### Android (16 KB Page-Aligned `arm64` APK + Multi-ABI AAB)
 
-Set `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT` to your NDK `27.1.12297006` directory (optionally set `ANDROID_ABIS=arm64-v8a` for single-ABI builds):
+Set `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT` to your NDK `27.1.12297006` directory. `./scripts/build-opendal-android.sh` cleans `jniLibs` before staging so single-ABI APK builds never pick up extra architectures:
 
 ```sh
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-android.sh
+# Slim single-ABI arm64-v8a APK (for direct sideloading; staged in releases as tamigo-<ver>-android-arm64.apk)
+RUST_TOOLCHAIN=stable ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
 go tool mygo build -platform android/arm64
+
+# Full 3-ABI bundle for Play Store delivery (staged in releases as tamigo-<ver>-android.aab)
+RUST_TOOLCHAIN=stable ANDROID_ABIS="arm64-v8a armeabi-v7a x86_64" ./scripts/build-opendal-android.sh
+go tool mygo build -platform android
 ```
 
 ### Standalone MCP Stdio Relay (`tamigo-mcp`)
@@ -102,6 +111,6 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 
 1. `rust-opendal-test` — `cargo test --locked --all-targets` for the OpenDAL FFI crate.
 2. `go-test` — builds `libtamio_opendal.so` and runs `go test -race -count=1 ./...`, `go vet ./...`, and `go tool mygo vet`.
-3. `build-desktop` — packages macOS Universal, Linux x86_64, Windows x86_64, and platform-matched `tamigo-mcp` binaries.
+3. `build-desktop` — packages macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64, and platform-matched `tamigo-mcp` binaries.
 4. `build-ios` — builds `TamioOpenDAL.xcframework`, unsigned `.ipa`, and iOS Simulator `.app`.
 5. `build-android` — builds 16 KB ELF-aligned `libtamio_opendal.so` (`arm64-v8a`) and Android `.apk` + `.aab`.

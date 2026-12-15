@@ -41,6 +41,8 @@ if [ "$PROFILE" = "release" ]; then
   PROFILE_ARGS=(--release)
 fi
 
+# Clean stale ABI directories so single-ABI builds never bundle leftover .so files.
+rm -rf "$JNILIBS_DIR"
 mkdir -p "$JNILIBS_DIR"
 # Android 15+ requires 16 KB ELF LOAD segment alignment for Play Store compliance.
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"

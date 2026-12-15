@@ -57,12 +57,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS Universal
+          - name: macOS Apple Silicon (arm64)
             os: macos-latest
-            id: macos-universal
-            mygo_platform: darwin/universal
-            out_dir: build/darwin-universal
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            id: macos-arm64
+            mygo_platform: darwin/arm64
+            goarch: arm64
+            dmg_arch: arm64
+            lipo_arch: arm64
+            out_dir: build/darwin-arm64
+            rust_targets: aarch64-apple-darwin
+          - name: macOS Intel (x64)
+            os: macos-latest
+            id: macos-x64
+            mygo_platform: darwin/amd64
+            goarch: amd64
+            dmg_arch: x64
+            lipo_arch: x86_64
+            out_dir: build/darwin-amd64
+            rust_targets: x86_64-apple-darwin
           - name: Linux x86_64
             os: ubuntu-latest
             id: linux-amd64
@@ -111,12 +123,22 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p release-stage
-          cp "${{ matrix.out_dir }}"/*.dmg release-stage/
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-arm64" ./cmd/tamio-mcp
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-amd64" ./cmd/tamio-mcp
-          lipo -create -output "$RUNNER_TEMP/tamigo-mcp" "$RUNNER_TEMP/tamigo-mcp-arm64" "$RUNNER_TEMP/tamigo-mcp-amd64"
-          chmod +x "$RUNNER_TEMP/tamigo-mcp"
-          tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ steps.ver.outputs.version }}-darwin-universal.tar.gz" tamigo-mcp
+          DMG_SRC="${{ matrix.out_dir }}/tamigo-${{ steps.ver.outputs.version }}-${{ matrix.goarch }}.dmg"
+          DMG_DST="release-stage/tamigo-${{ steps.ver.outputs.version }}-macos-${{ matrix.dmg_arch }}.dmg"
+          test -f "$DMG_SRC"
+          # Verify the app bundle embeds only its target architecture.
+          APP_BIN="${{ matrix.out_dir }}/Tamigo.app/Contents/MacOS/Tamigo"
+          APP_DYLIB="${{ matrix.out_dir }}/Tamigo.app/Contents/Resources/libtamio_opendal.dylib"
+          test "$(lipo -archs "$APP_BIN")" = "${{ matrix.lipo_arch }}"
+          test "$(lipo -archs "$APP_DYLIB")" = "${{ matrix.lipo_arch }}"
+          cp "$DMG_SRC" "$DMG_DST"
+          if [ "${{ matrix.id }}" = "macos-arm64" ]; then
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-arm64" ./cmd/tamio-mcp
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-amd64" ./cmd/tamio-mcp
+            lipo -create -output "$RUNNER_TEMP/tamigo-mcp" "$RUNNER_TEMP/tamigo-mcp-arm64" "$RUNNER_TEMP/tamigo-mcp-amd64"
+            chmod +x "$RUNNER_TEMP/tamigo-mcp"
+            tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ steps.ver.outputs.version }}-darwin-universal.tar.gz" tamigo-mcp
+          fi
 
       - name: Package desktop & tamigo-mcp release assets (Linux)
         if: runner.os == 'Linux'
@@ -189,7 +211,7 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    name: Release Android (APK + AAB)
+    name: Release Android (arm64 APK + multi-ABI AAB)
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 50
@@ -231,25 +253,50 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build 16 KB aligned libtamio_opendal.so (arm64-v8a)
+        env:
+          ANDROID_ABIS: arm64-v8a
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          rm -rf internal/opendalnative/mobilebridge/kotlin/src/main/jniLibs
+          ./scripts/build-opendal-android.sh
+      - name: Build slim Android arm64 APK
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          go tool mygo build -platform android/arm64 -version "${{ steps.ver.outputs.version }}"
+          mkdir -p release-stage
+          APK_DST="release-stage/tamigo-${{ steps.ver.outputs.version }}-android-arm64.apk"
+          cp "build/android/tamigo-${{ steps.ver.outputs.version }}.apk" "$APK_DST"
+          # Verify single-ABI arm64-v8a packaging (no bloated extra ABIs).
+          APK_LIST="$(unzip -l "$APK_DST")"
+          grep -q "lib/arm64-v8a/libtamio_opendal.so" <<< "$APK_LIST"
+          if grep -qE "lib/(armeabi-v7a|x86_64)/" <<< "$APK_LIST"; then
+            echo "ERROR: arm64 APK unexpectedly contains non-arm64 native libraries" >&2
+            exit 1
+          fi
       - name: Build 16 KB aligned libtamio_opendal.so (arm64-v8a, armeabi-v7a, x86_64)
         env:
           ANDROID_ABIS: arm64-v8a armeabi-v7a x86_64
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          rm -rf internal/opendalnative/mobilebridge/kotlin/src/main/jniLibs
           ./scripts/build-opendal-android.sh
-      - name: Build Android APK & AAB
+      - name: Build full multi-ABI Android AAB
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           go tool mygo build -platform android -version "${{ steps.ver.outputs.version }}"
-      - name: Stage Android artifacts
-        run: |
           mkdir -p release-stage
-          cp "build/android/tamigo-${{ steps.ver.outputs.version }}.apk" "release-stage/tamigo-${{ steps.ver.outputs.version }}-android.apk"
-          if [ -f "build/android/tamigo-${{ steps.ver.outputs.version }}.aab" ]; then
-            cp "build/android/tamigo-${{ steps.ver.outputs.version }}.aab" "release-stage/tamigo-${{ steps.ver.outputs.version }}-android.aab"
-          fi
+          AAB_DST="release-stage/tamigo-${{ steps.ver.outputs.version }}-android.aab"
+          cp "build/android/tamigo-${{ steps.ver.outputs.version }}.aab" "$AAB_DST"
+          # Verify all 3 Play Store ABIs are packaged in the AAB.
+          AAB_LIST="$(unzip -l "$AAB_DST")"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            grep -q "base/lib/${abi}/libtamio_opendal.so" <<< "$AAB_LIST"
+          done
       - name: Upload staged Android assets
         uses: actions/upload-artifact@v4
         with:

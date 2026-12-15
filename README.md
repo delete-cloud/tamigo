@@ -37,17 +37,20 @@
 
 ### 1. Get Tamigo
 
-Download the latest build for your platform from [GitHub Actions artifacts](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) (`tamigo-macos-universal`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
+Download the latest release for your platform from [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) (`tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-*-windows-amd64.zip`, `tamigo-*-linux-amd64.tar.gz`/`.deb`/`.rpm`, `tamigo-*-ios-unsigned.ipa`, `tamigo-*-android-arm64.apk`, or `tamigo-*-android.aab`) or [GitHub Actions artifacts](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) (`tamigo-macos-arm64`, `tamigo-macos-x64`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
 
 <details><summary>Build from source (macOS, Linux, Windows, iOS, Android)</summary>
 
 Requires **Go 1.27.3+** (runs MyGo automatically via `go tool mygo`) and **Rust stable**.
 
 ```sh
-# macOS Universal (.app + .dmg)
+# macOS Apple Silicon (.app + .dmg)
 RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
+go tool mygo build -platform darwin/arm64
+
+# macOS Intel (.app + .dmg)
 RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-go tool mygo build -platform darwin/universal
+go tool mygo build -platform darwin/amd64
 
 # Linux x86_64 (.tar.gz + .deb + .rpm + PKGBUILD)
 RUST_TOOLCHAIN=stable GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
@@ -62,8 +65,8 @@ RUST_TOOLCHAIN=stable ./scripts/build-opendal-ios.sh
 go tool mygo build -platform ios
 go tool mygo build -platform ios/simulator
 
-# Android (16 KB ELF-aligned .apk + .aab)
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-android.sh
+# Android (16 KB ELF-aligned arm64 .apk, or omit /arm64 for multi-ABI .aab)
+RUST_TOOLCHAIN=stable ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
 go tool mygo build -platform android/arm64
 
 # Standalone MCP stdio relay binary
@@ -86,11 +89,11 @@ Enable **Settings → MCP & Approvals → MCP server** on desktop, then register
 
 | Platform | Artifact | Terminal | Secret Storage |
 | :--- | :--- | :--- | :--- |
-| **macOS** `13+` (`arm64` / `amd64`) | `Tamigo.app`, `tamigo-*.dmg`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | macOS Keychain |
+| **macOS** `13+` (`arm64` / `x64`) | `tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | macOS Keychain |
 | **Windows** (`amd64`) | Portable `.zip` (`Tamigo.exe`), `tamigo-mcp.exe` | Ghostty (`plugins/terminal`) | Windows Credential Manager |
 | **Linux** (`amd64`, glibc `>= 2.28`) | `.tar.gz`, `.deb`, `.rpm`, `PKGBUILD`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | Secret Service (`libsecret`) |
-| **iOS** `17+` (`arm64` + Simulator) | Unsigned `tamigo-*.ipa`, Simulator `.app` | Mobile terminal view | iOS Keychain + Face ID / Touch ID |
-| **Android** `API 26+` (`arm64-v8a` / `armeabi-v7a` / `x86_64`) | `tamigo-*.apk`, `tamigo-*.aab` (16 KB aligned) | Mobile terminal view | Android Keystore |
+| **iOS** `17+` (`arm64` + Simulator) | Unsigned `tamigo-*-ios-unsigned.ipa`, Simulator `.app` | Mobile terminal view | iOS Keychain + Face ID / Touch ID |
+| **Android** `API 26+` (`arm64-v8a` / `armeabi-v7a` / `x86_64`) | `tamigo-*-android-arm64.apk`, multi-ABI `tamigo-*-android.aab` (16 KB aligned) | Mobile terminal view | Android Keystore |
 
 <details><summary>More screenshots: Mobile workspace & OpenDAL Backup settings</summary>
 

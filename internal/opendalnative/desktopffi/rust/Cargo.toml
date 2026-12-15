@@ -35,7 +35,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
 ] }
 rustls = { version = "0.23", default-features = false, features = [
-  "ring",
+  "aws_lc_rs",
   "std",
   "tls12",
 ] }
@@ -56,6 +56,9 @@ tempfile = "3"
 
 [profile.release]
 codegen-units = 1
-lto = "thin"
-opt-level = "s"
-strip = "debuginfo"
+lto = "fat"
+opt-level = "z"
+# Keep unwinding enabled: src/lib.rs relies on std::panic::catch_unwind at every
+# extern "C" FFI boundary so Rust panics never crash the host process.
+panic = "unwind"
+strip = "symbols"

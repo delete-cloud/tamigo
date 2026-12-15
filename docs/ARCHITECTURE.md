@@ -35,7 +35,7 @@ tamio-mygo/
 
 ## OpenDAL Native Bridge (`internal/opendalnative`)
 
-All cloud and self-hosted storage backends share a single minimal Rust crate ([`internal/opendalnative/desktopffi/rust/`](../internal/opendalnative/desktopffi/rust/)) compiled with `opendal 0.60` + `rustls` (`ring` provider + `webpki-roots`), keeping zero OpenSSL runtime dependencies.
+All cloud and self-hosted storage backends share a single minimal Rust crate ([`internal/opendalnative/desktopffi/rust/`](../internal/opendalnative/desktopffi/rust/)) compiled with `opendal 0.60` + `rustls` (`aws-lc-rs` provider shared with `russh` + `webpki-roots`), keeping zero OpenSSL runtime dependencies.
 
 | Target | Artifact | Go ↔ Native Binding |
 | :--- | :--- | :--- |

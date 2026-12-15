@@ -37,17 +37,20 @@
 
 ### 1. 获取 Tamigo
 
-前往 [GitHub Actions 构建产物](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) 下载对应平台安装包（`tamigo-macos-universal`、`tamigo-windows-amd64`、`tamigo-linux-amd64`、`tamigo-ios`、`tamigo-android-arm64`），或按下方步骤从源码构建。
+前往 [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) 下载正式版安装包（`tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-*-windows-amd64.zip`、`tamigo-*-linux-amd64.tar.gz`/`.deb`/`.rpm`、`tamigo-*-ios-unsigned.ipa`、`tamigo-*-android-arm64.apk`、`tamigo-*-android.aab`）或 [GitHub Actions 构建产物](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml)（`tamigo-macos-arm64`、`tamigo-macos-x64`、`tamigo-windows-amd64`、`tamigo-linux-amd64`、`tamigo-ios`、`tamigo-android-arm64`），也可按下方步骤从源码构建。
 
 <details><summary>从源码构建（macOS / Linux / Windows / iOS / Android）</summary>
 
 环境要求：**Go 1.27.3+**（通过 `go tool mygo` 自动调用 MyGo CLI）与 **Rust stable**。
 
 ```sh
-# macOS Universal（.app + .dmg）
+# macOS Apple Silicon（.app + .dmg）
 RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
+go tool mygo build -platform darwin/arm64
+
+# macOS Intel（.app + .dmg）
 RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-go tool mygo build -platform darwin/universal
+go tool mygo build -platform darwin/amd64
 
 # Linux x86_64（.tar.gz + .deb + .rpm + PKGBUILD）
 RUST_TOOLCHAIN=stable GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
@@ -62,8 +65,8 @@ RUST_TOOLCHAIN=stable ./scripts/build-opendal-ios.sh
 go tool mygo build -platform ios
 go tool mygo build -platform ios/simulator
 
-# Android（16 KB 页对齐 .apk + .aab）
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-android.sh
+# Android（16 KB 页对齐 arm64 .apk；去掉 /arm64 可构建全三 ABI 的 .aab）
+RUST_TOOLCHAIN=stable ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
 go tool mygo build -platform android/arm64
 
 # 独立 MCP stdio 中继程序
@@ -86,11 +89,11 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/tamigo-mcp ./cmd/tami
 
 | 平台 | 分发产物 | 终端引擎 | 本地密钥库 |
 | :--- | :--- | :--- | :--- |
-| **macOS** `13+`（`arm64` / `amd64`） | `Tamigo.app`、`tamigo-*.dmg`、`tamigo-mcp` | Ghostty（`plugins/terminal`） | macOS 钥匙串 |
+| **macOS** `13+`（`arm64` / `x64`） | `tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-mcp` | Ghostty（`plugins/terminal`） | macOS 钥匙串 |
 | **Windows**（`amd64`） | 便携 `.zip`（`Tamigo.exe`）、`tamigo-mcp.exe` | Ghostty（`plugins/terminal`） | Windows 凭据管理器 |
 | **Linux**（`amd64`，glibc `>= 2.28`） | `.tar.gz`、`.deb`、`.rpm`、`PKGBUILD`、`tamigo-mcp` | Ghostty（`plugins/terminal`） | Secret Service（`libsecret`） |
-| **iOS** `17+`（`arm64` + 模拟器） | 未签名 `tamigo-*.ipa`、模拟器 `.app` | 移动端原生终端视图 | iOS 钥匙串 + Face ID / Touch ID |
-| **Android** `API 26+`（`arm64-v8a` / `armeabi-v7a` / `x86_64`） | `tamigo-*.apk`、`tamigo-*.aab`（16 KB 对齐） | 移动端原生终端视图 | Android Keystore |
+| **iOS** `17+`（`arm64` + 模拟器） | 未签名 `tamigo-*-ios-unsigned.ipa`、模拟器 `.app` | 移动端原生终端视图 | iOS 钥匙串 + Face ID / Touch ID |
+| **Android** `API 26+`（`arm64-v8a` / `armeabi-v7a` / `x86_64`） | `tamigo-*-android-arm64.apk`、多 ABI `tamigo-*-android.aab`（16 KB 对齐） | 移动端原生终端视图 | Android Keystore |
 
 <details><summary>更多截图：移动端界面与 OpenDAL 备份设置</summary>
 
