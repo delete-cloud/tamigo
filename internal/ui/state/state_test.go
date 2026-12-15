@@ -1462,6 +1462,168 @@ func TestC2ExhaustedCASBudgetPreservesConcurrentEditAndDeleteOnNextSync(t *testi
 	}
 }
 
+func TestC2ExhaustedCASBudgetPersistsPendingStampsAcrossRestart(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	dataDir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+
+	var (
+		st1           *AppState
+		editMachineID = uuid.New()
+		delMachineID  = uuid.New()
+		headWrites    atomic.Int32
+	)
+
+	openHooked1 := func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return &hookObjectStore{
+			ObjectStore: nonClosingStore{sharedMem},
+			onWrite: func(objectPath string) {
+				if !strings.Contains(objectPath, "heads/") {
+					return
+				}
+				n := headWrites.Add(1)
+				if m, ok := st1.MachineByID(editMachineID); ok {
+					m.Name = fmt.Sprintf("restart-edited-attempt-%d", n)
+					_ = st1.SaveMachine(m)
+				}
+				if n == 3 {
+					_ = st1.DeleteMachine(delMachineID)
+				}
+			},
+		}, nil
+	}
+
+	v1, err := store.OpenVault(dataDir, ks, store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault #1: %v", err)
+	}
+	st1, err = NewAppState(Options{
+		Vault:           v1,
+		OpenStore:       openHooked1,
+		Debounce:        25 * time.Millisecond,
+		ApprovalTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewAppState #1: %v", err)
+	}
+
+	prof := domain.BackupProfile{
+		ID:          uuid.New(),
+		Name:        "S3-Restart",
+		Scheme:      "s3",
+		Bucket:      "b-restart",
+		Endpoint:    "https://s3.example.com",
+		Region:      "auto",
+		AccessKeyID: "ak",
+	}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+	if err := st1.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	const pass = "sync-c2-restart-passphrase-123"
+	if err := st1.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	// Brand-new machines with NO prior SyncStamp in VaultStore.
+	if err := st1.SaveMachine(domain.Machine{
+		ID: editMachineID, Name: "restart-v1", RemoteAddress: "10.0.1.10", RemotePort: "22",
+	}); err != nil {
+		t.Fatalf("SaveMachine edit: %v", err)
+	}
+	if err := st1.SaveMachine(domain.Machine{
+		ID: delMachineID, Name: "restart-to-delete", RemoteAddress: "10.0.1.11", RemotePort: "22",
+	}); err != nil {
+		t.Fatalf("SaveMachine delete: %v", err)
+	}
+
+	// 1st TriggerSync exhausts the 3-attempt CAS budget on AppState #1.
+	if _, err := st1.TriggerSync(context.Background()); err == nil {
+		t.Fatal("expected 1st TriggerSync to fail after exhausting 3-attempt CAS budget")
+	}
+	if got := headWrites.Load(); got != 3 {
+		t.Fatalf("expected 3 head publishes during exhausted CAS budget, got %d", got)
+	}
+
+	// Simulate full process restart: close AppState #1 (and VaultStore #1) completely,
+	// then reopen VaultStore #2 and AppState #2 from the same encrypted vault.enc!
+	if err := st1.Close(); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	v2, err := store.OpenVault(dataDir, ks, store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault #2: %v", err)
+	}
+	scopeKey := pendingPublishedScopeKey(prof)
+	if pending, ok := v2.PendingPublishedSyncState(scopeKey); !ok || len(pending.Machines) == 0 {
+		t.Fatalf("expected persisted PendingPublishedSyncState on reopened VaultStore, got ok=%v pending=%+v", ok, pending)
+	}
+	syncGenBeforePendingWrite := v2.SyncGeneration()
+	if err := v2.SetPendingPublishedSyncState(scopeKey, func() domain.SyncState {
+		p, _ := v2.PendingPublishedSyncState(scopeKey)
+		return p
+	}()); err != nil {
+		t.Fatalf("SetPendingPublishedSyncState: %v", err)
+	}
+	if v2.SyncGeneration() != syncGenBeforePendingWrite {
+		t.Fatalf("SetPendingPublishedSyncState bumped SyncGeneration from %d to %d", syncGenBeforePendingWrite, v2.SyncGeneration())
+	}
+
+	st2, err := NewAppState(Options{
+		Vault:           v2,
+		OpenStore:       func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) { return nonClosingStore{sharedMem}, nil },
+		Debounce:        25 * time.Millisecond,
+		ApprovalTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		_ = v2.Close()
+		t.Fatalf("NewAppState #2: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	// Run TriggerSync on the restarted AppState #2.
+	if _, err := st2.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync on restarted AppState #2 failed: %v", err)
+	}
+	if _, stillPending := v2.PendingPublishedSyncState(scopeKey); stillPending {
+		t.Fatal("expected PendingPublishedSyncState to be atomically cleared inside ApplySyncBatchCAS after sync commit")
+	}
+
+	// Verify concurrent edit AND concurrent deletion STILL survive across restart!
+	gotEdit, ok := st2.MachineByID(editMachineID)
+	if !ok {
+		t.Fatal("edited machine missing locally after restart TriggerSync")
+	}
+	if gotEdit.Name != "restart-edited-attempt-3" {
+		t.Fatalf("local edited machine Name after restart = %q, want %q (clobbered by stale published snapshot!)", gotEdit.Name, "restart-edited-attempt-3")
+	}
+	if _, stillExists := st2.MachineByID(delMachineID); stillExists {
+		t.Fatal("concurrently deleted machine was resurrected after restart TriggerSync!")
+	}
+
+	// Verify a second device syncing from the same remote store converges to the exact same state.
+	devB := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{sharedMem}, nil
+	})
+	if err := devB.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("devB SaveBackupProfile: %v", err)
+	}
+	if err := devB.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("devB SetSyncPassphrase: %v", err)
+	}
+	if _, err := devB.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("devB TriggerSync: %v", err)
+	}
+	gotRemote, ok := devB.MachineByID(editMachineID)
+	if !ok || gotRemote.Name != "restart-edited-attempt-3" {
+		t.Fatalf("devB edited machine = (%+v, %v), want Name=%q", gotRemote, ok, "restart-edited-attempt-3")
+	}
+	if _, resurrected := devB.MachineByID(delMachineID); resurrected {
+		t.Fatal("devB resurrected concurrently deleted machine after restart!")
+	}
+}
+
 func TestC4MCPPrepareMetricsUsesRestrictedBackgroundDialer(t *testing.T) {
 	host, port := startUnknownHostSSHServer(t)
 

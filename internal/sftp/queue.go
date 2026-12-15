@@ -966,15 +966,29 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		info         fs.FileInfo
 		target       string
 		needsClear   bool
-		srcCanon     string
 		targetCanons []string
 	}
+	type protectedSource struct {
+		path  string
+		isDir bool
+	}
 	plan := make([]plannedRelay, 0, len(req.Sources))
+	protectedSources := make([]protectedSource, 0, len(req.Sources))
+	addProtected := func(p string, isDir bool) {
+		c := path.Clean(p)
+		for _, prev := range protectedSources {
+			if prev.path == c && prev.isDir == isDir {
+				return
+			}
+		}
+		protectedSources = append(protectedSources, protectedSource{path: c, isDir: isDir})
+	}
 	for _, src := range req.Sources {
 		if err := ctx.Err(); err != nil {
 			return ErrTransferCancelled
 		}
-		baseName := path.Base(path.Clean(src))
+		cleanedSrc := path.Clean(src)
+		baseName := path.Base(cleanedSrc)
 		if err := ValidateEntryName(baseName); err != nil {
 			return err
 		}
@@ -982,7 +996,33 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		if err != nil {
 			return fmt.Errorf("sftp: stat relay source %q: %w", src, err)
 		}
-		if info.Mode()&fs.ModeSymlink != 0 {
+		isSymlink := info.Mode()&fs.ModeSymlink != 0
+		if isSameServer {
+			if isSymlink {
+				// Collect skipped symlink entries independently of transfer placement
+				// without following the symlink itself: canonicalize only its parent
+				// directory (to resolve symlinked ancestors such as /var -> /private/var)
+				// and also record the cleaned lexical path.
+				parentCanon, err := canonicalRemotePath(srcClient, path.Dir(cleanedSrc))
+				if err != nil {
+					return err
+				}
+				addProtected(path.Join(parentCanon, baseName), false)
+				if path.IsAbs(cleanedSrc) {
+					addProtected(cleanedSrc, false)
+				}
+			} else {
+				srcCanon, err := canonicalRemotePath(srcClient, src)
+				if err != nil {
+					return err
+				}
+				addProtected(srcCanon, info.IsDir())
+				if path.IsAbs(cleanedSrc) {
+					addProtected(cleanedSrc, info.IsDir())
+				}
+			}
+		}
+		if isSymlink {
 			continue
 		}
 		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
@@ -1000,11 +1040,6 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 			needsClear: needsClear,
 		}
 		if isSameServer {
-			srcCanon, err := canonicalRemotePath(srcClient, src)
-			if err != nil {
-				return err
-			}
-			item.srcCanon = srcCanon
 			targetCanon := path.Join(destCanon, name)
 			item.targetCanons = []string{targetCanon}
 			if targetInfo, statErr := dstClient.raw.Lstat(target); statErr == nil {
@@ -1022,13 +1057,14 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		plan = append(plan, item)
 	}
 
-	// Preflight EVERY resolved target path against ALL canonical source paths in the
-	// batch BEFORE executing any destructive Remove or relay write.
+	// Preflight EVERY resolved target path against ALL protected source paths in the
+	// batch (including skipped symlinks and skipped collisions) BEFORE executing any
+	// destructive Remove or relay write.
 	if isSameServer {
 		for _, targetItem := range plan {
 			for _, targetCanon := range targetItem.targetCanons {
-				for _, srcItem := range plan {
-					if err := sameServerConflict(srcItem.srcCanon, destCanon, targetCanon, srcItem.info.IsDir()); err != nil {
+				for _, ps := range protectedSources {
+					if err := sameServerConflict(ps.path, destCanon, targetCanon, ps.isDir); err != nil {
 						return err
 					}
 				}

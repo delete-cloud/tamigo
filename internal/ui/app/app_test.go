@@ -472,37 +472,36 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 	}
 }
 
-func TestBiometricLockStartupResumeRecoveryWhenUnavailable(t *testing.T) {
+func TestBiometricLockStartupResumeFailsClosedOnProbeNoneAndErrors(t *testing.T) {
 	st := newTestAppState(t)
 	if err := st.SetBiometricLockEnabled(true); err != nil {
 		t.Fatalf("SetBiometricLockEnabled: %v", err)
 	}
 
-	// 1. Confirmed unavailable (false, nil): must NOT lock out user — safely disable BiometricLock + toast.
+	// 1. Probe returning (false, nil) (e.g. iOS Face ID temporarily locked out where MyGo
+	// discards LAContext errors and returns None): MUST keep app LOCKED and MUST NOT
+	// disable BiometricLock!
 	locked := app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) { return false, nil })
-	if locked || st.Locked.Peek() {
-		t.Fatal("startup/resume must not lock out user when biometrics are confirmed unavailable (false, nil)")
+	if !locked || !st.Locked.Peek() {
+		t.Fatal("BiometricsAvailable returning (false, nil) MUST keep app LOCKED (fail closed)")
 	}
-	if st.BiometricLockEnabled() {
-		t.Fatal("BiometricLockEnabled should be safely disabled on confirmed unavailable device")
+	if !st.BiometricLockEnabled() {
+		t.Fatal("BiometricsAvailable returning (false, nil) MUST NOT disable BiometricLock")
 	}
-	if toast := st.Toast.Peek(); toast == nil || toast.Text == "" {
-		t.Fatal("expected clear recovery toast when biometric lock is disabled due to unavailability")
-	}
+	st.SetLocked(false)
 
-	// 2. Confirmed unsupported (false, errors.ErrUnsupported): safely disable BiometricLock + unlock.
-	if err := st.SetBiometricLockEnabled(true); err != nil {
-		t.Fatalf("SetBiometricLockEnabled(true): %v", err)
-	}
+	// 2. Probe returning (false, errors.ErrUnsupported): MUST still keep app LOCKED on startup/resume;
+	// only Authenticate returning errors.ErrUnsupported offers explicit recovery in the lock overlay.
 	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) { return false, errors.ErrUnsupported })
-	if locked || st.Locked.Peek() || st.BiometricLockEnabled() {
-		t.Fatal("confirmed ErrUnsupported must safely disable BiometricLock and avoid permanent lockout")
+	if !locked || !st.Locked.Peek() {
+		t.Fatal("BiometricsAvailable returning ErrUnsupported MUST keep app LOCKED until explicit Authenticate check")
 	}
+	if !st.BiometricLockEnabled() {
+		t.Fatal("BiometricsAvailable returning ErrUnsupported MUST NOT silently disable BiometricLock")
+	}
+	st.SetLocked(false)
 
 	// 3. Transient probe error (err != nil && !ErrUnsupported): MUST keep app lock engaged (fail closed)!
-	if err := st.SetBiometricLockEnabled(true); err != nil {
-		t.Fatalf("SetBiometricLockEnabled(true): %v", err)
-	}
 	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) {
 		return false, errors.New("biometric subsystem temporarily busy")
 	})
@@ -520,8 +519,9 @@ func TestBiometricLockStartupResumeRecoveryWhenUnavailable(t *testing.T) {
 		t.Fatal("expected lock overlay engaged when biometrics are available")
 	}
 
-	// If an already-locked overlay hits ErrUnsupported (user removed biometrics while locked),
-	// the explicit recovery action allows safe unlock instead of permanent lockout.
+	// 5. Only if Authenticate itself explicitly returns errors.ErrUnsupported on a confirmed
+	// unsupported device does the lock overlay display the unsupported notice + explicit
+	// recovery button (never silent auto-unlock).
 	pages := stubPages()
 	authDone := make(chan struct{}, 2)
 	tt := ui.NewTester(func() {
@@ -544,6 +544,9 @@ func TestBiometricLockStartupResumeRecoveryWhenUnavailable(t *testing.T) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !st.Locked.Peek() || !st.BiometricLockEnabled() {
+		t.Fatal("Authenticate returning ErrUnsupported must keep app locked until user explicitly clicks recovery")
 	}
 	if !slices.Contains(tt.Texts(), "Disable Biometric Lock & Continue") {
 		t.Fatalf("expected explicit safe recovery action on ErrUnsupported, got %v", tt.Texts())

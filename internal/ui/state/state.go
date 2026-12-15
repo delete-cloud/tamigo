@@ -98,11 +98,10 @@ type AppState struct {
 	postFn func(func())
 	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
 
-	syncMu           sync.Mutex
-	syncRunMu        sync.Mutex
-	activeProfileID  *uuid.UUID
-	syncEngines      map[uuid.UUID]*syncengine.Engine
-	pendingPublished map[uuid.UUID]domain.SyncState
+	syncMu          sync.Mutex
+	syncRunMu       sync.Mutex
+	activeProfileID *uuid.UUID
+	syncEngines     map[uuid.UUID]*syncengine.Engine
 
 	reqMu           sync.Mutex
 	pendingTermReqs []TerminalRequest

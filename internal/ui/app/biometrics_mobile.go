@@ -14,10 +14,12 @@ func BuildLockSupport() bool {
 	return true
 }
 
-// BiometricsAvailable reports whether native biometric/device-passcode authentication
-// is currently available and enrolled on this device at runtime.
-// Confirmed unavailability returns (false, nil) or (false, errors.ErrUnsupported);
-// any other non-nil error indicates a transient probe failure.
+// BiometricsAvailable reports whether native biometric authentication currently
+// probes as available on this device (used as a pre-check when enabling lock in Settings).
+// Note: upstream MyGo v1.0.0-beta.13's iOS BiometricsPlugin.swift discards native
+// LAContext policy errors (e.g. Face ID temporarily locked out) and returns
+// (biometrics.None, nil) -> (false, nil). Callers MUST NOT treat (false, nil) as
+// confirmed device incompatibility or use it to auto-disable/bypass an active lock.
 func BiometricsAvailable(ctx context.Context) (bool, error) {
 	kind, err := biometrics.Available(ctx)
 	if err != nil {

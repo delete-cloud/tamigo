@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -183,7 +184,6 @@ func (s *AppState) DeleteBackupProfile(id uuid.UUID) error {
 
 	s.syncMu.Lock()
 	delete(s.syncEngines, id)
-	delete(s.pendingPublished, id)
 	if s.activeProfileID != nil && *s.activeProfileID == id {
 		if len(profiles) > 0 {
 			next := profiles[0].ID
@@ -360,9 +360,10 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 	}
 
 	const maxSyncCASAttempts = 3
+	scopeKey := pendingPublishedScopeKey(profile)
 	var (
 		res            syncengine.SyncResult
-		priorPublished = s.pendingPublishedState(profile.ID)
+		priorPublished = s.pendingPublishedState(scopeKey)
 	)
 	for attempt := 0; attempt < maxSyncCASAttempts; attempt++ {
 		genBefore := s.syncGeneration()
@@ -398,18 +399,29 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		// Scrub any non-fatal GC error before surfacing or storing SyncResult.
 		res.GCErr = scrubSyncError(res.GCErr, secret, passphrase)
 
-		// Persist locally-authored published stamps across CAS failures and
-		// retries until ApplySyncBatchCAS commits them into VaultStore.
+		// Persist locally-authored published stamps inside the encrypted VaultStore
+		// (without bumping SyncGeneration) so they survive CAS failures, retries,
+		// and full app restarts until ApplySyncBatchCAS atomically commits and clears them.
 		if res.Published {
-			priorPublished = s.mergePendingPublishedState(profile.ID, res.PublishedLocalState)
+			var persistErr error
+			priorPublished, persistErr = s.mergePendingPublishedState(scopeKey, res.PublishedLocalState)
+			if persistErr != nil {
+				scrubbed := scrubSyncError(persistErr, secret, passphrase)
+				s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, scrubbed.Error(), "", nil)
+				return syncengine.SyncResult{}, scrubbed
+			}
 		}
 
-		applyErr := s.applySyncResultCAS(genBefore, res)
+		applyErr := s.applySyncResultCAS(genBefore, res, scopeKey)
 		if applyErr == nil {
-			s.clearPendingPublishedState(profile.ID)
 			now := time.Now().UTC()
 			s.setSyncStatus(domain.BackupStatusSynced, &profile.ID, "", res.SnapshotID, &now)
 			return res, nil
+		}
+		// Flush pending published stamps to disk immediately on CAS failure so an
+		// abrupt exit or crash never drops them before the 1.5s debounce timer fires.
+		if priorPublished != nil {
+			_ = s.vault.Flush()
 		}
 		if errors.Is(applyErr, store.ErrVaultGenerationMismatch) && attempt+1 < maxSyncCASAttempts {
 			continue
@@ -422,13 +434,20 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 	return res, nil
 }
 
-func (s *AppState) pendingPublishedState(profileID uuid.UUID) *domain.SyncState {
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
-	if s.pendingPublished == nil {
-		return nil
-	}
-	st, ok := s.pendingPublished[profileID]
+func pendingPublishedScopeKey(p domain.BackupProfile) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s",
+		p.ID.String(),
+		strings.ToLower(strings.TrimSpace(p.Scheme)),
+		strings.TrimSpace(p.Endpoint),
+		strings.TrimSpace(p.Bucket),
+		strings.TrimSpace(p.Host),
+		p.Port,
+		strings.TrimSpace(p.Root),
+	)
+}
+
+func (s *AppState) pendingPublishedState(scopeKey string) *domain.SyncState {
+	st, ok := s.vault.PendingPublishedSyncState(scopeKey)
 	if !ok {
 		return nil
 	}
@@ -436,26 +455,17 @@ func (s *AppState) pendingPublishedState(profileID uuid.UUID) *domain.SyncState 
 	return &cp
 }
 
-func (s *AppState) mergePendingPublishedState(profileID uuid.UUID, published domain.SyncState) *domain.SyncState {
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
-	if s.pendingPublished == nil {
-		s.pendingPublished = make(map[uuid.UUID]domain.SyncState)
-	}
-	base, ok := s.pendingPublished[profileID]
+func (s *AppState) mergePendingPublishedState(scopeKey string, published domain.SyncState) (*domain.SyncState, error) {
+	base, ok := s.vault.PendingPublishedSyncState(scopeKey)
 	if !ok {
 		base = domain.NewSyncState()
 	}
 	merged := syncengine.MergeRetrySyncState(base, published)
-	s.pendingPublished[profileID] = merged
+	if err := s.vault.SetPendingPublishedSyncState(scopeKey, merged); err != nil {
+		return nil, err
+	}
 	cp := syncengine.MergeRetrySyncState(domain.NewSyncState(), merged)
-	return &cp
-}
-
-func (s *AppState) clearPendingPublishedState(profileID uuid.UUID) {
-	s.syncMu.Lock()
-	delete(s.pendingPublished, profileID)
-	s.syncMu.Unlock()
+	return &cp, nil
 }
 
 // ImportLegacyV2 decrypts a legacy Tamio v0.2.21 iCloud KVS SyncEnvelope v2 JSON blob,
@@ -494,7 +504,7 @@ func (s *AppState) ImportLegacyV2(ctx context.Context, passphrase string, rawEnv
 		if err != nil {
 			return syncengine.SyncResult{}, scrubSyncError(err, domain.BackupSecret{}, passphrase)
 		}
-		applyErr := s.applySyncResultCAS(genBefore, res)
+		applyErr := s.applySyncResultCAS(genBefore, res, "")
 		if applyErr == nil {
 			s.scheduleAutoSyncIfEnabled()
 			return res, nil
@@ -533,16 +543,17 @@ func (s *AppState) persistActiveBackupProfileID(id *uuid.UUID) error {
 	return nil
 }
 
-func (s *AppState) applySyncResultCAS(expectedGen uint64, res syncengine.SyncResult) error {
+func (s *AppState) applySyncResultCAS(expectedGen uint64, res syncengine.SyncResult, clearPendingScope string) error {
 	batch := store.SyncApplyBatch{
-		Machines:        res.Changes.Machines,
-		Identities:      res.Changes.Identities,
-		Snippets:        res.Changes.Snippets,
-		PortForwards:    res.Changes.PortForwards,
-		KnownHosts:      res.Changes.KnownHosts,
-		PreferenceItems: res.Changes.Preferences,
-		Activity:        res.Changes.Activity,
-		NextSyncState:   res.NextState,
+		Machines:          res.Changes.Machines,
+		Identities:        res.Changes.Identities,
+		Snippets:          res.Changes.Snippets,
+		PortForwards:      res.Changes.PortForwards,
+		KnownHosts:        res.Changes.KnownHosts,
+		PreferenceItems:   res.Changes.Preferences,
+		Activity:          res.Changes.Activity,
+		NextSyncState:     res.NextState,
+		ClearPendingScope: clearPendingScope,
 	}
 	var prevPrefs, nextPrefs domain.Preferences
 	var prefsChanged bool

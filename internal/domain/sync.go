@@ -69,6 +69,10 @@ type SyncState struct {
 	KnownHosts        map[string]SyncStamp `json:"knownHosts"`
 	Preferences       map[string]SyncStamp `json:"preferences"`
 	ActivityClearedAt *time.Time           `json:"activityClearedAt,omitempty"`
+	// PendingPublished holds locally-authored SyncStamps that were already published
+	// to a remote backup scope (keyed by profile/repository scope) whose local CAS
+	// commit has not yet succeeded. Never uploaded; cleared atomically on CAS commit.
+	PendingPublished map[string]SyncState `json:"pendingPublished,omitempty"`
 }
 
 // NewSyncState allocates an empty SyncState with initialized maps.

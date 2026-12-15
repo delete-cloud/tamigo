@@ -141,16 +141,11 @@ func main() {
 		})
 
 		mygo.App.OnDidBecomeActive(func() {
-			if st.BiometricLockEnabled() && app.BuildLockSupport() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				avail, err := app.BiometricsAvailable(ctx)
-				if (err == nil && !avail) || errors.Is(err, errors.ErrUnsupported) {
-					app.ApplyBiometricLockWithCheck(ctx, st, true, func(context.Context) (bool, error) {
-						return avail, err
-					})
-				}
-				cancel()
-			}
+			// Never auto-disable BiometricLock or auto-unlock on resume based on
+			// BiometricsAvailable() (on iOS, temporary Face ID lockout probes as
+			// (false, nil)). Any active lock remains engaged until AuthenticateLock
+			// succeeds (including OS passcode fallback) or explicitly returns
+			// errors.ErrUnsupported inside the lock overlay.
 			st.TriggerAutoSyncNow()
 		})
 

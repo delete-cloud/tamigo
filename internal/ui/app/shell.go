@@ -36,42 +36,37 @@ type Pages struct {
 // LockAuthFunc authenticates an unlock attempt (defaults to AuthenticateLock).
 type LockAuthFunc func(ctx context.Context, reason string) error
 
-// LockAvailableFunc reports whether native biometric authentication is available at runtime.
-// Confirmed unavailability returns (false, nil) or (false, errors.ErrUnsupported);
-// any other non-nil error is a transient probe error.
+// LockAvailableFunc reports whether native biometric authentication probes as available
+// at runtime (used by Settings before enabling BiometricLock).
+// Upstream MyGo's iOS plugin discards LAContext policy errors and returns (false, nil)
+// on any policy-check failure (e.g. Face ID temporarily locked out), so (false, nil)
+// must NEVER be used to auto-disable or bypass an already-enabled lock.
 type LockAvailableFunc func(ctx context.Context) (bool, error)
 
-// ApplyBiometricLockIfAvailable engages the lock overlay on startup/resume ONLY when
-// biometric lock is enabled AND native biometrics are currently available on the device.
-// If BiometricLock was persisted as enabled but biometrics are confirmed unavailable
-// (e.g. Android API 26/27 or user removed screen lock), it safely disables BiometricLock
-// and shows a clear recovery notice instead of permanently locking out the user.
-// On transient probe errors, the lock remains engaged (fail closed).
+// ApplyBiometricLockIfAvailable engages the lock overlay on startup/resign whenever
+// BiometricLock is enabled on a build that supports native lock.
+// It fails closed on all runtime probe results — including (false, nil) and errors —
+// and NEVER auto-disables BiometricLock or auto-unlocks the app based on
+// BiometricsAvailable(). Unlocking goes through AuthenticateLock (which invokes OS
+// passcode fallback on iOS/Android); only if AuthenticateLock itself explicitly
+// returns errors.ErrUnsupported does the lock overlay offer explicit recovery.
 func ApplyBiometricLockIfAvailable(ctx context.Context, st *state.AppState) bool {
 	return ApplyBiometricLockWithCheck(ctx, st, BuildLockSupport(), BiometricsAvailable)
 }
 
 // ApplyBiometricLockWithCheck is the testable core of ApplyBiometricLockIfAvailable.
-func ApplyBiometricLockWithCheck(ctx context.Context, st *state.AppState, buildSupported bool, availFn LockAvailableFunc) bool {
+func ApplyBiometricLockWithCheck(_ context.Context, st *state.AppState, buildSupported bool, _ LockAvailableFunc) bool {
 	if st == nil || !st.BiometricLockEnabled() {
 		return false
 	}
 	if !buildSupported {
 		return false
 	}
-	if availFn == nil {
-		st.SetLocked(true)
-		return true
-	}
-	available, err := availFn(ctx)
-	if (err == nil && !available) || errors.Is(err, errors.ErrUnsupported) {
-		_ = st.SetBiometricLockEnabled(false)
-		st.SetLocked(false)
-		st.ShowToast(st.TPeek(i18n.KeyShellLockRecoveryNotice), theme.ToneWarn)
-		return false
-	}
-	// Either available == true OR a transient probe error occurred (err != nil && !ErrUnsupported):
-	// fail closed by keeping the app lock engaged so transient errors never bypass lock.
+	// Fail closed: never auto-disable BiometricLock or auto-unlock based on
+	// BiometricsAvailable() (on iOS, LAContext errors such as temporary Face ID
+	// lockout collapse to (false, nil)). The user unlocks via AuthenticateLock
+	// (OS passcode fallback), and only an explicit errors.ErrUnsupported from
+	// AuthenticateLock reveals the unsupported-device recovery UI.
 	st.SetLocked(true)
 	return true
 }

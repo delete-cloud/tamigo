@@ -100,24 +100,7 @@ func normalizeVaultData(d *VaultData) {
 	if d.Activity == nil {
 		d.Activity = []domain.AgentActivity{}
 	}
-	if d.SyncState.Machines == nil {
-		d.SyncState.Machines = make(map[string]domain.SyncStamp)
-	}
-	if d.SyncState.Identities == nil {
-		d.SyncState.Identities = make(map[string]domain.SyncStamp)
-	}
-	if d.SyncState.Snippets == nil {
-		d.SyncState.Snippets = make(map[string]domain.SyncStamp)
-	}
-	if d.SyncState.PortForwards == nil {
-		d.SyncState.PortForwards = make(map[string]domain.SyncStamp)
-	}
-	if d.SyncState.KnownHosts == nil {
-		d.SyncState.KnownHosts = make(map[string]domain.SyncStamp)
-	}
-	if d.SyncState.Preferences == nil {
-		d.SyncState.Preferences = make(map[string]domain.SyncStamp)
-	}
+	normalizeSyncState(&d.SyncState, true)
 	if d.BackupProfiles == nil {
 		d.BackupProfiles = []domain.BackupProfile{}
 	}
@@ -126,6 +109,44 @@ func normalizeVaultData(d *VaultData) {
 	}
 	if d.MCPAlwaysAllowed == nil {
 		d.MCPAlwaysAllowed = []string{}
+	}
+}
+
+func normalizeSyncState(st *domain.SyncState, allowPending bool) {
+	if st.Machines == nil {
+		st.Machines = make(map[string]domain.SyncStamp)
+	}
+	if st.Identities == nil {
+		st.Identities = make(map[string]domain.SyncStamp)
+	}
+	if st.Snippets == nil {
+		st.Snippets = make(map[string]domain.SyncStamp)
+	}
+	if st.PortForwards == nil {
+		st.PortForwards = make(map[string]domain.SyncStamp)
+	}
+	if st.KnownHosts == nil {
+		st.KnownHosts = make(map[string]domain.SyncStamp)
+	}
+	if st.Preferences == nil {
+		st.Preferences = make(map[string]domain.SyncStamp)
+	}
+	if !allowPending || len(st.PendingPublished) == 0 {
+		st.PendingPublished = nil
+		return
+	}
+	cleaned := make(map[string]domain.SyncState, len(st.PendingPublished))
+	for scope, sub := range st.PendingPublished {
+		if strings.TrimSpace(scope) == "" {
+			continue
+		}
+		normalizeSyncState(&sub, false)
+		cleaned[scope] = sub
+	}
+	if len(cleaned) == 0 {
+		st.PendingPublished = nil
+	} else {
+		st.PendingPublished = cleaned
 	}
 }
 
@@ -1093,6 +1114,39 @@ func (s *VaultStore) SetSyncState(state domain.SyncState) error {
 	})
 }
 
+// PendingPublishedSyncState returns locally-authored SyncStamps that were
+// previously published to scope but not yet committed via ApplySyncBatchCAS.
+func (s *VaultStore) PendingPublishedSyncState(scope string) (domain.SyncState, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.data.SyncState.PendingPublished == nil {
+		return domain.SyncState{}, false
+	}
+	st, ok := s.data.SyncState.PendingPublished[scope]
+	if !ok {
+		return domain.SyncState{}, false
+	}
+	return cloneSyncStateWithoutPending(st), true
+}
+
+// SetPendingPublishedSyncState persists locally-authored published SyncStamps
+// for scope inside the encrypted vault WITHOUT bumping SyncGeneration(), so
+// recording them does not invalidate an in-flight sync CAS generation.
+func (s *VaultStore) SetPendingPublishedSyncState(scope string, state domain.SyncState) error {
+	trimmed := strings.TrimSpace(scope)
+	if trimmed == "" {
+		return fmt.Errorf("%w: pending published sync scope must not be empty", domain.ErrValidation)
+	}
+	cp := cloneSyncStateWithoutPending(state)
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
+		if d.SyncState.PendingPublished == nil {
+			d.SyncState.PendingPublished = make(map[string]domain.SyncState)
+		}
+		d.SyncState.PendingPublished[trimmed] = cp
+		return true, nil
+	})
+}
+
 // --- BackupProfiles & BackupSecrets ---
 
 func (s *VaultStore) BackupProfiles() []domain.BackupProfile {
@@ -1276,6 +1330,18 @@ func (s *VaultStore) DeleteBackupProfile(id uuid.UUID) error {
 	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		d.BackupProfiles = slices.DeleteFunc(d.BackupProfiles, func(p domain.BackupProfile) bool { return p.ID == id })
 		d.BackupSecrets = slices.DeleteFunc(d.BackupSecrets, func(sec domain.BackupSecret) bool { return sec.ProfileID == id })
+		if len(d.SyncState.PendingPublished) > 0 {
+			idStr := id.String()
+			prefix := idStr + "|"
+			for scope := range d.SyncState.PendingPublished {
+				if scope == idStr || strings.HasPrefix(scope, prefix) {
+					delete(d.SyncState.PendingPublished, scope)
+				}
+			}
+			if len(d.SyncState.PendingPublished) == 0 {
+				d.SyncState.PendingPublished = nil
+			}
+		}
 		return true, nil
 	})
 }
@@ -1358,14 +1424,15 @@ func (s *VaultStore) RevokeMCPClientAlways(client string) error {
 
 // SyncApplyBatch groups all entity changes produced by a sync reconciliation round.
 type SyncApplyBatch struct {
-	Machines        []domain.SyncChange[domain.Machine]
-	Identities      []domain.SyncChange[domain.Identity]
-	Snippets        []domain.SyncChange[domain.Snippet]
-	PortForwards    []domain.SyncChange[domain.PortForward]
-	KnownHosts      []domain.SyncChange[domain.KnownHost]
-	PreferenceItems []domain.SyncChange[domain.PreferenceItem]
-	Activity        []domain.AgentActivity
-	NextSyncState   domain.SyncState
+	Machines          []domain.SyncChange[domain.Machine]
+	Identities        []domain.SyncChange[domain.Identity]
+	Snippets          []domain.SyncChange[domain.Snippet]
+	PortForwards      []domain.SyncChange[domain.PortForward]
+	KnownHosts        []domain.SyncChange[domain.KnownHost]
+	PreferenceItems   []domain.SyncChange[domain.PreferenceItem]
+	Activity          []domain.AgentActivity
+	NextSyncState     domain.SyncState
+	ClearPendingScope string // optional: PendingPublished scope cleared atomically on apply
 }
 
 // ApplySyncBatch atomically applies all changes from a sync round and updates SyncState.
@@ -1546,7 +1613,25 @@ func ApplyBatchToVaultData(d *VaultData, batch SyncApplyBatch) {
 	for _, act := range batch.Activity {
 		insertOrMergeActivity(&d.Activity, cloneActivity(act))
 	}
-	d.SyncState = cloneSyncState(batch.NextSyncState)
+	existingPending := clonePendingPublishedMap(d.SyncState.PendingPublished)
+	next := cloneSyncState(batch.NextSyncState)
+	if len(existingPending) > 0 {
+		if next.PendingPublished == nil {
+			next.PendingPublished = make(map[string]domain.SyncState, len(existingPending))
+		}
+		for scope, pending := range existingPending {
+			if _, exists := next.PendingPublished[scope]; !exists {
+				next.PendingPublished[scope] = pending
+			}
+		}
+	}
+	if batch.ClearPendingScope != "" && next.PendingPublished != nil {
+		delete(next.PendingPublished, batch.ClearPendingScope)
+	}
+	if len(next.PendingPublished) == 0 {
+		next.PendingPublished = nil
+	}
+	d.SyncState = next
 }
 
 // --- Deep-copy helpers ---
@@ -1746,7 +1831,7 @@ func cloneStampMap(in map[string]domain.SyncStamp) map[string]domain.SyncStamp {
 	return out
 }
 
-func cloneSyncState(st domain.SyncState) domain.SyncState {
+func cloneSyncStateWithoutPending(st domain.SyncState) domain.SyncState {
 	out := domain.SyncState{
 		Machines:     cloneStampMap(st.Machines),
 		Identities:   cloneStampMap(st.Identities),
@@ -1759,6 +1844,23 @@ func cloneSyncState(st domain.SyncState) domain.SyncState {
 		v := *st.ActivityClearedAt
 		out.ActivityClearedAt = &v
 	}
+	return out
+}
+
+func clonePendingPublishedMap(in map[string]domain.SyncState) map[string]domain.SyncState {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]domain.SyncState, len(in))
+	for k, v := range in {
+		out[k] = cloneSyncStateWithoutPending(v)
+	}
+	return out
+}
+
+func cloneSyncState(st domain.SyncState) domain.SyncState {
+	out := cloneSyncStateWithoutPending(st)
+	out.PendingPublished = clonePendingPublishedMap(st.PendingPublished)
 	return out
 }
 
