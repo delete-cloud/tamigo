@@ -113,7 +113,17 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs five jobs on every push to `main` and every pull request:
 
 1. `rust-opendal-test` — `cargo test --locked --all-targets` for the OpenDAL FFI crate.
-2. `go-test` — builds `libtamio_opendal.so` and runs `go test -race -count=1 ./...`, `go vet ./...`, and `go tool mygo vet`.
-3. `build-desktop` — packages macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64, and platform-matched `tamigo-mcp` binaries.
+2. `go-test` — builds `libtamio_opendal.so` and runs `go test -race -count=1 ./...` (including the PE32/PE32+ import directory parser tests in [`scripts/check_pe_imports_test.go`](../scripts/check_pe_imports_test.go)), `go vet ./...`, and `go tool mygo vet`.
+3. `build-desktop` — packages macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64 (verifying `tamio_opendal.dll` imports via [`scripts/check-pe-imports.go`](../scripts/check-pe-imports.go)), and platform-matched `tamigo-mcp` binaries.
 4. `build-ios` — builds `TamioOpenDAL.xcframework`, unsigned `.ipa`, and iOS Simulator `.app`.
 5. `build-android` — builds 16 KB ELF-aligned `libtamio_opendal.so` (`arm64-v8a`) and Android `.apk` + `.aab`.
+
+### Self-Hosted macOS & iOS Runner (`kinadeAir`) Policy
+
+To avoid GitHub-hosted macOS runner queue delays while keeping this public repository safe:
+
+- **Trusted upstream builds only**: macOS desktop (`macos-arm64`, `macos-x64`) and iOS (`build-ios`) jobs route to the self-hosted Apple Silicon runner `kinadeAir` (labels `["self-hosted", "macOS", "ARM64", "kinadeAir", "tamio-ios"]`) **only** for:
+  - `push` events directly on `delete-cloud/tamio-mygo` (`main` branch in `ci.yml`), and
+  - maintainer-triggered releases (`v*` tag push or `workflow_dispatch` on `delete-cloud/tamio-mygo` in `release.yml`).
+- **Pull requests & forks**: All `pull_request` events (including untrusted external forks) and any workflow runs on forked repositories **never** touch `kinadeAir`; they always run on ephemeral GitHub-hosted `macos-latest` runners.
+- **Workspace hygiene**: Every macOS/iOS job explicitly clears `build/`, `release-stage/`, `.mygo/native/`, and `internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework` before building so artifacts never leak across sequential self-hosted runs.

@@ -60,7 +60,10 @@ jobs:
 
   build-desktop:
     name: Desktop Build (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+    # Security: only route trusted upstream pushes (delete-cloud/tamio-mygo) to
+    # the self-hosted kinadeAir macOS runner; pull_request events (including
+    # external forks) always stay on ephemeral GitHub-hosted macos-latest.
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -94,6 +97,15 @@ jobs:
             rust_targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+      - name: Clean previous build artifacts (macOS self-hosted hygiene)
+        if: runner.os == 'macOS'
+        run: rm -rf build release-stage .mygo/native internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework
+      - name: Ensure Homebrew and rustup are on PATH (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -188,10 +200,19 @@ jobs:
 
   build-ios:
     name: iOS Build (unsigned IPA + Simulator)
-    runs-on: macos-latest
+    # Security: only route trusted upstream pushes (delete-cloud/tamio-mygo) to
+    # the self-hosted kinadeAir iOS runner; pull_request events always use macos-latest.
+    runs-on: ${{ (github.event_name == 'push' && github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') || 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Clean previous build artifacts (macOS self-hosted hygiene)
+        run: rm -rf build release-stage .mygo/native internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework
+      - name: Ensure Homebrew and rustup are on PATH (macOS)
+        run: |
+          for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
