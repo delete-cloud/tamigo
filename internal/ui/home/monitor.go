@@ -599,7 +599,7 @@ func renderMonitorDisksCard(app *state.AppState, machineID uuid.UUID) {
 		}, func(d domain.DiskIODevice) string {
 			return d.Name
 		}, func(d domain.DiskIODevice) {
-			renderDiskIOGrid(d)
+			renderDiskIOGrid(app, d)
 		})
 	})
 }

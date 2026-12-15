@@ -2,8 +2,13 @@ package state
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +23,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/google/uuid"
+	xssh "golang.org/x/crypto/ssh"
 )
 
 func newTestAppState(t *testing.T, openStore OpenStoreFunc) *AppState {
@@ -717,5 +723,350 @@ func TestDefaultOpenStoreScrubsInlineSFTPPEMFromErrors(t *testing.T) {
 	}
 	if strings.Contains(openErr.Error(), "BEGIN OPENSSH PRIVATE KEY") || strings.Contains(openErr.Error(), "both-not-allowed") {
 		t.Fatalf("DefaultOpenStore leaked secret into error: %v", openErr)
+	}
+}
+
+func startUnknownHostSSHServer(t *testing.T) (host, port string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	signer, err := xssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey: %v", err)
+	}
+	sc := &xssh.ServerConfig{NoClientAuth: true}
+	sc.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sConn, chans, reqs, err := xssh.NewServerConn(conn, sc)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go xssh.DiscardRequests(reqs)
+				for ch := range chans {
+					_ = ch.Reject(xssh.Prohibited, "test only")
+				}
+			}(c)
+		}
+	}()
+	h, p, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	return h, p
+}
+
+func TestBackgroundMonitorNeverAutoTrustsHostKeysOrExecutesProxyCommand(t *testing.T) {
+	host, port := startUnknownHostSSHServer(t)
+
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore(), store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	st, err := NewAppState(Options{Vault: vault})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Unknown host key machine: background poll must NEVER auto-trust or save the host key!
+	mUnknown := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "unknown-host-bg",
+		RemoteAddress: host,
+		RemotePort:    port,
+	}
+	mUnknown.SetSignsInWithoutCredentials(true)
+	if err := st.SaveMachine(mUnknown); err != nil {
+		t.Fatalf("SaveMachine unknown: %v", err)
+	}
+
+	// 2. Machine with ProxyCommand: background poll must NEVER execute the local ProxyCommand!
+	markerFile := filepath.Join(t.TempDir(), "proxy-executed.marker")
+	mProxy := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "proxy-host-bg",
+		RemoteAddress: "127.0.0.1",
+		RemotePort:    "22",
+	}
+	mProxy.SetSignsInWithoutCredentials(true)
+	mProxy.SetProxyCommand("touch " + markerFile)
+	if err := st.SaveMachine(mProxy); err != nil {
+		t.Fatalf("SaveMachine proxy: %v", err)
+	}
+
+	st.pollAllMachinesOnce(context.Background())
+
+	if khs := st.vault.KnownHosts(); len(khs) != 0 {
+		t.Fatalf("background monitor auto-trusted unknown host key! knownHosts=%+v", khs)
+	}
+	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+		t.Fatalf("background monitor executed untrusted ProxyCommand (marker file %s exists!)", markerFile)
+	}
+
+	// Direct DialMachineBackground calls must also return ErrHostKeyUnknown and ErrBackgroundProxyCommandRefused.
+	if _, err := st.DialMachineBackground(context.Background(), mUnknown.ID); !errors.Is(err, tssh.ErrHostKeyUnknown) {
+		t.Fatalf("DialMachineBackground(unknown host) = %v, want ErrHostKeyUnknown", err)
+	}
+	if khs := st.vault.KnownHosts(); len(khs) != 0 {
+		t.Fatalf("DialMachineBackground saved unknown host key: %+v", khs)
+	}
+	if _, err := st.DialMachineBackground(context.Background(), mProxy.ID); !errors.Is(err, ErrBackgroundProxyCommandRefused) {
+		t.Fatalf("DialMachineBackground(proxy host) = %v, want ErrBackgroundProxyCommandRefused", err)
+	}
+	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+		t.Fatalf("DialMachineBackground executed ProxyCommand (marker file %s exists!)", markerFile)
+	}
+}
+
+func TestMCPApprovalQueuePostCallbackReReadsLiveHeadUnderRace(t *testing.T) {
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore(), store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	var (
+		postMu    sync.Mutex
+		queuedFns []func()
+	)
+	st, err := NewAppState(Options{
+		Vault: vault,
+		PostFn: func(fn func()) {
+			postMu.Lock()
+			queuedFns = append(queuedFns, fn)
+			postMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	drainPostsReverse := func() {
+		// Deliberately execute posted callbacks in reverse order to simulate
+		// a stale pre-resolve Post callback running AFTER a newer resolve/cancel Post callback.
+		postMu.Lock()
+		fns := append([]func(){}, queuedFns...)
+		queuedFns = nil
+		postMu.Unlock()
+		for i := len(fns) - 1; i >= 0; i-- {
+			fns[i]()
+		}
+	}
+
+	req1 := domain.MCPApprovalRequest{ID: uuid.New(), Client: "agent-1", Tool: "add_host"}
+	req2 := domain.MCPApprovalRequest{ID: uuid.New(), Client: "agent-2", Tool: "add_host"}
+
+	done1 := make(chan domain.MCPApprovalDecision, 1)
+	go func() {
+		dec, _ := st.MCPBackend().Approver.Approve(context.Background(), req1)
+		done1 <- dec
+	}()
+
+	// Wait until req1 is enqueued.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := st.CurrentPendingApproval(); p != nil && p.ID == req1.ID {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Enqueue req2 concurrently, then immediately resolve req1 BEFORE the earlier Post callbacks execute!
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := st.MCPBackend().Approver.Approve(ctx2, req2)
+		done2 <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st.pendingMu.Lock()
+		n := len(st.pendingQueue)
+		st.pendingMu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := st.ResolveMCPApproval(domain.MCPApprovalDecision{
+		RequestID: req1.ID,
+		Approved:  true,
+		Scope:     domain.ApprovalOnce,
+	}); err != nil {
+		t.Fatalf("ResolveMCPApproval(req1): %v", err)
+	}
+	<-done1
+
+	// Now run queued Post callbacks in reverse order (stale req1 callback runs last!).
+	// Because each Post callback must re-read the live queue head under pendingMu,
+	// PendingApproval MUST reflect req2 (the live head), NOT stale req1!
+	drainPostsReverse()
+	if got := st.PendingApproval.Peek(); got == nil || got.ID != req2.ID {
+		t.Fatalf("PendingApproval = %+v, want live head req2 (%s)", got, req2.ID)
+	}
+
+	// Cancel req2 and drain posts in reverse order -> PendingApproval MUST become nil.
+	cancel2()
+	<-done2
+	drainPostsReverse()
+	if got := st.PendingApproval.Peek(); got != nil {
+		t.Fatalf("PendingApproval = %+v, want nil after queue empty", got)
+	}
+}
+
+func TestTriggerSyncErrorScrubsSecretsWithoutWrappingRawError(t *testing.T) {
+	privPEM, _, err := tssh.GenerateEd25519Key("sync-leak-test@tamigo")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	const rawSecretKey = "SUPER_RAW_S3_SECRET_KEY_LEAK_TEST"
+	const rawPassword = "SUPER_RAW_PASSWORD_LEAK_TEST"
+
+	mem := backup.NewMemStore()
+	mem.FaultHook = func(_ context.Context, op, _ string) error {
+		if op == "read" || op == "list" || op == "write" {
+			return errors.New("backend auth failed with key=" + rawSecretKey + " pass=" + rawPassword + " pem=" + privPEM)
+		}
+		return nil
+	}
+
+	st := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{mem}, nil
+	})
+
+	prof := domain.BackupProfile{
+		ID:          uuid.New(),
+		Name:        "Leak Check S3",
+		Scheme:      "s3",
+		Bucket:      "b",
+		Endpoint:    "https://s3.example.com",
+		Region:      "auto",
+		AccessKeyID: "AKIA_LEAK",
+	}
+	sec := domain.BackupSecret{
+		ProfileID:       prof.ID,
+		SecretAccessKey: rawSecretKey,
+		Password:        rawPassword,
+		PrivateKey:      privPEM,
+	}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	if err := st.SetSyncPassphrase("sync-pass-scrub-12345"); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	_, syncErr := st.TriggerSync(context.Background())
+	if syncErr == nil {
+		t.Fatal("expected TriggerSync to fail under FaultHook")
+	}
+	for _, needle := range []string{rawSecretKey, rawPassword, "BEGIN OPENSSH PRIVATE KEY", privPEM} {
+		if strings.Contains(syncErr.Error(), needle) {
+			t.Fatalf("TriggerSync returned error leaked secret %q: %s", needle, syncErr.Error())
+		}
+		if strings.Contains(st.SyncStatus.Peek().Message, needle) {
+			t.Fatalf("SyncStatus.Message leaked secret %q: %s", needle, st.SyncStatus.Peek().Message)
+		}
+		if unwrapped := errors.Unwrap(syncErr); unwrapped != nil && strings.Contains(unwrapped.Error(), needle) {
+			t.Fatalf("TriggerSync unwrapped error leaked secret %q: %s", needle, unwrapped.Error())
+		}
+	}
+}
+
+func TestImportLegacyV2SerializedWithSyncAndAppliesPreferencesAtomically(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	st := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{sharedMem}, nil
+	})
+
+	prof := domain.BackupProfile{ID: uuid.New(), Name: "S3", Scheme: "s3", Bucket: "b", Endpoint: "https://s3.example.com", Region: "auto", AccessKeyID: "ak"}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	if err := st.SetSyncPassphrase("sync-pass-v2-concurrent"); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	legacyID := uuid.New()
+	nowApple := time.Now().UTC().Sub(time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)).Seconds()
+	prefFontSize := 17
+	prefItem := domain.NewPreferenceItem(domain.PrefKeyTerminalFontSize, domain.PreferenceValue{
+		Kind: domain.PrefKindInt,
+		Int:  &prefFontSize,
+	})
+	rawDoc, err := json.Marshal(map[string]any{
+		"machines": map[string]any{
+			legacyID.String(): map[string]any{
+				"modified": nowApple,
+				"value": map[string]any{
+					"id":            legacyID.String(),
+					"remoteAddress": "192.0.2.88",
+					"remotePort":    "22",
+					"name":          "legacy-cas-box",
+					"group":         "Migrated",
+				},
+			},
+		},
+		"preferences": map[string]any{
+			prefItem.ID.String(): map[string]any{
+				"modified": nowApple,
+				"value":    prefItem,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy doc: %v", err)
+	}
+	rawV2, err := crypto.SealV2RawJSONForTest("legacy-cas-pass-123", []byte("0123456789abcdef"), 100_000, rawDoc)
+	if err != nil {
+		t.Fatalf("SealV2RawJSONForTest: %v", err)
+	}
+
+	// Run TriggerSync and ImportLegacyV2 concurrently under -race: both must succeed cleanly.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := st.TriggerSync(context.Background())
+		errCh <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, err := st.ImportLegacyV2(context.Background(), "legacy-cas-pass-123", rawV2)
+		errCh <- err
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent TriggerSync / ImportLegacyV2 failed: %v", err)
+		}
+	}
+
+	if _, ok := st.MachineByID(legacyID); !ok {
+		t.Fatal("legacy machine missing after concurrent ImportLegacyV2")
+	}
+	if got := st.Preferences.Peek().TerminalFontSize; got != 17 {
+		t.Fatalf("TerminalFontSize = %d, want 17 from legacy v2 import", got)
 	}
 }

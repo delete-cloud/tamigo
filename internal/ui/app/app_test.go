@@ -472,6 +472,72 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 	}
 }
 
+func TestBiometricLockStartupResumeRecoveryWhenUnavailable(t *testing.T) {
+	st := newTestAppState(t)
+	if err := st.SetBiometricLockEnabled(true); err != nil {
+		t.Fatalf("SetBiometricLockEnabled: %v", err)
+	}
+
+	// When buildSupported=true (iOS/Android) but runtime BiometricsAvailable() is false
+	// (e.g. Android API 26/27 or user removed screen lock), startup/resume must NOT lock
+	// out the user — it must safely disable BiometricLock and surface a recovery notice.
+	locked := app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) bool { return false })
+	if locked || st.Locked.Peek() {
+		t.Fatal("startup/resume must not lock out user when biometrics are unavailable")
+	}
+	if st.BiometricLockEnabled() {
+		t.Fatal("BiometricLockEnabled should be safely disabled on unavailable device")
+	}
+	if toast := st.Toast.Peek(); toast == nil || toast.Text == "" {
+		t.Fatal("expected clear recovery toast when biometric lock is disabled due to unavailability")
+	}
+
+	// When biometrics ARE available at runtime, startup/resume engages the lock overlay.
+	if err := st.SetBiometricLockEnabled(true); err != nil {
+		t.Fatalf("SetBiometricLockEnabled(true): %v", err)
+	}
+	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) bool { return true })
+	if !locked || !st.Locked.Peek() {
+		t.Fatal("expected lock overlay engaged when biometrics are available")
+	}
+
+	// If an already-locked overlay hits ErrUnsupported (user removed biometrics while locked),
+	// the explicit recovery action allows safe unlock instead of permanent lockout.
+	pages := stubPages()
+	authDone := make(chan struct{}, 2)
+	tt := ui.NewTester(func() {
+		st.SetPostFn(ui.Current().Post)
+		app.ShellWithAuth(st, pages, func(context.Context, string) error {
+			authDone <- struct{}{}
+			return errors.ErrUnsupported
+		})
+	}, 390, 844)
+	defer tt.Close()
+	tt.Frame()
+
+	if err := tt.Click("Unlock"); err != nil {
+		t.Fatalf("Click(Unlock): %v", err)
+	}
+	<-authDone
+	for range 10 {
+		tt.Frame()
+		if slices.Contains(tt.Texts(), "Disable Biometric Lock & Continue") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !slices.Contains(tt.Texts(), "Disable Biometric Lock & Continue") {
+		t.Fatalf("expected explicit safe recovery action on ErrUnsupported, got %v", tt.Texts())
+	}
+	if err := tt.Click("Disable Biometric Lock & Continue"); err != nil {
+		t.Fatalf("Click(Disable Biometric Lock & Continue): %v", err)
+	}
+	tt.Frame()
+	if st.Locked.Peek() || st.BiometricLockEnabled() {
+		t.Fatal("expected safe recovery action to unlock and disable biometric lock")
+	}
+}
+
 func TestShellZHCNLiveTranslationAcrossPages(t *testing.T) {
 	st := newTestAppState(t)
 	if err := st.SetLocale(i18n.LocaleZHCN); err != nil {

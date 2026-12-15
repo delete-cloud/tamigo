@@ -163,7 +163,7 @@ func (vm *backupSectionState) buildWithPreservedSecrets(app *state.AppState) (do
 	// ONLY if the target identity (scheme, endpoint, bucket, username, access key, client ID)
 	// has not changed — preventing stored credentials from being sent to a redirected endpoint.
 	if existingID != uuid.Nil {
-		prevProfile, pErr := app.Vault().BackupProfile(existingID)
+		prevProfile, prev, pErr := app.BackupProfileWithSecret(existingID)
 		sameTarget := pErr == nil &&
 			prevProfile.Scheme == profile.Scheme &&
 			prevProfile.Endpoint == profile.Endpoint &&
@@ -172,25 +172,23 @@ func (vm *backupSectionState) buildWithPreservedSecrets(app *state.AppState) (do
 			prevProfile.AccessKeyID == profile.AccessKeyID &&
 			prevProfile.ClientID == profile.ClientID
 		if sameTarget {
-			if prev, err := app.Vault().BackupSecret(existingID); err == nil {
-				if secret.SecretAccessKey == "" {
-					secret.SecretAccessKey = prev.SecretAccessKey
-				}
-				if secret.Password == "" {
-					secret.Password = prev.Password
-				}
-				if secret.PrivateKey == "" {
-					secret.PrivateKey = prev.PrivateKey
-				}
-				if secret.RefreshToken == "" {
-					secret.RefreshToken = prev.RefreshToken
-				}
-				if secret.ClientSecret == "" {
-					secret.ClientSecret = prev.ClientSecret
-				}
-				if secret.Passphrase == "" {
-					secret.Passphrase = prev.Passphrase
-				}
+			if secret.SecretAccessKey == "" {
+				secret.SecretAccessKey = prev.SecretAccessKey
+			}
+			if secret.Password == "" {
+				secret.Password = prev.Password
+			}
+			if secret.PrivateKey == "" {
+				secret.PrivateKey = prev.PrivateKey
+			}
+			if secret.RefreshToken == "" {
+				secret.RefreshToken = prev.RefreshToken
+			}
+			if secret.ClientSecret == "" {
+				secret.ClientSecret = prev.ClientSecret
+			}
+			if secret.Passphrase == "" {
+				secret.Passphrase = prev.Passphrase
 			}
 		}
 	}
@@ -663,7 +661,7 @@ func renderProfileWizard(app *state.AppState, vm *backupSectionState, loc i18n.L
 						vm.testBusy.Set(false)
 						if testErr != nil {
 							vm.testStatusTone.Set(theme.ToneDanger)
-							vm.testStatusText.Set(trNow(app, "Connection failed: ", "连接失败：") + testErr.Error())
+							vm.testStatusText.Set(trNow(app, "Connection failed: ", "连接失败：") + backup.ScrubString(testErr.Error(), secret))
 							return
 						}
 						vm.testStatusTone.Set(theme.ToneOK)
@@ -686,7 +684,7 @@ func renderProfileWizard(app *state.AppState, vm *backupSectionState, loc i18n.L
 					return
 				}
 				if err := app.SaveBackupProfile(profile, secret); err != nil {
-					vm.wizardErrorText.Set(err.Error())
+					vm.wizardErrorText.Set(backup.ScrubString(err.Error(), secret))
 					return
 				}
 				// Clear write-only secret inputs immediately after saving.

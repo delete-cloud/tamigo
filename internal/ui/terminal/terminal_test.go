@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -595,6 +596,180 @@ func TestMobileTermHTMLBridgeContract(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Fatalf("mobile_term.html missing expected contract token %q", want)
 		}
+	}
+}
+
+func TestMobileTermHTMLStreamingUTF8AndReadyRetryWithNode(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	raw, err := os.ReadFile("mobile_term.html")
+	if err != nil {
+		t.Fatalf("ReadFile(mobile_term.html): %v", err)
+	}
+	html := string(raw)
+	start := strings.Index(html, "<script>")
+	end := strings.LastIndex(html, "</script>")
+	if start < 0 || end <= start {
+		t.Fatal("failed to extract <script> from mobile_term.html")
+	}
+	scriptSrc := strings.Replace(
+		html[start+len("<script>"):end],
+		`/*__TAMIO_INIT__*/{ sessionId: "", fontSize: 13 }`,
+		`{"sessionId":"sess-utf8","fontSize":13}`,
+		1,
+	)
+
+	// Run extracted script in Node.js with minimal DOM + mock window.mygo.call:
+	// 1) Split UTF-8 bytes of "中文测试" across two chunks (cutting right inside '文')
+	//    and verify rendered text has exact "中文测试" with ZERO U+FFFD replacement chars.
+	// 2) First Ready() rejects -> must retry and succeed on second Ready() call, then stop.
+	driver := `
+const vm = require("vm");
+const screenEl = { innerHTML: "" };
+const wrapEl = {
+  clientWidth: 400,
+  clientHeight: 300,
+  scrollTop: 0,
+  scrollHeight: 0,
+  classList: { add() {}, remove() {} },
+  addEventListener() {},
+};
+const imeEl = { value: "", focus() {}, addEventListener() {} };
+
+let readyAttempts = 0;
+const mygoCalls = [];
+const sandbox = {
+  console,
+  TextEncoder,
+  TextDecoder,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  setTimeout,
+  clearTimeout,
+  requestAnimationFrame: (fn) => fn(),
+  document: {
+    documentElement: { style: { setProperty() {} } },
+    getElementById: (id) => id === "wrap" ? wrapEl : id === "screen" ? screenEl : imeEl,
+  },
+  window: {
+    addEventListener() {},
+    mygo: {
+      call(method, ...args) {
+        mygoCalls.push({ method, args });
+        if (method === "TamioMobileTerm.Ready") {
+          readyAttempts++;
+          if (readyAttempts === 1) {
+            return Promise.reject(new Error("transient bridge failure"));
+          }
+          return Promise.resolve(null);
+        }
+        return Promise.resolve(null);
+      }
+    }
+  }
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(process.env.MOBILE_TERM_SCRIPT, sandbox);
+
+// Feed "中文测试" split across two chunks mid-character (5 bytes + 7 bytes).
+const fullBytes = Buffer.from("中文测试", "utf8");
+const chunk1 = fullBytes.subarray(0, 5).toString("base64");
+const chunk2 = fullBytes.subarray(5).toString("base64");
+sandbox.window.__tamioTermWrite(chunk1);
+sandbox.window.__tamioTermWrite(chunk2);
+
+setTimeout(() => {
+  const plain = screenEl.innerHTML.replace(/<[^>]+>/g, "");
+  if (!plain.includes("中文测试") || plain.includes("\uFFFD")) {
+    console.error("UTF8_FAIL:" + JSON.stringify(plain));
+    process.exit(2);
+  }
+  if (readyAttempts !== 2) {
+    console.error("READY_RETRY_FAIL: attempts=" + readyAttempts);
+    process.exit(3);
+  }
+  console.log("OK:" + plain.trim() + ":ready=" + readyAttempts);
+}, 180);
+`
+	cmd := exec.Command(nodeBin, "-e", driver)
+	cmd.Env = append(os.Environ(), "MOBILE_TERM_SCRIPT="+scriptSrc)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node mobile_term.html verification failed: %v\noutput: %s", err, string(out))
+	}
+}
+
+func TestMobileOutputQueueSerializesFlushWithoutOvertaking(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		order    []string
+		fontSeen float32
+	)
+	firstChunkStarted := make(chan struct{})
+	releaseFirstChunk := make(chan struct{})
+
+	q := newMobileOutputQueue(
+		64,
+		func(chunk string) {
+			if chunk == "c1" {
+				close(firstChunkStarted)
+				<-releaseFirstChunk
+			}
+			mu.Lock()
+			order = append(order, chunk)
+			mu.Unlock()
+		},
+		func(size float32) {
+			mu.Lock()
+			fontSeen = size
+			mu.Unlock()
+		},
+	)
+
+	// Buffer chunks and a font update BEFORE Ready arrives.
+	q.EnqueueChunk("c1")
+	q.EnqueueChunk("c2")
+	q.SetFontSize(16)
+
+	// Start Ready flush in background; it blocks inside c1.
+	flushDone := make(chan struct{})
+	go func() {
+		q.MarkReadyAndFlush()
+		close(flushDone)
+	}()
+
+	<-firstChunkStarted
+
+	// Enqueue new PTY chunks concurrently WHILE Ready flush is mid-drain.
+	// They MUST NOT overtake c1 or c2!
+	var enqueueWG sync.WaitGroup
+	enqueueWG.Add(1)
+	go func() {
+		defer enqueueWG.Done()
+		q.EnqueueChunk("c3")
+		q.EnqueueChunk("c4")
+	}()
+	enqueueWG.Wait()
+
+	close(releaseFirstChunk)
+	<-flushDone
+
+	// Post-Ready chunk arrives after flush finishes.
+	q.EnqueueChunk("c5")
+
+	mu.Lock()
+	got := append([]string(nil), order...)
+	gotFont := fontSeen
+	mu.Unlock()
+
+	want := []string{"c1", "c2", "c3", "c4", "c5"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("mobile output queue order = %v, want strict FIFO %v", got, want)
+	}
+	if gotFont != 16 {
+		t.Fatalf("mobile output queue font = %v, want 16", gotFont)
 	}
 }
 

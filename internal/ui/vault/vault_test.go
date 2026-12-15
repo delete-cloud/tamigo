@@ -538,3 +538,120 @@ func TestKeygenEncryptsWithPassphraseAndRejectsInvalidPEM(t *testing.T) {
 	}
 	assertHealthy(t, tt)
 }
+
+func assertPEMEncryptedWithPassphrase(t *testing.T, label, pemText, passphrase string) {
+	t.Helper()
+	if _, err := gossh.ParsePrivateKey([]byte(pemText)); err == nil {
+		t.Fatalf("%s: stored PEM is UNENCRYPTED despite passphrase %q!", label, passphrase)
+	} else {
+		var missing *gossh.PassphraseMissingError
+		if !errors.As(err, &missing) {
+			t.Fatalf("%s: expected PassphraseMissingError without passphrase, got %T: %v", label, err, err)
+		}
+	}
+	if _, err := gossh.ParsePrivateKeyWithPassphrase([]byte(pemText), []byte(passphrase)); err != nil {
+		t.Fatalf("%s: ParsePrivateKeyWithPassphrase failed: %v", label, err)
+	}
+}
+
+func TestAllThreeEd25519KeygenPathsEncryptWithPassphrase(t *testing.T) {
+	app := newTestApp(t, nil)
+	ctrl := newIdentitiesController(app)
+
+	// Path 1: Standalone Keygen Dialog (passphrase typed before keygen AND updated before save).
+	ctrl.openKeygen()
+	ctrl.keygenName.Set("Standalone Pass Key")
+	ctrl.keygenComment.Set("standalone@tamigo")
+	ctrl.keygenPassphrase.Set("standalone-pass-1")
+	ctrl.runKeygen()
+	assertPEMEncryptedWithPassphrase(t, "standalone/runKeygen", ctrl.keygenPrivatePEM, "standalone-pass-1")
+	// Change passphrase before saving -> saveKeygen must re-encrypt with the latest passphrase.
+	ctrl.keygenPassphrase.Set("standalone-pass-2")
+	ctrl.saveKeygen()
+	if ctrl.keygenErr.Peek() != "" {
+		t.Fatalf("standalone saveKeygen error: %s", ctrl.keygenErr.Peek())
+	}
+	standaloneID := ctrl.selectedID.Peek()
+	standaloneStored, err := app.Vault().Identity(standaloneID)
+	if err != nil {
+		t.Fatalf("Vault.Identity(standalone): %v", err)
+	}
+	assertPEMEncryptedWithPassphrase(t, "standalone/saved", standaloneStored.PrivateKey, "standalone-pass-2")
+	if standaloneStored.Password != "standalone-pass-2" {
+		t.Fatalf("standalone Password = %q, want standalone-pass-2", standaloneStored.Password)
+	}
+
+	// Path 2: Editor Dialog (generateEd25519InEditor + saveEditor).
+	ctrl.openCreate()
+	ctrl.name.Set("Editor Pass Key")
+	ctrl.username.Set("deploy")
+	ctrl.passwordInput.Set("editor-pass-1")
+	ctrl.generateEd25519InEditor()
+	if ctrl.editorErr.Peek() != "" {
+		t.Fatalf("generateEd25519InEditor error: %s", ctrl.editorErr.Peek())
+	}
+	assertPEMEncryptedWithPassphrase(t, "editor/generate", ctrl.generatedPrivateKey, "editor-pass-1")
+	// Update passphrase after generating and before saving -> must re-encrypt!
+	ctrl.passwordInput.Set("editor-pass-2")
+	ctrl.saveEditor()
+	if ctrl.editorErr.Peek() != "" {
+		t.Fatalf("saveEditor error: %s", ctrl.editorErr.Peek())
+	}
+	editorID := ctrl.selectedID.Peek()
+	editorStored, err := app.Vault().Identity(editorID)
+	if err != nil {
+		t.Fatalf("Vault.Identity(editor): %v", err)
+	}
+	assertPEMEncryptedWithPassphrase(t, "editor/saved", editorStored.PrivateKey, "editor-pass-2")
+	if editorStored.Password != "editor-pass-2" {
+		t.Fatalf("editor Password = %q, want editor-pass-2", editorStored.Password)
+	}
+
+	// Path 3: Inline Detail View (generateDetailEd25519 + saveDetail).
+	red, ok := app.IdentityByID(editorID)
+	if !ok {
+		t.Fatalf("IdentityByID(%s) not found", editorID)
+	}
+	ctrl.loadDetail(red)
+	ctrl.detailReplacingKey.Set(true)
+	ctrl.detailPassword.Set("detail-pass-1")
+	ctrl.generateDetailEd25519()
+	if ctrl.detailErr.Peek() != "" {
+		t.Fatalf("generateDetailEd25519 error: %s", ctrl.detailErr.Peek())
+	}
+	assertPEMEncryptedWithPassphrase(t, "detail/generate", ctrl.detailGenPrivKey, "detail-pass-1")
+	// Update passphrase after generating and before saving -> must re-encrypt!
+	ctrl.detailPassword.Set("detail-pass-2")
+	ctrl.saveDetail()
+	if ctrl.detailErr.Peek() != "" {
+		t.Fatalf("saveDetail error: %s", ctrl.detailErr.Peek())
+	}
+	detailStored, err := app.Vault().Identity(editorID)
+	if err != nil {
+		t.Fatalf("Vault.Identity(detail): %v", err)
+	}
+	assertPEMEncryptedWithPassphrase(t, "detail/saved", detailStored.PrivateKey, "detail-pass-2")
+	if detailStored.Password != "detail-pass-2" {
+		t.Fatalf("detail Password = %q, want detail-pass-2", detailStored.Password)
+	}
+
+	// Verification guard: persistIdentity MUST refuse to save an unencrypted generated PEM when a passphrase is provided.
+	unencPEM, unencPub, err := app.GenerateEd25519Key("unenc@test")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	if err := ctrl.persistIdentity(
+		uuid.New(),
+		"Mismatched Key",
+		"ops",
+		"",
+		"",
+		identModeKey,
+		"required-passphrase",
+		"",
+		unencPEM,
+		unencPub,
+	); err == nil {
+		t.Fatal("persistIdentity must reject unencrypted generated PEM when passphrase is provided")
+	}
+}

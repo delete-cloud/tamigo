@@ -148,12 +148,12 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 			defer cancel()
 			if _, err := app.RefreshMetrics(ctx, machineID, domain.MonitorScopeFull); err != nil {
 				uiCtx.Post(func() {
-					app.ShowToast("Metrics refresh failed: "+err.Error(), theme.ToneDanger)
+					app.ShowToast(app.TfPeek(i18n.KeyInspectorMetricsFailed, err.Error()), theme.ToneDanger)
 				})
 				return
 			}
 			uiCtx.Post(func() {
-				app.ShowToast("Metrics updated", theme.ToneOK)
+				app.ShowToast(app.TPeek(i18n.KeyInspectorMetricsUpdated), theme.ToneOK)
 			})
 		}()
 	}
@@ -246,19 +246,19 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 					)
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
-					theme.IconButton(theme.IconActivity, "Open Monitor", theme.ButtonGhost, theme.ButtonSmall, func() {
+					theme.IconButton(theme.IconActivity, app.TPeek(i18n.KeyHomeOpenMonitor), theme.ButtonGhost, theme.ButtonSmall, func() {
 						app.OpenMonitorForMachine(machineID)
 					})
-					termBtn := theme.IconButton(theme.IconSquareTerminal, "Open Terminal", theme.ButtonGhost, theme.ButtonSmall, func() {
+					termBtn := theme.IconButton(theme.IconSquareTerminal, app.TPeek(i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonSmall, func() {
 						app.OpenTerminalForMachine(machineID)
 					})
 					termBtn.Style(s.TextColor(theme.CAccent))
-					theme.IconButton(theme.IconFolder, "Open SFTP", theme.ButtonGhost, theme.ButtonSmall, func() {
+					theme.IconButton(theme.IconFolder, app.TPeek(i18n.KeyHomeOpenFiles), theme.ButtonGhost, theme.ButtonSmall, func() {
 						app.OpenSFTPForMachine(machineID)
 					})
-					theme.IconButton(theme.IconRefreshCW, "Refresh", theme.ButtonGhost, theme.ButtonSmall, refreshMetrics)
+					theme.IconButton(theme.IconRefreshCW, app.TPeek(i18n.KeyCommonRefresh), theme.ButtonGhost, theme.ButtonSmall, refreshMetrics)
 					if !compact {
-						theme.IconButton(theme.IconX, "Close", theme.ButtonGhost, theme.ButtonSmall, closeInspector)
+						theme.IconButton(theme.IconX, app.TPeek(i18n.KeyCommonClose), theme.ButtonGhost, theme.ButtonSmall, closeInspector)
 					}
 				})
 			})
@@ -281,6 +281,13 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 			})
 
 			// Scrollable tab body.
+			type tabLocaleKey struct {
+				tab string
+				loc i18n.Locale
+			}
+			tabLoc := ui.NewMemo(func() tabLocaleKey {
+				return tabLocaleKey{tab: is.tab.Get(), loc: app.Locale.Get()}
+			})
 			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -288,16 +295,16 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 					s.PaddingBottom(theme.S4),
 					s.Gap(theme.S3),
 				).Children(func() {
-					ui.DynamicOn(is.tab.Get, func(tab string) {
-						switch tab {
+					ui.DynamicOn(tabLoc.Get, func(k tabLocaleKey) {
+						switch k.tab {
 						case tabProcesses:
-							renderProcessesTab(app, is, machineID)
+							renderProcessesTab(app, is, machineID, k.loc)
 						case tabContainers:
-							renderContainersTab(app, is, machineID)
+							renderContainersTab(app, is, machineID, k.loc)
 						case tabActivity:
 							renderActivityTab(app, machineID)
 						default:
-							renderOverviewTab(app, is, hist, machineID)
+							renderOverviewTab(app, is, hist, machineID, k.loc)
 						}
 					})
 				})
@@ -306,7 +313,7 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 	})
 }
 
-func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID) {
+func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, loc i18n.Locale) {
 	hasMetrics := ui.NewMemo(func() bool {
 		return app.MetricsByMachine.Get()[machineID] != nil
 	})
@@ -376,25 +383,25 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 						)
 						ui.Text("%").Style(s.FontSize(theme.FontCode), s.TextColor(s.Palette.TextMuted))
 					})
-					theme.Fact("Sys", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorSys), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							return fmt.Sprintf("%.0f", info.Processor.Summary.SumSystem)
 						}
 						return "0"
 					}, staticUnit("%"), theme.CDanger)
-					theme.Fact("User", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorUser), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							return fmt.Sprintf("%.0f", info.Processor.Summary.SumUser)
 						}
 						return "0"
 					}, staticUnit("%"), theme.CSuccess)
-					theme.Fact("IO wait", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorIOWait), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							return fmt.Sprintf("%.0f", info.Processor.Summary.SumIOWait)
 						}
 						return "0"
 					}, staticUnit("%"), theme.CPurple)
-					theme.Fact("Nice", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorNice), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							return fmt.Sprintf("%.0f", info.Processor.Summary.SumNice)
 						}
@@ -408,27 +415,27 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(theme.S2)).Children(func() {
-					theme.Fact("Cores", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorCores), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
 							return fmt.Sprintf("%d", info.CPUCount)
 						}
 						return "—"
 					}, nil, s.Color{})
-					theme.Fact("Idle", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorIdle), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							idle := max(0, 100-float64(info.Processor.Summary.SumUsed))
 							return fmt.Sprintf("%.0f", idle)
 						}
 						return "0"
 					}, staticUnit("%"), s.Color{})
-					theme.Fact("Uptime", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyMonitorUptime), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							return FormatDuration(info.System.UptimeSec)
 						}
 						return "—"
 					}, nil, s.Color{})
 					ui.Column().Style(s.Align(s.End), s.Gap(2), s.Shrink(0)).Children(func() {
-						ui.Text("LOAD").Style(
+						ui.Text(app.TLoc(loc, i18n.KeyInspectorLoad)).Style(
 							s.FontSize(theme.FontAxis),
 							s.FontWeight(s.Medium),
 							s.LetterSpacing(0.4),
@@ -459,7 +466,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 			// 2. Memory Box (Free / Used / Cache + RingGauge; Swap + 120pt UsageBar).
 			theme.Box(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-					theme.Fact("Free", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorFree), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							v, _ := FormatKiBParts(info.Memory.MemFree)
 							return v
@@ -472,7 +479,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 						}
 						return "B"
 					}, s.Color{})
-					theme.Fact("Used", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorUsed), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							v, _ := FormatKiBParts(info.Memory.PhyUsed)
 							return v
@@ -485,7 +492,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 						}
 						return "B"
 					}, theme.CSuccess)
-					theme.Fact("Cache", func() string {
+					theme.Fact(app.TLoc(loc, i18n.KeyInspectorCache), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							v, _ := FormatKiBParts(MemoryCacheKiB(info.Memory))
 							return v
@@ -522,7 +529,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 				ui.Show(hasSwap, func() {
 					theme.Hairline(false)
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
-						theme.Fact("Swap", func() string {
+						theme.Fact(app.TLoc(loc, i18n.KeyInspectorSwap), func() string {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 								v, _ := FormatKiBParts(info.Memory.SwapUsed)
 								return v
@@ -572,25 +579,25 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 				ui.Show(hasTCP, func() {
 					theme.Hairline(false)
 					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
-						theme.Fact("Retrans", func() string {
+						theme.Fact(app.TLoc(loc, i18n.KeyInspectorRetrans), func() string {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 								return fmt.Sprintf("%.1f", info.TCP.RetransmitPercent())
 							}
 							return "0.0"
 						}, staticUnit("%"), s.Color{})
-						theme.Fact("Active", func() string {
+						theme.Fact(app.TLoc(loc, i18n.KeyInspectorActive), func() string {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 								return FormatCompactCount(info.TCP.ActiveOpens)
 							}
 							return "0"
 						}, nil, s.Color{})
-						theme.Fact("Passive", func() string {
+						theme.Fact(app.TLoc(loc, i18n.KeyInspectorPassive), func() string {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 								return FormatCompactCount(info.TCP.PassiveOpens)
 							}
 							return "0"
 						}, nil, s.Color{})
-						theme.Fact("Fails", func() string {
+						theme.Fact(app.TLoc(loc, i18n.KeyInspectorFails), func() string {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 								return FormatCompactCount(info.TCP.AttemptFails)
 							}
@@ -660,7 +667,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 							}
 							theme.Icon(ic, 12, s.Palette.TextMuted)
 						})
-						theme.CapsLabel("Virtual Interfaces", s.Palette.TextMuted)
+						theme.CapsLabel(app.TLoc(loc, i18n.KeyInspectorVirtualIfaces), s.Palette.TextMuted)
 						ui.Spacer()
 						ui.Text(func() string {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
@@ -722,7 +729,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 							if freeText == "" {
 								freeText = "—"
 							}
-							ui.Text(fmt.Sprintf("%.0f%% used · %s free", mount.Percent, freeText)).Style(
+							ui.Text(app.TfLoc(loc, i18n.KeyInspectorMountUsedFree, mount.Percent, freeText)).Style(
 								s.FontSize(theme.FontAxis),
 								s.TextColor(s.Palette.TextMuted),
 							)
@@ -746,7 +753,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 							if info == nil || len(info.DiskIO.Devices) != 1 {
 								return
 							}
-							renderDiskIOGrid(info.DiskIO.Devices[0])
+							renderDiskIOGrid(app, info.DiskIO.Devices[0])
 						})
 					})
 				})
@@ -770,7 +777,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 			})
 			ui.Show(hasExtraDiskIO, func() {
 				theme.Box(func() {
-					theme.CapsLabel("Disk I/O", s.Palette.TextMuted)
+					theme.CapsLabel(app.TLoc(loc, i18n.KeyInspectorDiskIO), s.Palette.TextMuted)
 					ui.For(func() []domain.DiskIODevice {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
 							return info.DiskIO.Devices
@@ -779,7 +786,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 					}, func(d domain.DiskIODevice) string {
 						return d.Name
 					}, func(d domain.DiskIODevice) {
-						renderDiskIOGrid(d)
+						renderDiskIOGrid(app, d)
 					})
 				})
 			})
@@ -833,8 +840,8 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 	}, func() {
 		theme.EmptyStateIcon(
 			theme.IconActivity,
-			"No telemetry collected",
-			"Click Refresh to collect live CPU, memory, network, disk, and GPU metrics.",
+			app.TLoc(loc, i18n.KeyInspectorNoTelemetry),
+			app.TLoc(loc, i18n.KeyInspectorNoTelemetryDesc),
 			"",
 			nil,
 		)
@@ -899,15 +906,15 @@ func renderTotalPillLine(arrow string, bytesFn func() float64, barColor s.Color)
 	})
 }
 
-func renderDiskIOGrid(dev domain.DiskIODevice) {
+func renderDiskIOGrid(app *state.AppState, dev domain.DiskIODevice) {
 	theme.Hairline(false)
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 			ui.Text(dev.Name).Style(s.FontSize(theme.FontCaption), s.Font("monospace"), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1))
-			ui.Text("SPEED").Style(ioHeaderStyle, s.Width(68))
-			ui.Text("TOTAL").Style(ioHeaderStyle, s.Width(62))
+			ui.Text(func() string { return app.T(i18n.KeyInspectorIOSpeed) }).Style(ioHeaderStyle, s.Width(68))
+			ui.Text(func() string { return app.T(i18n.KeyInspectorIOTotal) }).Style(ioHeaderStyle, s.Width(62))
 			ui.Text("IOPS").Style(ioHeaderStyle, s.Width(42))
-			ui.Text("WAIT").Style(ioHeaderStyle, s.Width(52))
+			ui.Text(func() string { return app.T(i18n.KeyInspectorIOWaitCol) }).Style(ioHeaderStyle, s.Width(52))
 		})
 		renderIORow("R", dev.ReadBytesPerSec, dev.ReadBytesTotal, dev.ReadOpsPerSec, dev.ReadWaitMs)
 		renderIORow("W", dev.WriteBytesPerSec, dev.WriteBytesTotal, dev.WriteOpsPerSec, dev.WriteWaitMs)
@@ -956,7 +963,7 @@ func staticUnit(u string) func() string {
 	return func() string { return u }
 }
 
-func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
+func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.UUID, loc i18n.Locale) {
 	sortedProcs := func() []domain.ProcessInfo {
 		list := append([]domain.ProcessInfo(nil), is.processes.Get()...)
 		switch is.procSort.Get() {
@@ -993,11 +1000,11 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
 			ui.Text(func() string {
 				if is.processesLoading.Get() {
-					return "Loading processes…"
+					return app.TLoc(loc, i18n.KeyInspectorLoadingProcesses)
 				}
-				return fmt.Sprintf("Top Processes (%d)", len(is.processes.Get()))
+				return app.TfLoc(loc, i18n.KeyInspectorTopProcesses, len(is.processes.Get()))
 			}).Style(theme.FBodyStrong)
-			theme.IconButton(theme.IconRefreshCW, "Refresh Processes", theme.ButtonGhost, theme.ButtonSmall, func() {
+			theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyInspectorRefreshProcesses), theme.ButtonGhost, theme.ButtonSmall, func() {
 				refreshProcesses(app, is, machineID)
 			})
 		})
@@ -1010,16 +1017,16 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 		ui.Show(func() bool { return is.confirmKillPID.Get() > 0 }, func() {
 			ui.Column().Style(confirmBannerStyle).Children(func() {
 				ui.Text(func() string {
-					return fmt.Sprintf("Send SIG%s to PID %d?", is.confirmKillSignal.Get(), is.confirmKillPID.Get())
+					return app.TfLoc(loc, i18n.KeyInspectorConfirmKillPrompt, is.confirmKillSignal.Get(), is.confirmKillPID.Get())
 				}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
 				ui.Row().Style(s.Gap(theme.S2)).Children(func() {
-					theme.SmallButton("Confirm Kill", theme.ButtonDanger, func() {
+					theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorConfirmKill), theme.ButtonDanger, func() {
 						pid := is.confirmKillPID.Peek()
 						sig := is.confirmKillSignal.Peek()
 						is.confirmKillPID.Set(0)
 						executeKillProcess(app, is, machineID, pid, sig)
 					})
-					theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
+					theme.SmallButton(app.TLoc(loc, i18n.KeyCommonCancel), theme.ButtonSecondary, func() {
 						is.confirmKillPID.Set(0)
 					})
 				})
@@ -1031,9 +1038,9 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 			theme.Box(func() {
 				// Sortable header row: PID/Process | CPU% (60) | Mem (64).
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-					renderProcHeader("Process", procSortCmd, is.procSort, true)
-					renderProcHeader("CPU%", procSortCPU, is.procSort, false)
-					renderProcHeader("Mem", procSortMem, is.procSort, false)
+					renderProcHeader(app.TLoc(loc, i18n.KeyInspectorColProcess), procSortCmd, is.procSort, true)
+					renderProcHeader(app.TLoc(loc, i18n.KeyInspectorColCPU), procSortCPU, is.procSort, false)
+					renderProcHeader(app.TLoc(loc, i18n.KeyInspectorColMem), procSortMem, is.procSort, false)
 				})
 				theme.Hairline(false)
 				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
@@ -1094,7 +1101,7 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 											app.ShowToast("Copy PID failed: "+err.Error(), theme.ToneDanger)
 											return
 										}
-										app.ShowToast("Copied PID "+pidText, theme.ToneOK)
+										app.ShowToast(app.TfPeek(i18n.KeyInspectorCopiedPID, pidText), theme.ToneOK)
 									})
 								}
 							})
@@ -1163,21 +1170,21 @@ func renderProcHeader(label, key string, active *ui.Signal[string], grow bool) {
 	})
 }
 
-func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
+func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid.UUID, loc i18n.Locale) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
 			ui.Row().Style(s.Gap(theme.S2), s.Align(s.Center)).Children(func() {
 				ui.Text(func() string {
 					if is.containersLoading.Get() {
-						return app.T(i18n.KeyInspectorLoadingContainers)
+						return app.TLoc(loc, i18n.KeyInspectorLoadingContainers)
 					}
-					return app.Tf(i18n.KeyInspectorContainersCount, len(is.containers.Get()))
+					return app.TfLoc(loc, i18n.KeyInspectorContainersCount, len(is.containers.Get()))
 				}).Style(theme.FBodyStrong)
 				ui.Show(func() bool { return is.containerRuntime.Get() != "" }, func() {
 					theme.Tag(is.containerRuntime.Get, theme.IconContainer, theme.TagAccent)
 				})
 			})
-			theme.IconButton(theme.IconRefreshCW, "Refresh Containers", theme.ButtonGhost, theme.ButtonSmall, func() {
+			theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyInspectorRefreshContainers), theme.ButtonGhost, theme.ButtonSmall, func() {
 				refreshContainers(app, is, machineID)
 			})
 		})
@@ -1190,8 +1197,8 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 		ui.Show(func() bool { return is.containerLogs.Get() != "" }, func() {
 			theme.Box(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-					ui.Text(func() string { return "Logs · " + is.containerLogsName.Get() }).Style(theme.FBodyStrong)
-					theme.SmallButton("Clear Logs", theme.ButtonGhost, func() {
+					ui.Text(func() string { return app.TfLoc(loc, i18n.KeyInspectorLogsFor, is.containerLogsName.Get()) }).Style(theme.FBodyStrong)
+					theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorClearLogs), theme.ButtonGhost, func() {
 						is.containerLogs.Set("")
 						is.containerLogsName.Set("")
 					})
@@ -1219,16 +1226,16 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 							ui.Text(ct.Name).Style(theme.FBodyStrong, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 							theme.Tag(ct.State, "", tagStyle)
 							ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
-								theme.IconButton(theme.IconPlay, "Start", theme.ButtonGhost, theme.ButtonSmall, func() {
+								theme.IconButton(theme.IconPlay, app.TLoc(loc, i18n.KeyCommonStart), theme.ButtonGhost, theme.ButtonSmall, func() {
 									runContainerAction(app, is, machineID, "start", ct.ID, ct.Name)
 								})
-								theme.IconButton(theme.IconSquare, "Stop", theme.ButtonGhost, theme.ButtonSmall, func() {
+								theme.IconButton(theme.IconSquare, app.TLoc(loc, i18n.KeyCommonStop), theme.ButtonGhost, theme.ButtonSmall, func() {
 									runContainerAction(app, is, machineID, "stop", ct.ID, ct.Name)
 								})
-								theme.IconButton(theme.IconRotateCW, "Restart", theme.ButtonGhost, theme.ButtonSmall, func() {
+								theme.IconButton(theme.IconRotateCW, app.TLoc(loc, i18n.KeyCommonRestart), theme.ButtonGhost, theme.ButtonSmall, func() {
 									runContainerAction(app, is, machineID, "restart", ct.ID, ct.Name)
 								})
-								theme.IconButton(theme.IconFileText, "Logs", theme.ButtonGhost, theme.ButtonSmall, func() {
+								theme.IconButton(theme.IconFileText, app.TLoc(loc, i18n.KeyInspectorLogs), theme.ButtonGhost, theme.ButtonSmall, func() {
 									fetchContainerLogs(app, is, machineID, ct.ID, ct.Name)
 								})
 							})
@@ -1251,23 +1258,21 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 							if strings.TrimSpace(memShort) == "" {
 								memShort = "—"
 							}
-							renderContainerCol("Mem", memShort)
-							renderContainerCol("Block I/O", ct.BlockIO)
-							renderContainerCol("Net I/O", ct.NetIO)
+							renderContainerCol(app.TLoc(loc, i18n.KeyInspectorColMem), memShort)
+							renderContainerCol(app.TLoc(loc, i18n.KeyInspectorBlockIO), ct.BlockIO)
+							renderContainerCol(app.TLoc(loc, i18n.KeyInspectorNetIO), ct.NetIO)
 						})
 					})
 				})
 			})
 		}, func() {
-			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
-				theme.EmptyStateIcon(
-					theme.IconPackage,
-					app.TLoc(loc, i18n.KeyInspectorNoContainers),
-					app.TLoc(loc, i18n.KeyInspectorNoContainersDesc),
-					app.TLoc(loc, i18n.KeyInspectorRefreshContainers),
-					func() { refreshContainers(app, is, machineID) },
-				)
-			})
+			theme.EmptyStateIcon(
+				theme.IconPackage,
+				app.TLoc(loc, i18n.KeyInspectorNoContainers),
+				app.TLoc(loc, i18n.KeyInspectorNoContainersDesc),
+				app.TLoc(loc, i18n.KeyInspectorRefreshContainers),
+				func() { refreshContainers(app, is, machineID) },
+			)
 		})
 	})
 }
@@ -1408,7 +1413,7 @@ func executeKillProcess(app *state.AppState, is *inspectorState, machineID uuid.
 				app.ShowToast(fmt.Sprintf("Kill PID %d failed: %s", pid, msg), theme.ToneDanger)
 				return
 			}
-			app.ShowToast(fmt.Sprintf("Sent SIG%s to PID %d", sig, pid), theme.ToneOK)
+			app.ShowToast(app.TfPeek(i18n.KeyInspectorSentSignal, sig, pid), theme.ToneOK)
 			if is.selectionSeq.Load() == seq {
 				refreshProcesses(app, is, machineID)
 			}
@@ -1501,7 +1506,7 @@ func fetchContainerLogs(app *state.AppState, is *inspectorState, machineID uuid.
 				combined = strings.TrimSpace(stderr)
 			}
 			if combined == "" {
-				combined = "(no logs)"
+				combined = app.TPeek(i18n.KeyInspectorNoLogs)
 			}
 			is.containerLogsName.Set(containerName)
 			is.containerLogs.Set(combined)

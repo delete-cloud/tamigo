@@ -179,17 +179,25 @@ func (s *AppState) removePendingLocked(id uuid.UUID) (chan domain.MCPApprovalDec
 	return ch, ok
 }
 
+func (s *AppState) publishPendingApprovalHead() {
+	s.post(func() {
+		s.pendingMu.Lock()
+		head := s.nextPendingApprovalLocked()
+		s.pendingMu.Unlock()
+		s.PendingApproval.Set(head)
+	})
+}
+
 // ResolveMCPApproval answers a pending MCP approval prompt from the UI and promotes
 // the next queued approval request if any remain.
 func (s *AppState) ResolveMCPApproval(decision domain.MCPApprovalDecision) error {
 	s.pendingMu.Lock()
 	ch, ok := s.removePendingLocked(decision.RequestID)
-	next := s.nextPendingApprovalLocked()
 	s.pendingMu.Unlock()
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrApprovalNotPending, decision.RequestID)
 	}
-	s.post(func() { s.PendingApproval.Set(next) })
+	s.publishPendingApprovalHead()
 	ch <- decision
 	return nil
 }
@@ -452,10 +460,9 @@ func (a *mcpAdapter) Approve(ctx context.Context, req domain.MCPApprovalRequest)
 	a.state.pendingMu.Lock()
 	a.state.pendingWait[req.ID] = ch
 	a.state.pendingQueue = append(a.state.pendingQueue, pendingApprovalItem{req: req, ch: ch})
-	head := a.state.nextPendingApprovalLocked()
 	a.state.pendingMu.Unlock()
 
-	a.state.post(func() { a.state.PendingApproval.Set(head) })
+	a.state.publishPendingApprovalHead()
 
 	select {
 	case dec := <-ch:
@@ -463,9 +470,8 @@ func (a *mcpAdapter) Approve(ctx context.Context, req domain.MCPApprovalRequest)
 	case <-ctx.Done():
 		a.state.pendingMu.Lock()
 		a.state.removePendingLocked(req.ID)
-		next := a.state.nextPendingApprovalLocked()
 		a.state.pendingMu.Unlock()
-		a.state.post(func() { a.state.PendingApproval.Set(next) })
+		a.state.publishPendingApprovalHead()
 		return domain.MCPApprovalDecision{RequestID: req.ID, Approved: false}, ctx.Err()
 	}
 }

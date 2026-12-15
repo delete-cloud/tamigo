@@ -23,7 +23,6 @@ var mobileTerminalHTML string
 
 const (
 	mobileInitPlaceholder = `/*__TAMIO_INIT__*/{ sessionId: "", fontSize: 13 }`
-	maxPendingMobileChunks = 256
 )
 
 type mobileBridgeService struct{}
@@ -111,10 +110,7 @@ type mobileWebViewRenderer struct {
 	ctrlActive atomic.Bool
 	altActive  atomic.Bool
 
-	writeMu       sync.Mutex
-	ready         bool
-	pendingChunks []string
-	pendingFont   float32
+	outputQ *mobileOutputQueue
 
 	closeOnce sync.Once
 	stopCh    chan struct{}
@@ -163,6 +159,21 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 		altSig:  ui.NewSignal(false),
 		stopCh:  make(chan struct{}),
 	}
+	r.outputQ = newMobileOutputQueue(
+		maxPendingMobileChunks,
+		func(encoded string) {
+			if r.wv == nil || r.wv.IsDestroyed() {
+				return
+			}
+			_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+		},
+		func(size float32) {
+			if r.wv == nil || r.wv.IsDestroyed() {
+				return
+			}
+			_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermSetFontSize && window.__tamioTermSetFontSize(%d)", int(size)))
+		},
+	)
 
 	mobileSessionsMu.Lock()
 	mobileSessions[r.id] = r
@@ -186,43 +197,16 @@ func (r *mobileWebViewRenderer) post(fn func()) {
 }
 
 func (r *mobileWebViewRenderer) markReadyAndFlush() {
-	r.writeMu.Lock()
-	r.ready = true
-	queued := r.pendingChunks
-	r.pendingChunks = nil
-	font := r.pendingFont
-	r.pendingFont = 0
-	r.writeMu.Unlock()
-
-	if r.wv == nil || r.wv.IsDestroyed() {
-		return
-	}
-	if font > 0 {
-		_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermSetFontSize && window.__tamioTermSetFontSize(%d)", int(font)))
-	}
-	for _, encoded := range queued {
-		if r.wv.IsDestroyed() {
-			return
-		}
-		_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+	if r.outputQ != nil {
+		r.outputQ.MarkReadyAndFlush()
 	}
 }
 
 func (r *mobileWebViewRenderer) enqueueOrEvalChunk(encoded string) {
-	if r.wv == nil || r.wv.IsDestroyed() {
+	if r.wv == nil || r.wv.IsDestroyed() || r.outputQ == nil {
 		return
 	}
-	r.writeMu.Lock()
-	if !r.ready {
-		if len(r.pendingChunks) >= maxPendingMobileChunks {
-			r.pendingChunks = r.pendingChunks[1:]
-		}
-		r.pendingChunks = append(r.pendingChunks, encoded)
-		r.writeMu.Unlock()
-		return
-	}
-	r.writeMu.Unlock()
-	_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+	r.outputQ.EnqueueChunk(encoded)
 }
 
 func (r *mobileWebViewRenderer) readLoop() {
@@ -309,22 +293,18 @@ func (r *mobileWebViewRenderer) Resize(cols, rows int) error {
 }
 
 func (r *mobileWebViewRenderer) SetFontSize(size float32) {
-	if r.wv == nil || r.wv.IsDestroyed() || size <= 0 {
+	if r.wv == nil || r.wv.IsDestroyed() || size <= 0 || r.outputQ == nil {
 		return
 	}
-	r.writeMu.Lock()
-	if !r.ready {
-		r.pendingFont = size
-		r.writeMu.Unlock()
-		return
-	}
-	r.writeMu.Unlock()
-	_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermSetFontSize && window.__tamioTermSetFontSize(%d)", int(size)))
+	r.outputQ.SetFontSize(size)
 }
 
 func (r *mobileWebViewRenderer) Close() error {
 	var err error
 	r.closeOnce.Do(func() {
+		if r.outputQ != nil {
+			r.outputQ.Close()
+		}
 		close(r.stopCh)
 		mobileSessionsMu.Lock()
 		delete(mobileSessions, r.id)

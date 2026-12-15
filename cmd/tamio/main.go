@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
@@ -63,9 +65,9 @@ func bootstrapAppState(dataDir string, ks store.KeyStore, startMCP bool) (*state
 		_ = v.Close()
 		return nil, fmt.Errorf("tamigo: initialize app state: %w", err)
 	}
-	if app.BuildLockSupport() && st.BiometricLockEnabled() {
-		st.SetLocked(true)
-	}
+	bioCtx, bioCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	app.ApplyBiometricLockIfAvailable(bioCtx, st)
+	bioCancel()
 	if startMCP && st.MCPEnabled() {
 		if err := st.StartMCPServer(); err != nil && !errors.Is(err, mcp.ErrUnsupportedPlatform) {
 			log.Printf("tamigo: MCP server did not auto-start: %v", err)
@@ -130,15 +132,22 @@ func main() {
 		st.TriggerAutoSyncNow()
 
 		mygo.App.OnDidResignActive(func() {
-			if app.BuildLockSupport() && st.BiometricLockEnabled() {
-				st.SetLocked(true)
-			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			app.ApplyBiometricLockIfAvailable(ctx, st)
+			cancel()
 			if err := st.Vault().Flush(); err != nil && !errors.Is(err, store.ErrReadOnly) {
 				log.Printf("tamigo: flush on resign active: %v", err)
 			}
 		})
 
 		mygo.App.OnDidBecomeActive(func() {
+			if st.BiometricLockEnabled() && app.BuildLockSupport() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				if !app.BiometricsAvailable(ctx) {
+					app.ApplyBiometricLockIfAvailable(ctx, st)
+				}
+				cancel()
+			}
 			st.TriggerAutoSyncNow()
 		})
 

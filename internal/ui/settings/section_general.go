@@ -1,6 +1,8 @@
 package settings
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -9,12 +11,37 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
+	uiapp "github.com/delete-cloud/tamio-mygo/internal/ui/app"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
+
+// errBiometricsUnavailable indicates native biometric/passcode lock is not available
+// on this device (e.g. Android API 26/27 or no enrolled screen lock).
+var errBiometricsUnavailable = errors.New("biometric or screen-lock authentication is unavailable on this device")
+
+// enableBiometricLockWithVerification verifies that native biometrics are available
+// AND completes one live authentication before persisting BiometricLock = true.
+func enableBiometricLockWithVerification(
+	ctx context.Context,
+	app *state.AppState,
+	availFn uiapp.LockAvailableFunc,
+	authFn uiapp.LockAuthFunc,
+) error {
+	if availFn == nil || !availFn(ctx) {
+		return errBiometricsUnavailable
+	}
+	if authFn == nil {
+		return errBiometricsUnavailable
+	}
+	if err := authFn(ctx, trNow(app, "Verify biometrics to enable Tamigo App Lock", "验证生物识别以开启 Tamigo 应用锁定")); err != nil {
+		return err
+	}
+	return app.SetBiometricLockEnabled(true)
+}
 
 func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 	// Sync appearance & language signals with AppState for Tamio's Segmented controls.
@@ -131,6 +158,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 		func() {
 			if runtime.GOOS == "ios" || runtime.GOOS == "android" {
 				bioSig := ui.NewSignal(app.BiometricLock.Peek())
+				bioVerifying := ui.NewSignal(false)
 				ui.Watch(app.BiometricLock.Get, func(want, _ bool) {
 					if bioSig.Peek() != want {
 						bioSig.Set(want)
@@ -143,10 +171,43 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 						ui.Row().Style(rowCenterGapStyle).Children(func() {
 							ui.Switch(bioSig, "").Label("Biometric Lock").OnChange(func() {
 								next := bioSig.Peek()
-								if err := app.SetBiometricLockEnabled(next); err != nil {
-									bioSig.Set(!next)
-									app.ShowToast(err.Error(), theme.ToneDanger)
+								if !next {
+									if err := app.SetBiometricLockEnabled(false); err != nil {
+										bioSig.Set(true)
+										app.ShowToast(err.Error(), theme.ToneDanger)
+									}
+									return
 								}
+								if bioVerifying.Peek() {
+									bioSig.Set(app.BiometricLock.Peek())
+									return
+								}
+								uiCtx := ui.Current()
+								bioVerifying.Set(true)
+								// Keep switch reverted until live availability + biometric auth succeed.
+								bioSig.Set(false)
+								go func() {
+									ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+									defer cancel()
+									err := enableBiometricLockWithVerification(ctx, app, uiapp.BiometricsAvailable, uiapp.AuthenticateLock)
+									uiCtx.Post(func() {
+										bioVerifying.Set(false)
+										if err != nil {
+											bioSig.Set(false)
+											if errors.Is(err, errBiometricsUnavailable) || errors.Is(err, errors.ErrUnsupported) {
+												app.ShowToast(trNow(app,
+													"Biometric lock is unavailable on this device (requires iOS Face ID/Touch ID or Android 9+ with screen lock).",
+													"当前设备不支持或未设置生物识别/锁屏密码（需 iOS Face ID/Touch ID 或 Android 9+）。",
+												), theme.ToneDanger)
+												return
+											}
+											app.ShowToast(trNow(app, "Biometric verification failed: ", "生物识别验证失败：")+err.Error(), theme.ToneDanger)
+											return
+										}
+										bioSig.Set(true)
+										app.ShowToast(trNow(app, "Biometric lock enabled", "已开启生物识别应用锁定"), theme.ToneOK)
+									})
+								}()
 							})
 							ui.Show(app.BiometricLock.Get, func() {
 								theme.SmallButton(trLoc(loc, "Lock Now", "立即锁定"), theme.ButtonSecondary, func() {

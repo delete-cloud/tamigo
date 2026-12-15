@@ -53,6 +53,9 @@ var (
 	ErrSyncPassphraseRequired = errors.New("state: sync passphrase not configured")
 	// ErrApprovalNotPending indicates ResolveMCPApproval was called for an unknown/expired request.
 	ErrApprovalNotPending = errors.New("state: no matching pending MCP approval request")
+	// ErrBackgroundProxyCommandRefused indicates automatic background polling refused
+	// to execute a machine's local ProxyCommand without explicit user interaction.
+	ErrBackgroundProxyCommandRefused = errors.New("state: background polling refuses machines with ProxyCommand")
 )
 
 // ToastMessage describes a transient status notification rendered by the app shell.

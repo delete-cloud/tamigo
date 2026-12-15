@@ -160,6 +160,9 @@
   var composing = false;
   var renderScheduled = false;
   var readySent = false;
+  var readyInFlight = false;
+  var readyRetryTimer = null;
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
 
   // MyGo bridge: bound Go services are invoked via window.mygo.call("Service.Method", ...args).
   function bridgeCall(method, args) {
@@ -183,7 +186,7 @@
     var bin = atob(b64);
     var bytes = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return utf8Decoder.decode(bytes, { stream: true });
   }
 
   function sendInput(str) {
@@ -644,11 +647,38 @@
     bridgeCall("Resize", [sessionId, cols, rows]);
   }
 
+  function scheduleReadyRetry() {
+    if (readySent || readyRetryTimer !== null) return;
+    readyRetryTimer = setTimeout(function () {
+      readyRetryTimer = null;
+      notifyReady();
+    }, 50);
+  }
+
   function notifyReady() {
-    if (!sessionId || readySent) return;
-    readySent = true;
+    if (!sessionId || readySent || readyInFlight) return;
+    if (!window.mygo || typeof window.mygo.call !== "function") {
+      scheduleReadyRetry();
+      return;
+    }
+    readyInFlight = true;
     reportSize();
-    bridgeCall("Ready", [sessionId]);
+    var p = bridgeCall("Ready", [sessionId]);
+    if (p && typeof p.then === "function") {
+      p.then(function () {
+        readyInFlight = false;
+        readySent = true;
+      }, function () {
+        readyInFlight = false;
+        scheduleReadyRetry();
+      });
+    } else if (p !== null) {
+      readyInFlight = false;
+      readySent = true;
+    } else {
+      readyInFlight = false;
+      scheduleReadyRetry();
+    }
   }
 
   wrap.addEventListener("click", function () { ime.focus(); });
