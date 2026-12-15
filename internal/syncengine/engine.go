@@ -1,6 +1,7 @@
 package syncengine
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +56,7 @@ type SyncResult struct {
 	SnapshotID  string
 	RemoteHeads int
 	PrunedCount int
+	GCErr       error
 }
 
 // Engine orchestrates race-free encrypted multi-device sync over any backup.ObjectStore.
@@ -65,13 +68,22 @@ type Engine struct {
 	gcGraceWindow  time.Duration
 	now            func() time.Time
 	generation     atomic.Uint64
+	publishMu      sync.Mutex
+}
+
+func validateDeviceID(raw string) (string, error) {
+	devID := strings.TrimSpace(raw)
+	if devID == "" || devID == "." || devID == ".." || strings.ContainsAny(devID, "/\\ \t\r\n_|") {
+		return "", fmt.Errorf("%w: %q (must be non-empty and contain no slashes, whitespace, underscores, or '|')", ErrInvalidDeviceID, raw)
+	}
+	return devID, nil
 }
 
 // NewEngine validates cfg and constructs a Sync Engine.
 func NewEngine(cfg Config) (*Engine, error) {
-	devID := strings.TrimSpace(cfg.DeviceID)
-	if devID == "" || strings.ContainsAny(devID, "/\\ \t\r\n_") {
-		return nil, fmt.Errorf("%w: %q (must be non-empty and contain no slashes, whitespace, or underscores)", ErrInvalidDeviceID, cfg.DeviceID)
+	devID, err := validateDeviceID(cfg.DeviceID)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("%w: ObjectStore must not be nil", backup.ErrInvalidConfig)
@@ -134,6 +146,7 @@ func (e *Engine) SyncOnce(
 	if err != nil {
 		return SyncResult{}, err
 	}
+	defer clear(masterKey)
 	if e.isStale(gen) {
 		return SyncResult{}, ErrStaleSync
 	}
@@ -204,9 +217,10 @@ func (e *Engine) SyncOnce(
 	if err != nil {
 		return SyncResult{}, err
 	}
+	pinnedLive := CollectLiveRemoteIDs(remoteDocs)
 
 	// 3. Reconcile local snapshot against combined remote document.
-	outcome, err := MergeSnapshot(local, state, combinedRemote, toggles, now)
+	outcome, err := MergeSnapshotWithPinned(local, state, combinedRemote, pinnedLive, toggles, now)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -226,65 +240,16 @@ func (e *Engine) SyncOnce(
 
 	var publishedID string
 	if needPublish {
-		if e.isStale(gen) {
-			return SyncResult{}, ErrStaleSync
-		}
-		snapID, err := e.newSnapshotID(now)
+		e.publishMu.Lock()
+		publishedID, err = e.publishLocked(ctx, gen, masterKey, ownPrevHead, outcome.Document, now)
+		e.publishMu.Unlock()
 		if err != nil {
 			return SyncResult{}, err
 		}
-		ciphertext, shaHex, err := e.codec.SealV3(masterKey, snapID, e.deviceID, outcome.Document)
-		if err != nil {
-			return SyncResult{}, fmt.Errorf("syncengine: seal snapshot %s: %w", snapID, err)
-		}
-		// Phase 1: Write immutable snapshot first.
-		if err := e.store.Write(ctx, SnapshotPath(snapID), ciphertext); err != nil {
-			return SyncResult{}, fmt.Errorf("syncengine: write snapshot %s: %w", snapID, err)
-		}
-
-		// Phase 2: Update own single-writer head pointer.
-		var (
-			seq      uint64 = 1
-			parentID string
-		)
-		if ownPrevHead != nil {
-			seq = ownPrevHead.Seq + 1
-			parentID = ownPrevHead.SnapshotID
-		}
-		head := domain.SyncHead{
-			DeviceID:   e.deviceID,
-			SnapshotID: snapID,
-			Seq:        seq,
-			SHA256:     shaHex,
-			ParentID:   parentID,
-			UpdatedAt:  now,
-		}
-		hmacHex, err := e.codec.SignHead(masterKey, head)
-		if err != nil {
-			return SyncResult{}, fmt.Errorf("syncengine: sign head: %w", err)
-		}
-		head.HMAC = hmacHex
-		if err := head.Validate(); err != nil {
-			return SyncResult{}, err
-		}
-		headBytes, err := json.Marshal(head)
-		if err != nil {
-			return SyncResult{}, fmt.Errorf("syncengine: marshal head: %w", err)
-		}
-		if e.isStale(gen) {
-			return SyncResult{}, ErrStaleSync
-		}
-		if err := e.store.Write(ctx, HeadPath(e.deviceID), headBytes); err != nil {
-			return SyncResult{}, fmt.Errorf("syncengine: write head: %w", err)
-		}
-		publishedID = snapID
 	}
 
-	// 5. Run safe GC (never deletes live-head snapshots, keeps retentionCount per device, respects grace window).
-	pruned, err := e.RunGC(ctx, masterKey)
-	if err != nil {
-		return SyncResult{}, err
-	}
+	// 5. Run safe GC (own device only; non-fatal if GC fails after merge/publish already succeeded).
+	pruned, gcErr := e.RunGC(ctx, masterKey)
 
 	return SyncResult{
 		Merged:      outcome.Document,
@@ -294,7 +259,87 @@ func (e *Engine) SyncOnce(
 		SnapshotID:  publishedID,
 		RemoteHeads: len(heads),
 		PrunedCount: pruned,
+		GCErr:       gcErr,
 	}, nil
+}
+
+func (e *Engine) publishLocked(
+	ctx context.Context,
+	gen uint64,
+	masterKey []byte,
+	ownPrevHead *domain.SyncHead,
+	doc domain.SyncDocument,
+	now time.Time,
+) (string, error) {
+	if e.isStale(gen) {
+		return "", ErrStaleSync
+	}
+	snapID, err := e.newSnapshotID(now)
+	if err != nil {
+		return "", err
+	}
+	ciphertext, shaHex, err := e.codec.SealV3(masterKey, snapID, e.deviceID, doc)
+	if err != nil {
+		return "", fmt.Errorf("syncengine: seal snapshot %s: %w", snapID, err)
+	}
+	// Phase 1: Write immutable snapshot first.
+	if err := e.store.Write(ctx, SnapshotPath(snapID), ciphertext); err != nil {
+		return "", fmt.Errorf("syncengine: write snapshot %s: %w", snapID, err)
+	}
+
+	// Phase 2: Update own single-writer head pointer.
+	var (
+		seq      uint64 = 1
+		parentID string
+	)
+	if ownPrevHead != nil {
+		seq = ownPrevHead.Seq + 1
+		parentID = ownPrevHead.SnapshotID
+	}
+	head := domain.SyncHead{
+		DeviceID:   e.deviceID,
+		SnapshotID: snapID,
+		Seq:        seq,
+		SHA256:     shaHex,
+		ParentID:   parentID,
+		UpdatedAt:  now,
+	}
+	hmacHex, err := e.codec.SignHead(masterKey, head)
+	if err != nil {
+		return "", fmt.Errorf("syncengine: sign head: %w", err)
+	}
+	head.HMAC = hmacHex
+	if err := head.Validate(); err != nil {
+		return "", err
+	}
+	headBytes, err := json.Marshal(head)
+	if err != nil {
+		return "", fmt.Errorf("syncengine: marshal head: %w", err)
+	}
+	if e.isStale(gen) {
+		return "", ErrStaleSync
+	}
+	if err := e.store.Write(ctx, HeadPath(e.deviceID), headBytes); err != nil {
+		return "", fmt.Errorf("syncengine: write head: %w", err)
+	}
+	return snapID, nil
+}
+
+// RetireDeviceHead safely removes a retired remote device's head pointer
+// (heads/<deviceID>.json) so its stale snapshot no longer pins expired tombstones.
+// Refuses to retire this engine's own active deviceID.
+func (e *Engine) RetireDeviceHead(ctx context.Context, deviceID string) error {
+	devID, err := validateDeviceID(deviceID)
+	if err != nil {
+		return err
+	}
+	if devID == e.deviceID {
+		return fmt.Errorf("%w: refusing to retire active device head %q", ErrInvalidDeviceID, devID)
+	}
+	if err := e.store.Delete(ctx, HeadPath(devID)); err != nil {
+		return fmt.Errorf("syncengine: retire head %s: %w", devID, err)
+	}
+	return nil
 }
 
 // ImportLegacyV2 decrypts a Tamio v0.2.21 iCloud KVS SyncEnvelopeV2 JSON blob
@@ -325,9 +370,19 @@ func (e *Engine) ImportLegacyV2(
 	}, nil
 }
 
-// RunGC deletes unreferenced snapshots older than GCGraceWindow beyond the latest
-// RetentionCount per device. It NEVER deletes any snapshot referenced by ANY live head.
+// RunGC deletes unreferenced snapshots belonging to THIS device older than
+// GCGraceWindow beyond RetentionCount. It lists snapshots/ BEFORE reading heads/
+// to eliminate head-update TOCTOU, never touches other devices' snapshots, never
+// deletes any snapshot referenced by any live head, and requires BOTH filename
+// timestamp and storage LastModified (when present) to be older than cutoff.
 func (e *Engine) RunGC(ctx context.Context, masterKey []byte) (int, error) {
+	// List snapshots FIRST, then read verified heads SECOND so any snapshot whose
+	// head was published concurrently is guaranteed to be in protected.
+	snaps, err := e.store.List(ctx, SnapshotsPrefix)
+	if err != nil {
+		return 0, fmt.Errorf("syncengine: list snapshots for GC: %w", err)
+	}
+
 	heads, err := e.loadVerifiedHeads(ctx, masterKey)
 	if err != nil {
 		return 0, err
@@ -337,64 +392,60 @@ func (e *Engine) RunGC(ctx context.Context, masterKey []byte) (int, error) {
 		protected[h.SnapshotID] = struct{}{}
 	}
 
-	snaps, err := e.store.List(ctx, SnapshotsPrefix)
-	if err != nil {
-		return 0, fmt.Errorf("syncengine: list snapshots for GC: %w", err)
-	}
-
 	type parsedSnap struct {
-		path       string
-		snapshotID string
-		deviceID   string
-		createdAt  time.Time
+		path         string
+		snapshotID   string
+		createdAt    time.Time
+		lastModified time.Time
 	}
-	byDevice := make(map[string][]parsedSnap)
+	var ownSnaps []parsedSnap
 	for _, obj := range snaps {
 		if obj.IsDir || !strings.HasSuffix(obj.Path, ".tbk") {
 			continue
 		}
 		snapID := strings.TrimSuffix(path.Base(obj.Path), ".tbk")
 		tsMs, devID, ok := parseSnapshotID(snapID)
-		if !ok {
+		if !ok || devID != e.deviceID {
 			continue
 		}
-		created := time.UnixMilli(tsMs).UTC()
-		byDevice[devID] = append(byDevice[devID], parsedSnap{
-			path:       obj.Path,
-			snapshotID: snapID,
-			deviceID:   devID,
-			createdAt:  created,
+		ownSnaps = append(ownSnaps, parsedSnap{
+			path:         obj.Path,
+			snapshotID:   snapID,
+			createdAt:    time.UnixMilli(tsMs).UTC(),
+			lastModified: obj.LastModified.UTC(),
 		})
 	}
 
 	cutoff := e.now().UTC().Add(-e.gcGraceWindow)
-	pruned := 0
-	for _, list := range byDevice {
-		// Sort newest first.
-		slices.SortFunc(list, func(a, b parsedSnap) int {
-			if !a.createdAt.Equal(b.createdAt) {
-				if a.createdAt.After(b.createdAt) {
-					return -1
-				}
-				return 1
+	// Sort newest first.
+	slices.SortFunc(ownSnaps, func(a, b parsedSnap) int {
+		if !a.createdAt.Equal(b.createdAt) {
+			if a.createdAt.After(b.createdAt) {
+				return -1
 			}
-			return strings.Compare(b.snapshotID, a.snapshotID)
-		})
-		for idx, snap := range list {
-			if idx < e.retentionCount {
-				continue
-			}
-			if _, isLive := protected[snap.snapshotID]; isLive {
-				continue
-			}
-			if !snap.createdAt.Before(cutoff) {
-				continue
-			}
-			if err := e.store.Delete(ctx, snap.path); err != nil {
-				return pruned, fmt.Errorf("syncengine: gc delete %s: %w", snap.path, err)
-			}
-			pruned++
+			return 1
 		}
+		return strings.Compare(b.snapshotID, a.snapshotID)
+	})
+
+	pruned := 0
+	for idx, snap := range ownSnaps {
+		if idx < e.retentionCount {
+			continue
+		}
+		if _, isLive := protected[snap.snapshotID]; isLive {
+			continue
+		}
+		if !snap.createdAt.Before(cutoff) {
+			continue
+		}
+		if !snap.lastModified.IsZero() && !snap.lastModified.Before(cutoff) {
+			continue
+		}
+		if err := e.store.Delete(ctx, snap.path); err != nil {
+			return pruned, fmt.Errorf("syncengine: gc delete %s: %w", snap.path, err)
+		}
+		pruned++
 	}
 	return pruned, nil
 }
@@ -424,16 +475,31 @@ func (e *Engine) ensureRepoAndMasterKey(ctx context.Context, passphrase string, 
 			meta.CreatedAt = now
 		}
 		if verr := meta.Validate(); verr != nil {
+			clear(masterKey)
 			return nil, verr
 		}
 		metaBytes, merr := json.Marshal(meta)
 		if merr != nil {
+			clear(masterKey)
 			return nil, fmt.Errorf("syncengine: marshal repo metadata: %w", merr)
 		}
 		if werr := e.store.Write(ctx, RepoMetadataPath, metaBytes); werr != nil {
+			clear(masterKey)
 			return nil, fmt.Errorf("syncengine: write repo metadata: %w", werr)
 		}
-		return masterKey, nil
+		// Verify-after-write: if another device concurrently bootstrapped repo.json
+		// with a different salt and won the race, adopt its winning metadata so all
+		// devices converge on a single masterKey instead of split-braining heads/.
+		confirmedRaw, rerr := e.store.Read(ctx, RepoMetadataPath)
+		if rerr != nil {
+			clear(masterKey)
+			return nil, fmt.Errorf("syncengine: verify repo metadata after bootstrap: %w", rerr)
+		}
+		if bytes.Equal(confirmedRaw, metaBytes) {
+			return masterKey, nil
+		}
+		clear(masterKey)
+		raw = confirmedRaw
 	}
 
 	var meta domain.SyncRepoMetadata

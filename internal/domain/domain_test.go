@@ -465,3 +465,191 @@ func TestSyncEnvelopeMCPApprovalAndStatusHelpers(t *testing.T) {
 		t.Fatalf("RetransmitPercent() = %v, want 2.5", got)
 	}
 }
+
+func TestKDFParamsUpperBounds(t *testing.T) {
+	base := KDFParams{
+		Algorithm: "argon2id",
+		Time:      3,
+		MemoryKiB: 32 * 1024,
+		Threads:   2,
+		Salt:      make([]byte, 16),
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid KDFParams failed: %v", err)
+	}
+
+	// Max boundary values should succeed.
+	atMax := KDFParams{
+		Algorithm: "argon2id",
+		Time:      16,
+		MemoryKiB: 512 * 1024,
+		Threads:   16,
+		Salt:      make([]byte, 64),
+	}
+	if err := atMax.Validate(); err != nil {
+		t.Fatalf("max-boundary KDFParams failed: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mod  func(*KDFParams)
+	}{
+		{"time > 16", func(k *KDFParams) { k.Time = 17 }},
+		{"memoryKiB > 512MiB", func(k *KDFParams) { k.MemoryKiB = 512*1024 + 1 }},
+		{"memoryKiB uint32 max", func(k *KDFParams) { k.MemoryKiB = 0xFFFFFFFF }},
+		{"threads > 16", func(k *KDFParams) { k.Threads = 17 }},
+		{"salt > 64 bytes", func(k *KDFParams) { k.Salt = make([]byte, 65) }},
+	}
+	for _, tc := range cases {
+		bad := base
+		tc.mod(&bad)
+		if err := bad.Validate(); !errors.Is(err, ErrValidation) {
+			t.Errorf("%s: Validate() = %v, want ErrValidation", tc.name, err)
+		}
+	}
+}
+
+func TestBackupProfileRejectsExpandedSecretKeysAndEndpointUserinfo(t *testing.T) {
+	pid := uuid.New()
+	prof := BackupProfile{
+		ID:       pid,
+		Name:     "WebDAV",
+		Scheme:   "webdav",
+		Endpoint: "https://dav.example.com/files",
+	}
+	if err := prof.Validate(); err != nil {
+		t.Fatalf("valid webdav profile failed: %v", err)
+	}
+
+	extraForbidden := []string{
+		"server_side_encryption_customer_key",
+		"key_passphrase",
+		"bearer_token",
+		"authorization",
+		"aws_secret_access_key",
+		"key_file",
+		"credential_path",
+		"shared_credentials_file",
+		"web_identity_token_file",
+		"oidc_token",
+	}
+	for _, fk := range extraForbidden {
+		bad := prof
+		bad.Options = map[string]string{fk: "secret-val"}
+		if err := bad.Validate(); !errors.Is(err, ErrSecretInConfig) {
+			t.Errorf("option %q: Validate() = %v, want ErrSecretInConfig", fk, err)
+		}
+		if !IsForbiddenProfileOptionKey(fk) {
+			t.Errorf("IsForbiddenProfileOptionKey(%q) = false, want true", fk)
+		}
+	}
+
+	// Reject embedded credentials in Endpoint URL or SFTP host string.
+	badEndpoints := []struct {
+		scheme   string
+		endpoint string
+		bucket   string
+	}{
+		{"webdav", "https://alice:hunter2@dav.example.com/files", ""},
+		{"webdav", "https://alice@dav.example.com/files", ""},
+		{"s3", "https://user:pass@r2.example.com", "bkt"},
+		{"oss", "https://u:p@oss-cn-hangzhou.aliyuncs.com", "bkt"},
+		{"sftp", "alice:secret@nas.local:22", ""},
+	}
+	for _, tc := range badEndpoints {
+		bad := BackupProfile{
+			ID:       pid,
+			Name:     "Bad Endpoint",
+			Scheme:   tc.scheme,
+			Endpoint: tc.endpoint,
+			Bucket:   tc.bucket,
+		}
+		if err := bad.Validate(); !errors.Is(err, ErrSecretInConfig) {
+			t.Errorf("scheme=%s endpoint=%q: Validate() = %v, want ErrSecretInConfig", tc.scheme, tc.endpoint, err)
+		}
+	}
+}
+
+func TestPreferencesSyncItemsContractAndPersistedFields(t *testing.T) {
+	orig := DefaultPreferences()
+	orig.Appearance = AppearanceDark
+	orig.FrostedGlass = false
+	orig.TerminalFontSize = 16
+	orig.GhosttyConfig = []byte("font-family = JetBrains Mono\n")
+	orig.OpenInterfaceAutomatically = false
+	orig.DisableConfirmation = true
+	orig.ShowHiddenFiles = true
+	orig.SSHTimeoutSeconds = 45
+	orig.LiveMonitorEnabled = false
+	orig.MonitorIntervalSeconds = 30
+	orig.Locale = "zh-CN"
+	orig.MCPEnabled = true
+	orig.BiometricLock = true
+	orig.ActiveBackupProfileID = uuid.NewString()
+
+	// Verify JSON round-trip preserves MCPEnabled, BiometricLock, ActiveBackupProfileID.
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("marshal preferences: %v", err)
+	}
+	var decoded Preferences
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal preferences: %v", err)
+	}
+	if !decoded.MCPEnabled || !decoded.BiometricLock || decoded.ActiveBackupProfileID != orig.ActiveBackupProfileID {
+		t.Fatalf("persisted fields lost in JSON round-trip: %+v", decoded)
+	}
+
+	// Export to sync items and apply onto a fresh default Preferences (keeping device-local fields intact).
+	items := PreferencesToSyncItems(orig)
+	if len(items) == 0 {
+		t.Fatal("PreferencesToSyncItems returned empty map")
+	}
+	for k, item := range items {
+		if err := item.Validate(); err != nil {
+			t.Fatalf("sync item %q invalid: %v", k, err)
+		}
+		if item.ID != PreferenceID(item.Key) {
+			t.Fatalf("sync item %q id = %s, want PreferenceID(%q) = %s", k, item.ID, item.Key, PreferenceID(item.Key))
+		}
+	}
+
+	target := DefaultPreferences()
+	target.MCPEnabled = false
+	target.BiometricLock = false
+	target.ActiveBackupProfileID = "local-only-profile"
+
+	applied := ApplySyncItemsToPreferences(target, items)
+	if applied.Appearance != AppearanceDark ||
+		applied.FrostedGlass != false ||
+		applied.TerminalFontSize != 16 ||
+		string(applied.GhosttyConfig) != "font-family = JetBrains Mono\n" ||
+		applied.OpenInterfaceAutomatically != false ||
+		applied.DisableConfirmation != true ||
+		applied.ShowHiddenFiles != true ||
+		applied.SSHTimeoutSeconds != 45 ||
+		applied.LiveMonitorEnabled != false ||
+		applied.MonitorIntervalSeconds != 30 ||
+		applied.Locale != "zh-CN" {
+		t.Fatalf("ApplySyncItemsToPreferences did not apply synced fields: %+v", applied)
+	}
+	// Device-local fields MUST NOT be overwritten by synced preference items.
+	if applied.MCPEnabled != false || applied.BiometricLock != false || applied.ActiveBackupProfileID != "local-only-profile" {
+		t.Fatalf("ApplySyncItemsToPreferences overwrote device-local fields: %+v", applied)
+	}
+
+	// Out-of-bounds remote preference items must be ignored rather than producing invalid Preferences.
+	badFont := 999
+	badApp := "ultraviolet"
+	badItems := map[string]PreferenceItem{
+		"sb.moe.tamio.terminalFontSize": NewPreferenceItem("sb.moe.tamio.terminalFontSize", PreferenceValue{Kind: PrefKindInt, Int: &badFont}),
+		"sb.moe.tamio.appearance":       NewPreferenceItem("sb.moe.tamio.appearance", PreferenceValue{Kind: PrefKindString, String: &badApp}),
+	}
+	safe := ApplySyncItemsToPreferences(applied, badItems)
+	if safe.TerminalFontSize != 16 || safe.Appearance != AppearanceDark {
+		t.Fatalf("invalid remote items corrupted Preferences: %+v", safe)
+	}
+	if err := safe.Validate(); err != nil {
+		t.Fatalf("Preferences invalid after applying bad items: %v", err)
+	}
+}

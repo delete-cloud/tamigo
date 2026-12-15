@@ -125,6 +125,17 @@ func (e SyncEnvelopeV2) Validate() error {
 	return nil
 }
 
+const (
+	// MaxArgon2Time caps Argon2id time cost accepted from untrusted repo.json metadata.
+	MaxArgon2Time uint32 = 16
+	// MaxArgon2MemoryKiB caps Argon2id memory cost (512 MiB) accepted from untrusted repo.json metadata.
+	MaxArgon2MemoryKiB uint32 = 512 * 1024
+	// MaxArgon2Threads caps Argon2id parallelism accepted from untrusted repo.json metadata.
+	MaxArgon2Threads uint8 = 16
+	// MaxKDFSaltLen caps KDF salt byte length accepted from untrusted repo.json metadata.
+	MaxKDFSaltLen = 64
+)
+
 // KDFParams stores key derivation parameters persisted in v3 repo metadata and snapshot headers.
 type KDFParams struct {
 	Algorithm string `json:"algorithm"` // "argon2id"
@@ -134,7 +145,7 @@ type KDFParams struct {
 	Salt      []byte `json:"salt"`      // 16-byte random salt
 }
 
-// Validate checks KDFParams fail-fast.
+// Validate checks KDFParams fail-fast against both lower security bounds and upper DoS bounds.
 func (k KDFParams) Validate() error {
 	if k.Algorithm != "argon2id" {
 		return fmt.Errorf("%w: unsupported KDF algorithm %q", ErrValidation, k.Algorithm)
@@ -143,8 +154,12 @@ func (k KDFParams) Validate() error {
 		return fmt.Errorf("%w: unsafe KDF parameters (time=%d memoryKiB=%d threads=%d)",
 			ErrValidation, k.Time, k.MemoryKiB, k.Threads)
 	}
-	if len(k.Salt) < 16 {
-		return fmt.Errorf("%w: KDF salt must be at least 16 bytes, got %d", ErrValidation, len(k.Salt))
+	if k.Time > MaxArgon2Time || k.MemoryKiB > MaxArgon2MemoryKiB || k.Threads > MaxArgon2Threads {
+		return fmt.Errorf("%w: KDF parameters exceed safety limits (time=%d/%d memoryKiB=%d/%d threads=%d/%d)",
+			ErrValidation, k.Time, MaxArgon2Time, k.MemoryKiB, MaxArgon2MemoryKiB, k.Threads, MaxArgon2Threads)
+	}
+	if len(k.Salt) < 16 || len(k.Salt) > MaxKDFSaltLen {
+		return fmt.Errorf("%w: KDF salt length %d out of accepted range [16, %d]", ErrValidation, len(k.Salt), MaxKDFSaltLen)
 	}
 	return nil
 }

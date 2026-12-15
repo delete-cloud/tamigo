@@ -557,10 +557,19 @@ func TestSyncCodecOpenV2LegacySwiftVector(t *testing.T) {
 		t.Fatalf("OpenV2: %v", err)
 	}
 
-	// Verify machine + timestamp + tombstone.
-	mEntry, ok := doc.Machines[mid]
+	// Verify machine + timestamp + tombstone are canonicalized to lowercase UUID keys.
+	midLower := strings.ToLower(mid)
+	tombLower := strings.ToLower(tombID)
+	iidLower := strings.ToLower(iid)
+	sidLower := strings.ToLower(sid)
+	pfidLower := strings.ToLower(pfid)
+
+	if _, upperPresent := doc.Machines[mid]; upperPresent {
+		t.Fatalf("expected uppercase machine key %s to be canonicalized to lowercase", mid)
+	}
+	mEntry, ok := doc.Machines[midLower]
 	if !ok || mEntry.Value == nil {
-		t.Fatalf("missing machine %s", mid)
+		t.Fatalf("missing canonical lowercase machine %s", midLower)
 	}
 	if !mEntry.Modified.Equal(wantTime) {
 		t.Fatalf("machine modified = %v, want %v", mEntry.Modified, wantTime)
@@ -568,45 +577,51 @@ func TestSyncCodecOpenV2LegacySwiftVector(t *testing.T) {
 	if mEntry.Value.Name != "SG Edge 1" || mEntry.Value.Username() != "deploy" || mEntry.Value.RemotePort != "2222" {
 		t.Fatalf("unexpected decoded machine: %+v", mEntry.Value)
 	}
-	if !doc.Machines[tombID].IsTombstone() || !doc.Machines[tombID].Modified.Equal(wantTime) {
-		t.Fatalf("unexpected tombstone entry: %+v", doc.Machines[tombID])
+	if mEntry.Value.AssociatedIdentity == nil || *mEntry.Value.AssociatedIdentity != iidLower {
+		t.Fatalf("AssociatedIdentity = %v, want lowercase %s", mEntry.Value.AssociatedIdentity, iidLower)
+	}
+	if !doc.Machines[tombLower].IsTombstone() || !doc.Machines[tombLower].Modified.Equal(wantTime) {
+		t.Fatalf("unexpected tombstone entry: %+v", doc.Machines[tombLower])
 	}
 
 	// Verify identity, snippet, portForward, knownHost.
-	if doc.Identities[iid].Value == nil || doc.Identities[iid].Value.Password != "secret-password" {
-		t.Fatalf("unexpected decoded identity: %+v", doc.Identities[iid])
+	if doc.Identities[iidLower].Value == nil || doc.Identities[iidLower].Value.Password != "secret-password" {
+		t.Fatalf("unexpected decoded identity: %+v", doc.Identities[iidLower])
 	}
-	if doc.Snippets[sid].Value == nil || doc.Snippets[sid].Value.Code != "uptime" {
-		t.Fatalf("unexpected decoded snippet: %+v", doc.Snippets[sid])
+	if doc.Snippets[sidLower].Value == nil || doc.Snippets[sidLower].Value.Code != "uptime" {
+		t.Fatalf("unexpected decoded snippet: %+v", doc.Snippets[sidLower])
 	}
-	if doc.PortForwards[pfid].Value == nil || doc.PortForwards[pfid].Value.BindPort != 8080 {
-		t.Fatalf("unexpected decoded portForward: %+v", doc.PortForwards[pfid])
+	if doc.PortForwards[pfidLower].Value == nil || doc.PortForwards[pfidLower].Value.BindPort != 8080 {
+		t.Fatalf("unexpected decoded portForward: %+v", doc.PortForwards[pfidLower])
 	}
-	if doc.KnownHosts[strings.ToUpper(kh.ID.String())].Value == nil || doc.KnownHosts[strings.ToUpper(kh.ID.String())].Value.Line != kh.Line {
+	if doc.KnownHosts[kh.ID.String()].Value == nil || doc.KnownHosts[kh.ID.String()].Value.Line != kh.Line {
 		t.Fatalf("unexpected decoded knownHost: %+v", doc.KnownHosts)
 	}
 
 	// Verify all 4 Swift synthesized PreferenceValue enum variants!
-	pb := doc.Preferences[strings.ToUpper(pBool.String())].Value
+	pb := doc.Preferences[pBool.String()].Value
 	if pb == nil || pb.Value.Kind != domain.PrefKindBool || pb.Value.Bool == nil || !*pb.Value.Bool {
 		t.Fatalf("bool pref mismatch: %+v", pb)
 	}
-	pi := doc.Preferences[strings.ToUpper(pInt.String())].Value
+	pi := doc.Preferences[pInt.String()].Value
 	if pi == nil || pi.Value.Kind != domain.PrefKindInt || pi.Value.Int == nil || *pi.Value.Int != 14 {
 		t.Fatalf("int pref mismatch: %+v", pi)
 	}
-	ps := doc.Preferences[strings.ToUpper(pStr.String())].Value
+	ps := doc.Preferences[pStr.String()].Value
 	if ps == nil || ps.Value.Kind != domain.PrefKindString || ps.Value.String == nil || *ps.Value.String != "dark" {
 		t.Fatalf("string pref mismatch: %+v", ps)
 	}
-	pd := doc.Preferences[strings.ToUpper(pData.String())].Value
+	pd := doc.Preferences[pData.String()].Value
 	if pd == nil || pd.Value.Kind != domain.PrefKindData || string(pd.Value.Data) != "font-size = 14" {
 		t.Fatalf("data pref mismatch: %+v", pd)
 	}
 
-	// Verify AgentActivity & Apple epoch dates.
+	// Verify AgentActivity & Apple epoch dates & canonical lowercase Hosts UUIDs.
 	if len(doc.Activity) != 1 || doc.Activity[0].Summary != "Install nginx" || !doc.Activity[0].Date.Equal(wantTime) || doc.Activity[0].Updated == nil || !doc.Activity[0].Updated.Equal(wantTime) || len(doc.Activity[0].Steps) != 1 || !doc.Activity[0].Steps[0].Date.Equal(wantTime) {
 		t.Fatalf("activity mismatch: %+v", doc.Activity)
+	}
+	if len(doc.Activity[0].Hosts) != 1 || doc.Activity[0].Hosts[0] != midLower {
+		t.Fatalf("activity Hosts = %v, want [%s]", doc.Activity[0].Hosts, midLower)
 	}
 
 	// Wrong passphrase -> ErrWrongPassphrase.
@@ -649,5 +664,75 @@ func TestSyncCodecOpenV2LegacySwiftVector(t *testing.T) {
 	smallCodec := &crypto.SyncCodec{MaxDecompressedBytes: 64}
 	if _, err := smallCodec.OpenV2("caf\u00e9-tamio-v2", envelopeJSON); !errors.Is(err, crypto.ErrDecompressedTooLarge) {
 		t.Fatalf("OpenV2 zip bomb cap = %v, want ErrDecompressedTooLarge", err)
+	}
+}
+
+func TestSyncCodecSealV3RejectsOversizedDocumentAndPipeDelimiterAndExcessiveKDF(t *testing.T) {
+	codec := crypto.NewSyncCodec()
+	masterKey, err := crypto.GenerateMasterKey()
+	if err != nil {
+		t.Fatalf("GenerateMasterKey: %v", err)
+	}
+
+	// 1. SealV3 must reject documents whose plaintext JSON exceeds MaxDecompressedBytes BEFORE publishing.
+	doc := domain.NewSyncDocument()
+	mid := uuid.New()
+	m := domain.Machine{
+		ID:            mid,
+		RemoteAddress: "10.0.0.1",
+		RemotePort:    "22",
+		Name:          "oversized",
+		Comment:       strings.Repeat("B", 4096),
+	}
+	doc.Machines[mid.String()] = domain.SyncEntry[domain.Machine]{Modified: time.Now().UTC(), Value: &m}
+	cappedCodec := &crypto.SyncCodec{MaxDecompressedBytes: 2048}
+	if _, _, err := cappedCodec.SealV3(masterKey, "snap-big", "dev-1", doc); !errors.Is(err, crypto.ErrDecompressedTooLarge) {
+		t.Fatalf("SealV3 oversized doc = %v, want ErrDecompressedTooLarge", err)
+	}
+
+	// 2. Reject pipe '|' delimiter in snapshotID, deviceID, and head ParentID.
+	smallDoc := domain.NewSyncDocument()
+	if _, _, err := codec.SealV3(masterKey, "snap|1", "dev-1", smallDoc); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("SealV3 pipe snapshotID = %v, want ErrValidation", err)
+	}
+	if _, _, err := codec.SealV3(masterKey, "snap-1", "dev|1", smallDoc); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("SealV3 pipe deviceID = %v, want ErrValidation", err)
+	}
+	if _, err := codec.OpenV3(masterKey, "snap|1", "dev-1", []byte("short"), ""); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("OpenV3 pipe snapshotID = %v, want ErrValidation", err)
+	}
+	if _, err := codec.SignHead(masterKey, domain.SyncHead{
+		DeviceID:   "dev|1",
+		SnapshotID: "snap-1",
+		SHA256:     strings.Repeat("a", 64),
+		UpdatedAt:  time.Now().UTC(),
+	}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("SignHead pipe deviceID = %v, want ErrValidation", err)
+	}
+	if _, err := codec.SignHead(masterKey, domain.SyncHead{
+		DeviceID:   "dev-1",
+		SnapshotID: "snap-1",
+		ParentID:   "parent|1",
+		SHA256:     strings.Repeat("a", 64),
+		UpdatedAt:  time.Now().UTC(),
+	}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("SignHead pipe parentID = %v, want ErrValidation", err)
+	}
+
+	// 3. VerifyPassphrase must immediately reject malicious KDF parameters without invoking Argon2id OOM.
+	maliciousMeta := domain.SyncRepoMetadata{
+		SchemaVersion: 3,
+		KDF: domain.KDFParams{
+			Algorithm: "argon2id",
+			Time:      3,
+			MemoryKiB: 0xFFFFFFFF, // ~4 TiB DoS attempt
+			Threads:   2,
+			Salt:      make([]byte, 16),
+		},
+		KeyVerifier: []byte("dummy"),
+		CreatedAt:   time.Now().UTC(),
+	}
+	if _, err := codec.VerifyPassphrase("some-passphrase-123", maliciousMeta); !errors.Is(err, crypto.ErrCorruptedData) {
+		t.Fatalf("VerifyPassphrase malicious KDF = %v, want ErrCorruptedData", err)
 	}
 }

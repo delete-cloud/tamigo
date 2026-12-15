@@ -55,6 +55,9 @@ type Preferences struct {
 	MonitorIntervalSeconds     int             `json:"monitorIntervalSeconds"`
 	Locale                     string          `json:"locale"`
 	SyncKinds                  SyncKindToggles `json:"syncKinds"`
+	MCPEnabled                 bool            `json:"mcpEnabled"`
+	BiometricLock              bool            `json:"biometricLock"`
+	ActiveBackupProfileID      string          `json:"activeBackupProfileId,omitempty"`
 }
 
 // DefaultPreferences returns sensible defaults for a fresh installation.
@@ -190,4 +193,129 @@ func (pi PreferenceItem) SyncContent() PreferenceItem {
 // ArrivingOver adopts a remote PreferenceItem verbatim.
 func (pi PreferenceItem) ArrivingOver(_ *PreferenceItem) PreferenceItem {
 	return pi.SyncContent()
+}
+
+// Canonical Tamio preference sync keys (shared across desktop/mobile and Tamio v2).
+const (
+	PrefKeyAppearance                 = "sb.moe.tamio.appearance"
+	PrefKeyFrostedGlass               = "sb.moe.tamio.frostedGlass"
+	PrefKeyTerminalFontSize           = "sb.moe.tamio.terminalFontSize"
+	PrefKeyGhosttyConfiguration       = "sb.moe.tamio.ghosttyConfiguration"
+	PrefKeyOpenInterfaceAutomatically = "sb.moe.tamio.openInterfaceAutomatically"
+	PrefKeyDisableConfirmation        = "sb.moe.tamio.disableConfirmation"
+	PrefKeyShowHiddenFiles            = "sb.moe.tamio.showHiddenFiles"
+	PrefKeySSHTimeoutSeconds          = "sb.moe.tamio.sshTimeoutSeconds"
+	PrefKeyLiveStatus                 = "sb.moe.tamio.liveStatus"
+	PrefKeyMonitorIntervalSeconds     = "sb.moe.tamio.monitorIntervalSeconds"
+	PrefKeyLocale                     = "sb.moe.tamio.locale"
+)
+
+// PreferencesToSyncItems converts the syncable fields of Preferences into per-key
+// PreferenceItem entries keyed by canonical preference key. Device-local settings
+// (SyncKinds, MCPEnabled, BiometricLock, ActiveBackupProfileID) are excluded.
+func PreferencesToSyncItems(p Preferences) map[string]PreferenceItem {
+	strItem := func(key, val string) PreferenceItem {
+		v := val
+		return NewPreferenceItem(key, PreferenceValue{Kind: PrefKindString, String: &v})
+	}
+	boolItem := func(key string, val bool) PreferenceItem {
+		v := val
+		return NewPreferenceItem(key, PreferenceValue{Kind: PrefKindBool, Bool: &v})
+	}
+	intItem := func(key string, val int) PreferenceItem {
+		v := val
+		return NewPreferenceItem(key, PreferenceValue{Kind: PrefKindInt, Int: &v})
+	}
+
+	ghostty := make([]byte, len(p.GhosttyConfig))
+	copy(ghostty, p.GhosttyConfig)
+
+	items := map[string]PreferenceItem{
+		PrefKeyAppearance:                 strItem(PrefKeyAppearance, string(p.Appearance)),
+		PrefKeyFrostedGlass:               boolItem(PrefKeyFrostedGlass, p.FrostedGlass),
+		PrefKeyTerminalFontSize:           intItem(PrefKeyTerminalFontSize, p.TerminalFontSize),
+		PrefKeyGhosttyConfiguration:       NewPreferenceItem(PrefKeyGhosttyConfiguration, PreferenceValue{Kind: PrefKindData, Data: ghostty}),
+		PrefKeyOpenInterfaceAutomatically: boolItem(PrefKeyOpenInterfaceAutomatically, p.OpenInterfaceAutomatically),
+		PrefKeyDisableConfirmation:        boolItem(PrefKeyDisableConfirmation, p.DisableConfirmation),
+		PrefKeyShowHiddenFiles:            boolItem(PrefKeyShowHiddenFiles, p.ShowHiddenFiles),
+		PrefKeySSHTimeoutSeconds:          intItem(PrefKeySSHTimeoutSeconds, p.SSHTimeoutSeconds),
+		PrefKeyLiveStatus:                 boolItem(PrefKeyLiveStatus, p.LiveMonitorEnabled),
+		PrefKeyMonitorIntervalSeconds:     intItem(PrefKeyMonitorIntervalSeconds, p.MonitorIntervalSeconds),
+		PrefKeyLocale:                     strItem(PrefKeyLocale, p.Locale),
+	}
+	return items
+}
+
+// ApplySyncItemsToPreferences merges synced PreferenceItem entries onto p,
+// validating each field against Preferences invariants and leaving device-local
+// fields (SyncKinds, MCPEnabled, BiometricLock, ActiveBackupProfileID) untouched.
+func ApplySyncItemsToPreferences(p Preferences, items map[string]PreferenceItem) Preferences {
+	out := p
+	if p.GhosttyConfig != nil {
+		out.GhosttyConfig = append([]byte(nil), p.GhosttyConfig...)
+	}
+	for _, item := range items {
+		switch item.Key {
+		case PrefKeyAppearance:
+			if item.Value.Kind == PrefKindString && item.Value.String != nil {
+				mode := AppearanceMode(*item.Value.String)
+				if mode == AppearanceSystem || mode == AppearanceLight || mode == AppearanceDark {
+					out.Appearance = mode
+				}
+			}
+		case PrefKeyFrostedGlass:
+			if item.Value.Kind == PrefKindBool && item.Value.Bool != nil {
+				out.FrostedGlass = *item.Value.Bool
+			}
+		case PrefKeyTerminalFontSize:
+			if item.Value.Kind == PrefKindInt && item.Value.Int != nil {
+				if v := *item.Value.Int; v >= 8 && v <= 48 {
+					out.TerminalFontSize = v
+				}
+			}
+		case PrefKeyGhosttyConfiguration:
+			if item.Value.Kind == PrefKindData && item.Value.Data != nil {
+				if len(item.Value.Data) == 0 {
+					out.GhosttyConfig = nil
+				} else {
+					out.GhosttyConfig = append([]byte(nil), item.Value.Data...)
+				}
+			}
+		case PrefKeyOpenInterfaceAutomatically:
+			if item.Value.Kind == PrefKindBool && item.Value.Bool != nil {
+				out.OpenInterfaceAutomatically = *item.Value.Bool
+			}
+		case PrefKeyDisableConfirmation:
+			if item.Value.Kind == PrefKindBool && item.Value.Bool != nil {
+				out.DisableConfirmation = *item.Value.Bool
+			}
+		case PrefKeyShowHiddenFiles:
+			if item.Value.Kind == PrefKindBool && item.Value.Bool != nil {
+				out.ShowHiddenFiles = *item.Value.Bool
+			}
+		case PrefKeySSHTimeoutSeconds:
+			if item.Value.Kind == PrefKindInt && item.Value.Int != nil {
+				if v := *item.Value.Int; v >= 1 && v <= 300 {
+					out.SSHTimeoutSeconds = v
+				}
+			}
+		case PrefKeyLiveStatus:
+			if item.Value.Kind == PrefKindBool && item.Value.Bool != nil {
+				out.LiveMonitorEnabled = *item.Value.Bool
+			}
+		case PrefKeyMonitorIntervalSeconds:
+			if item.Value.Kind == PrefKindInt && item.Value.Int != nil {
+				if v := *item.Value.Int; v >= 1 && v <= 3600 {
+					out.MonitorIntervalSeconds = v
+				}
+			}
+		case PrefKeyLocale:
+			if item.Value.Kind == PrefKindString && item.Value.String != nil {
+				if loc := strings.TrimSpace(*item.Value.String); loc != "" {
+					out.Locale = loc
+				}
+			}
+		}
+	}
+	return out
 }

@@ -141,6 +141,12 @@ func (c *SyncCodec) VerifyPassphrase(passphrase string, meta domain.SyncRepoMeta
 	if err := meta.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptedData, err)
 	}
+	if meta.KDF.Time > domain.MaxArgon2Time ||
+		meta.KDF.MemoryKiB > domain.MaxArgon2MemoryKiB ||
+		meta.KDF.Threads > domain.MaxArgon2Threads ||
+		len(meta.KDF.Salt) > domain.MaxKDFSaltLen {
+		return nil, fmt.Errorf("%w: kdf parameters exceed safety bounds", ErrCorruptedData)
+	}
 	normalized := NormalizePassphrase(passphrase)
 	if normalized == "" {
 		return nil, ErrWrongPassphrase
@@ -166,17 +172,21 @@ func (c *SyncCodec) SealV3(masterKey []byte, snapshotID, deviceID string, doc do
 	if len(masterKey) != MasterKeySize {
 		return nil, "", fmt.Errorf("%w: master key must be %d bytes, got %d", ErrInvalidKey, MasterKeySize, len(masterKey))
 	}
-	if strings.TrimSpace(snapshotID) == "" {
-		return nil, "", fmt.Errorf("%w: snapshotID must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(snapshotID) == "" || strings.ContainsRune(snapshotID, '|') {
+		return nil, "", fmt.Errorf("%w: snapshotID must not be empty or contain '|'", domain.ErrValidation)
 	}
-	if strings.TrimSpace(deviceID) == "" {
-		return nil, "", fmt.Errorf("%w: deviceID must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(deviceID) == "" || strings.ContainsRune(deviceID, '|') {
+		return nil, "", fmt.Errorf("%w: deviceID must not be empty or contain '|'", domain.ErrValidation)
 	}
 
 	normalizedDoc := normalizeSyncDocument(doc)
 	plainJSON, err := json.Marshal(normalizedDoc)
 	if err != nil {
 		return nil, "", fmt.Errorf("crypto: marshal sync document: %w", err)
+	}
+	defer ZeroBytes(plainJSON)
+	if maxBytes := c.maxDecompressed(); int64(len(plainJSON)) > maxBytes {
+		return nil, "", fmt.Errorf("%w: sync document JSON (%d bytes) exceeds limit (%d bytes)", ErrDecompressedTooLarge, len(plainJSON), maxBytes)
 	}
 
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
@@ -224,11 +234,11 @@ func (c *SyncCodec) OpenV3(masterKey []byte, snapshotID, deviceID string, cipher
 	if len(masterKey) != MasterKeySize {
 		return domain.SyncDocument{}, fmt.Errorf("%w: master key must be %d bytes, got %d", ErrInvalidKey, MasterKeySize, len(masterKey))
 	}
-	if strings.TrimSpace(snapshotID) == "" {
-		return domain.SyncDocument{}, fmt.Errorf("%w: snapshotID must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(snapshotID) == "" || strings.ContainsRune(snapshotID, '|') {
+		return domain.SyncDocument{}, fmt.Errorf("%w: snapshotID must not be empty or contain '|'", domain.ErrValidation)
 	}
-	if strings.TrimSpace(deviceID) == "" {
-		return domain.SyncDocument{}, fmt.Errorf("%w: deviceID must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(deviceID) == "" || strings.ContainsRune(deviceID, '|') {
+		return domain.SyncDocument{}, fmt.Errorf("%w: deviceID must not be empty or contain '|'", domain.ErrValidation)
 	}
 
 	if expectedSHA256 != "" {
@@ -284,6 +294,7 @@ func (c *SyncCodec) OpenV3(masterKey []byte, snapshotID, deviceID string, cipher
 	if err != nil {
 		return domain.SyncDocument{}, err
 	}
+	defer ZeroBytes(plainJSON)
 
 	doc := domain.NewSyncDocument()
 	if err := json.Unmarshal(plainJSON, &doc); err != nil {
@@ -298,14 +309,17 @@ func (c *SyncCodec) SignHead(masterKey []byte, head domain.SyncHead) (string, er
 	if len(masterKey) != MasterKeySize {
 		return "", fmt.Errorf("%w: master key must be %d bytes, got %d", ErrInvalidKey, MasterKeySize, len(masterKey))
 	}
-	if strings.TrimSpace(head.DeviceID) == "" {
-		return "", fmt.Errorf("%w: sync head deviceId must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(head.DeviceID) == "" || strings.ContainsRune(head.DeviceID, '|') {
+		return "", fmt.Errorf("%w: sync head deviceId must not be empty or contain '|'", domain.ErrValidation)
 	}
-	if strings.TrimSpace(head.SnapshotID) == "" {
-		return "", fmt.Errorf("%w: sync head snapshotId must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(head.SnapshotID) == "" || strings.ContainsRune(head.SnapshotID, '|') {
+		return "", fmt.Errorf("%w: sync head snapshotId must not be empty or contain '|'", domain.ErrValidation)
 	}
-	if strings.TrimSpace(head.SHA256) == "" {
-		return "", fmt.Errorf("%w: sync head sha256 must not be empty", domain.ErrValidation)
+	if strings.TrimSpace(head.SHA256) == "" || strings.ContainsRune(head.SHA256, '|') {
+		return "", fmt.Errorf("%w: sync head sha256 must not be empty or contain '|'", domain.ErrValidation)
+	}
+	if strings.ContainsRune(head.ParentID, '|') {
+		return "", fmt.Errorf("%w: sync head parentId must not contain '|'", domain.ErrValidation)
 	}
 
 	headKey, err := hkdf.Key(sha256.New, masterKey, nil, syncV3HeadInfo, MasterKeySize)

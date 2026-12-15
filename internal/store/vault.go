@@ -28,6 +28,8 @@ const (
 	VaultSchemaVersion = 1
 	// DefaultDebounceDuration matches Tamio's 1.5s encrypted write coalescing window.
 	DefaultDebounceDuration = 1500 * time.Millisecond
+	// maxFlushRetryDelay caps exponential backoff when a debounced Flush fails transiently.
+	maxFlushRetryDelay = 30 * time.Second
 )
 
 // VaultData is the plaintext JSON structure encrypted inside vault.enc.
@@ -162,9 +164,10 @@ type VaultStore struct {
 	readOnlyReason        error
 	recoveredFromCorrupt  bool
 	corruptBackupPath     string
-	debounceTimer         *time.Timer
-	onChangeHooks         []func()
-	lastAsyncFlushErr     error
+	debounceTimer        *time.Timer
+	flushRetryDelay      time.Duration
+	onChangeHooks        []func()
+	lastAsyncFlushErr    error
 }
 
 // OpenVault initializes a VaultStore backed by <dataDir>/vault.enc and ks.
@@ -194,12 +197,18 @@ func OpenVault(dataDir string, ks KeyStore, opts ...VaultOption) (*VaultStore, e
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: create data dir: %w", err)
 	}
+	if err := restrictPathPermissions(dataDir); err != nil {
+		return nil, err
+	}
 
 	vaultPath := filepath.Join(dataDir, VaultFileName)
-	_, statErr := os.Stat(vaultPath)
+	vaultInfo, statErr := os.Lstat(vaultPath)
 	vaultExists := statErr == nil
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("store: stat vault file: %w", statErr)
+	}
+	if vaultExists && !vaultInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("store: vault path %s is not a regular file (mode %s)", vaultPath, vaultInfo.Mode())
 	}
 
 	vs := &VaultStore{
@@ -284,6 +293,7 @@ func OpenVault(dataDir string, ks KeyStore, opts ...VaultOption) (*VaultStore, e
 			vs.corruptBackupPath = backupPath
 			return vs, nil
 		}
+		defer crypto.ZeroBytes(plain)
 
 		var loaded VaultData
 		if decErr := json.Unmarshal(plain, &loaded); decErr != nil {
@@ -321,7 +331,10 @@ func (s *VaultStore) enterReadOnlySafetyMode(reason error) error {
 
 func backupCorruptOnce(vaultPath string, raw []byte) (string, error) {
 	backupPath := vaultPath + CorruptSuffix
-	if _, err := os.Stat(backupPath); err == nil {
+	if info, err := os.Lstat(backupPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("corrupt backup path %s is not a regular file", backupPath)
+		}
 		// Preserve the first corrupt snapshot intact; never overwrite it.
 		return backupPath, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -352,6 +365,10 @@ func atomicWriteFile(dstPath string, data []byte, perm os.FileMode) error {
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := restrictPathPermissions(tmpPath); err != nil {
+		_ = tmp.Close()
+		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
@@ -491,26 +508,57 @@ func (s *VaultStore) Flush() error {
 		s.dirty = false
 	}
 	s.lastAsyncFlushErr = nil
+	s.flushRetryDelay = 0
 	s.mu.Unlock()
 	return nil
 }
 
-// Close flushes pending writes (unless read-only), stops any debounce timer, and zeroizes key material.
+// Close marks the vault closed before flushing any pending dirty changes so no
+// concurrent committed mutation can be dropped, then zeroizes key material.
 func (s *VaultStore) Close() error {
-	var flushErr error
-	if !s.IsReadOnly() {
-		flushErr = s.Flush()
-	}
-
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.debounceTimer != nil {
 		s.debounceTimer.Stop()
 		s.debounceTimer = nil
 	}
 	s.closed = true
+	shouldFlush := !s.readOnly && s.dirty
+	var snapshot VaultData
+	var cipherRef *crypto.VaultCipher
+	if shouldFlush {
+		snapshot = cloneVaultData(s.data)
+		cipherRef = s.cipher
+	}
+	s.mu.Unlock()
+
+	var flushErr error
+	if shouldFlush && cipherRef != nil {
+		plain, err := json.Marshal(snapshot)
+		if err != nil {
+			flushErr = fmt.Errorf("store: marshal vault: %w", err)
+		} else {
+			sealed, sealErr := cipherRef.Seal(plain)
+			crypto.ZeroBytes(plain)
+			if sealErr != nil {
+				flushErr = fmt.Errorf("store: encrypt vault: %w", sealErr)
+			} else if writeErr := atomicWriteFile(s.vaultPath, sealed, 0o600); writeErr != nil {
+				flushErr = fmt.Errorf("store: write vault: %w", writeErr)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if flushErr == nil && shouldFlush {
+		s.dirty = false
+		s.lastAsyncFlushErr = nil
+	}
 	if s.cipher != nil {
 		s.cipher.Zeroize()
 	}
@@ -518,7 +566,7 @@ func (s *VaultStore) Close() error {
 	return flushErr
 }
 
-// mutateLocked runs fn under write lock, enforces read-only safety mode,
+// mutate runs fn under write lock, enforces read-only safety mode,
 // bumps generation, schedules debounced persistence, and fires change hooks.
 func (s *VaultStore) mutate(fn func(d *VaultData) error) error {
 	s.mu.Lock()
@@ -536,7 +584,8 @@ func (s *VaultStore) mutate(fn func(d *VaultData) error) error {
 	}
 	s.dirty = true
 	s.generation++
-	s.scheduleDebounceLocked()
+	s.flushRetryDelay = 0
+	s.scheduleDebounceLocked(s.debounce)
 	hooks := append([]func(){}, s.onChangeHooks...)
 	s.mu.Unlock()
 
@@ -546,15 +595,26 @@ func (s *VaultStore) mutate(fn func(d *VaultData) error) error {
 	return nil
 }
 
-func (s *VaultStore) scheduleDebounceLocked() {
+func (s *VaultStore) scheduleDebounceLocked(delay time.Duration) {
 	if s.debounceTimer != nil {
 		s.debounceTimer.Stop()
 	}
-	s.debounceTimer = time.AfterFunc(s.debounce, func() {
+	s.debounceTimer = time.AfterFunc(delay, func() {
 		if err := s.Flush(); err != nil && !errors.Is(err, ErrReadOnly) {
 			s.mu.Lock()
 			if !s.closed {
 				s.lastAsyncFlushErr = err
+				if s.dirty {
+					nextDelay := s.flushRetryDelay * 2
+					if nextDelay < s.debounce {
+						nextDelay = s.debounce
+					}
+					if nextDelay > maxFlushRetryDelay {
+						nextDelay = maxFlushRetryDelay
+					}
+					s.flushRetryDelay = nextDelay
+					s.scheduleDebounceLocked(nextDelay)
+				}
 			}
 			s.mu.Unlock()
 		}
@@ -569,6 +629,7 @@ func (s *VaultStore) SyncPassphrase() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer crypto.ZeroBytes(raw)
 	return string(raw), nil
 }
 
@@ -577,7 +638,9 @@ func (s *VaultStore) SetSyncPassphrase(passphrase string) error {
 	if err := crypto.ValidatePassphrase(passphrase); err != nil {
 		return err
 	}
-	return s.ks.Set(SyncPassphraseKeyName, []byte(crypto.NormalizePassphrase(passphrase)))
+	buf := []byte(crypto.NormalizePassphrase(passphrase))
+	defer crypto.ZeroBytes(buf)
+	return s.ks.Set(SyncPassphraseKeyName, buf)
 }
 
 // DeleteSyncPassphrase removes the sync passphrase from KeyStore.
@@ -1103,138 +1166,159 @@ type SyncApplyBatch struct {
 // ApplySyncBatch atomically applies all changes from a sync round and updates SyncState.
 func (s *VaultStore) ApplySyncBatch(batch SyncApplyBatch) error {
 	return s.mutate(func(d *VaultData) error {
-		for _, ch := range batch.Machines {
-			switch ch.Kind {
-			case domain.SyncChangePut:
-				if ch.Value != nil {
-					cp := cloneMachine(*ch.Value)
-					replaced := false
-					for i := range d.Machines {
-						if d.Machines[i].ID == cp.ID {
-							d.Machines[i] = cp
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						d.Machines = append(d.Machines, cp)
-					}
-				}
-			case domain.SyncChangeRemove:
-				d.Machines = slices.DeleteFunc(d.Machines, func(m domain.Machine) bool { return m.ID == ch.ID })
-			}
-		}
-		for _, ch := range batch.Identities {
-			switch ch.Kind {
-			case domain.SyncChangePut:
-				if ch.Value != nil {
-					cp := cloneIdentity(*ch.Value)
-					replaced := false
-					for i := range d.Identities {
-						if d.Identities[i].ID == cp.ID {
-							d.Identities[i] = cp
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						d.Identities = append(d.Identities, cp)
-					}
-				}
-			case domain.SyncChangeRemove:
-				d.Identities = slices.DeleteFunc(d.Identities, func(item domain.Identity) bool { return item.ID == ch.ID })
-			}
-		}
-		for _, ch := range batch.Snippets {
-			switch ch.Kind {
-			case domain.SyncChangePut:
-				if ch.Value != nil {
-					cp := cloneSnippet(*ch.Value)
-					replaced := false
-					for i := range d.Snippets {
-						if d.Snippets[i].ID == cp.ID {
-							d.Snippets[i] = cp
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						d.Snippets = append(d.Snippets, cp)
-					}
-				}
-			case domain.SyncChangeRemove:
-				d.Snippets = slices.DeleteFunc(d.Snippets, func(sn domain.Snippet) bool { return sn.ID == ch.ID })
-			}
-		}
-		for _, ch := range batch.PortForwards {
-			switch ch.Kind {
-			case domain.SyncChangePut:
-				if ch.Value != nil {
-					cp := clonePortForward(*ch.Value)
-					replaced := false
-					for i := range d.PortForwards {
-						if d.PortForwards[i].ID == cp.ID {
-							d.PortForwards[i] = cp
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						d.PortForwards = append(d.PortForwards, cp)
-					}
-				}
-			case domain.SyncChangeRemove:
-				d.PortForwards = slices.DeleteFunc(d.PortForwards, func(pf domain.PortForward) bool { return pf.ID == ch.ID })
-			}
-		}
-		for _, ch := range batch.KnownHosts {
-			switch ch.Kind {
-			case domain.SyncChangePut:
-				if ch.Value != nil {
-					kh := *ch.Value
-					replaced := false
-					for i := range d.KnownHosts {
-						if d.KnownHosts[i].ID == kh.ID || d.KnownHosts[i].Name == kh.Name {
-							d.KnownHosts[i] = kh
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						d.KnownHosts = append(d.KnownHosts, kh)
-					}
-				}
-			case domain.SyncChangeRemove:
-				d.KnownHosts = slices.DeleteFunc(d.KnownHosts, func(kh domain.KnownHost) bool { return kh.ID == ch.ID })
-			}
-		}
-		for _, ch := range batch.PreferenceItems {
-			switch ch.Kind {
-			case domain.SyncChangePut:
-				if ch.Value != nil {
-					cp := clonePreferenceItem(*ch.Value)
-					replaced := false
-					for i := range d.PreferenceItems {
-						if d.PreferenceItems[i].ID == cp.ID || d.PreferenceItems[i].Key == cp.Key {
-							d.PreferenceItems[i] = cp
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						d.PreferenceItems = append(d.PreferenceItems, cp)
-					}
-				}
-			case domain.SyncChangeRemove:
-				d.PreferenceItems = slices.DeleteFunc(d.PreferenceItems, func(pi domain.PreferenceItem) bool { return pi.ID == ch.ID })
-			}
-		}
-		for _, act := range batch.Activity {
-			insertOrMergeActivity(&d.Activity, cloneActivity(act))
-		}
-		d.SyncState = cloneSyncState(batch.NextSyncState)
+		ApplyBatchToVaultData(d, batch)
 		return nil
 	})
+}
+
+// ApplySyncBatchCAS atomically applies fn to VaultData ONLY if the vault's
+// mutation generation still equals expectedGen. Returns ErrVaultGenerationMismatch
+// without invoking fn if concurrent local mutations occurred since expectedGen.
+func (s *VaultStore) ApplySyncBatchCAS(expectedGen uint64, fn func(*VaultData)) error {
+	return s.mutate(func(d *VaultData) error {
+		if s.generation != expectedGen {
+			return fmt.Errorf("%w: expected generation %d, current %d", ErrVaultGenerationMismatch, expectedGen, s.generation)
+		}
+		if fn != nil {
+			fn(d)
+			normalizeVaultData(d)
+		}
+		return nil
+	})
+}
+
+// ApplyBatchToVaultData applies a SyncApplyBatch onto d in place.
+func ApplyBatchToVaultData(d *VaultData, batch SyncApplyBatch) {
+	for _, ch := range batch.Machines {
+		switch ch.Kind {
+		case domain.SyncChangePut:
+			if ch.Value != nil {
+				cp := cloneMachine(*ch.Value)
+				replaced := false
+				for i := range d.Machines {
+					if d.Machines[i].ID == cp.ID {
+						d.Machines[i] = cp
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					d.Machines = append(d.Machines, cp)
+				}
+			}
+		case domain.SyncChangeRemove:
+			d.Machines = slices.DeleteFunc(d.Machines, func(m domain.Machine) bool { return m.ID == ch.ID })
+		}
+	}
+	for _, ch := range batch.Identities {
+		switch ch.Kind {
+		case domain.SyncChangePut:
+			if ch.Value != nil {
+				cp := cloneIdentity(*ch.Value)
+				replaced := false
+				for i := range d.Identities {
+					if d.Identities[i].ID == cp.ID {
+						d.Identities[i] = cp
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					d.Identities = append(d.Identities, cp)
+				}
+			}
+		case domain.SyncChangeRemove:
+			d.Identities = slices.DeleteFunc(d.Identities, func(item domain.Identity) bool { return item.ID == ch.ID })
+		}
+	}
+	for _, ch := range batch.Snippets {
+		switch ch.Kind {
+		case domain.SyncChangePut:
+			if ch.Value != nil {
+				cp := cloneSnippet(*ch.Value)
+				replaced := false
+				for i := range d.Snippets {
+					if d.Snippets[i].ID == cp.ID {
+						d.Snippets[i] = cp
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					d.Snippets = append(d.Snippets, cp)
+				}
+			}
+		case domain.SyncChangeRemove:
+			d.Snippets = slices.DeleteFunc(d.Snippets, func(sn domain.Snippet) bool { return sn.ID == ch.ID })
+		}
+	}
+	for _, ch := range batch.PortForwards {
+		switch ch.Kind {
+		case domain.SyncChangePut:
+			if ch.Value != nil {
+				cp := clonePortForward(*ch.Value)
+				replaced := false
+				for i := range d.PortForwards {
+					if d.PortForwards[i].ID == cp.ID {
+						d.PortForwards[i] = cp
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					d.PortForwards = append(d.PortForwards, cp)
+				}
+			}
+		case domain.SyncChangeRemove:
+			d.PortForwards = slices.DeleteFunc(d.PortForwards, func(pf domain.PortForward) bool { return pf.ID == ch.ID })
+		}
+	}
+	for _, ch := range batch.KnownHosts {
+		switch ch.Kind {
+		case domain.SyncChangePut:
+			if ch.Value != nil {
+				kh := *ch.Value
+				replaced := false
+				for i := range d.KnownHosts {
+					if d.KnownHosts[i].ID == kh.ID || d.KnownHosts[i].Name == kh.Name {
+						d.KnownHosts[i] = kh
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					d.KnownHosts = append(d.KnownHosts, kh)
+				}
+			}
+		case domain.SyncChangeRemove:
+			d.KnownHosts = slices.DeleteFunc(d.KnownHosts, func(kh domain.KnownHost) bool { return kh.ID == ch.ID })
+		}
+	}
+	for _, ch := range batch.PreferenceItems {
+		switch ch.Kind {
+		case domain.SyncChangePut:
+			if ch.Value != nil {
+				cp := clonePreferenceItem(*ch.Value)
+				replaced := false
+				for i := range d.PreferenceItems {
+					if d.PreferenceItems[i].ID == cp.ID || d.PreferenceItems[i].Key == cp.Key {
+						d.PreferenceItems[i] = cp
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					d.PreferenceItems = append(d.PreferenceItems, cp)
+				}
+			}
+		case domain.SyncChangeRemove:
+			d.PreferenceItems = slices.DeleteFunc(d.PreferenceItems, func(pi domain.PreferenceItem) bool { return pi.ID == ch.ID })
+		}
+	}
+	for _, act := range batch.Activity {
+		insertOrMergeActivity(&d.Activity, cloneActivity(act))
+	}
+	d.SyncState = cloneSyncState(batch.NextSyncState)
 }
 
 // --- Deep-copy helpers ---

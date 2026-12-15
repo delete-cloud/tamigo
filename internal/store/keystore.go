@@ -28,6 +28,8 @@ var (
 	ErrReadOnly = errors.New("store: vault is read-only (ephemeral master key)")
 	// ErrNotFound indicates a requested domain entity does not exist in the vault.
 	ErrNotFound = errors.New("store: entity not found")
+	// ErrVaultGenerationMismatch indicates a CAS sync write-back observed concurrent local mutations.
+	ErrVaultGenerationMismatch = errors.New("store: vault generation mismatch")
 )
 
 // KeyStore abstracts OS credential storage (Keychain, Credential Manager,

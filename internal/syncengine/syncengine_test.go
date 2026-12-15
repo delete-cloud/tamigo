@@ -457,6 +457,7 @@ func TestSecurityRejectsWrongPassphraseTamperedHeadAndCorruptSnapshot(t *testing
 func TestSafeGCProtectsLiveHeadsRetentionAndGraceWindow(t *testing.T) {
 	store := backup.NewMemStore()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
 	pass := "gc-passphrase-1234"
 
 	engA, err := NewEngine(Config{
@@ -686,5 +687,304 @@ func TestStaleSyncGenerationAndDebouncedScheduler(t *testing.T) {
 	}
 	if got := runs.Load(); got != 2 {
 		t.Fatalf("runs after TriggerNow = %d, want 2", got)
+	}
+}
+
+func TestUnexpiredLocalTombstoneNeverDroppedWhenAbsentRemotely(t *testing.T) {
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	mid := uuid.New()
+	idStr := mid.String()
+
+	// Device A previously had item mid, deleted it 1 day ago (unexpired tombstone).
+	stateA := map[string]domain.SyncStamp{
+		idStr: {Digest: nil, Modified: now.Add(-24 * time.Hour)},
+	}
+	res, nextState, err := ReconcileMap[domain.Machine](nil, stateA, map[string]domain.SyncEntry[domain.Machine]{}, now)
+	if err != nil {
+		t.Fatalf("ReconcileMap: %v", err)
+	}
+	entry, present := res.Entries[idStr]
+	if !present || !entry.IsTombstone() {
+		t.Fatalf("expected unexpired local tombstone to be emitted into remote entries, got present=%v entry=%+v", present, entry)
+	}
+	if !res.Dirty {
+		t.Fatal("expected Dirty=true when emitting unexpired local tombstone")
+	}
+	if _, kept := nextState[idStr]; !kept {
+		t.Fatal("expected unexpired local tombstone to remain tracked in nextState")
+	}
+}
+
+func TestMultiHeadTombstoneNeverResurrectsWithInactiveDeviceUntilRetired(t *testing.T) {
+	store := backup.NewMemStore()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	pass := "tombstone-multi-head-pass"
+
+	devOld := newDevice(t, "dev-old", store, &now)
+	devActive := newDevice(t, "dev-active", store, &now)
+
+	m1 := domain.Machine{ID: uuid.New(), Name: "compromised-host", RemoteAddress: "10.9.9.1", RemotePort: "22"}
+	devOld.local.Machines = []domain.Machine{m1}
+	devOld.sync(t, pass)
+
+	now = now.Add(time.Hour)
+	devActive.sync(t, pass)
+	if _, ok := findMachine(devActive.local.Machines, m1.ID); !ok {
+		t.Fatal("devActive did not receive m1")
+	}
+
+	// Day 2: devActive deletes m1; devOld is retired and never syncs again.
+	now = now.Add(24 * time.Hour)
+	devActive.local.Machines = nil
+	devActive.sync(t, pass)
+
+	// Day 185 (> 180d): devActive syncs twice. Because heads/dev-old.json still has live m1,
+	// tombstone MUST stay pinned and m1 MUST NOT resurrect!
+	now = now.Add(185 * 24 * time.Hour)
+	res1 := devActive.sync(t, pass)
+	if _, exists := findMachine(devActive.local.Machines, m1.ID); exists {
+		t.Fatal("m1 resurrected on sync #1 after 180d")
+	}
+	if e, ok := res1.Merged.Machines[m1.ID.String()]; !ok || !e.IsTombstone() {
+		t.Fatalf("expected tombstone to remain pinned while dev-old head is live, got ok=%v entry=%+v", ok, e)
+	}
+
+	now = now.Add(time.Minute)
+	devActive.sync(t, pass)
+	if _, exists := findMachine(devActive.local.Machines, m1.ID); exists {
+		t.Fatal("m1 resurrected on sync #2 after 180d with retired dev-old head still present")
+	}
+
+	// RetireDeviceHead must reject self and unsafe IDs.
+	if err := devActive.engine.RetireDeviceHead(context.Background(), "dev-active"); !errors.Is(err, ErrInvalidDeviceID) {
+		t.Fatalf("RetireDeviceHead(self) = %v, want ErrInvalidDeviceID", err)
+	}
+	if err := devActive.engine.RetireDeviceHead(context.Background(), "../bad"); !errors.Is(err, ErrInvalidDeviceID) {
+		t.Fatalf("RetireDeviceHead(traversal) = %v, want ErrInvalidDeviceID", err)
+	}
+
+	// Once dev-old is retired, the >180d tombstone cleanly expires and m1 stays gone.
+	if err := devActive.engine.RetireDeviceHead(context.Background(), "dev-old"); err != nil {
+		t.Fatalf("RetireDeviceHead(dev-old): %v", err)
+	}
+	now = now.Add(time.Minute)
+	resAfterRetire := devActive.sync(t, pass)
+	if _, exists := resAfterRetire.Merged.Machines[m1.ID.String()]; exists {
+		t.Fatalf("expected expired tombstone to prune after retiring dev-old, still in merged doc")
+	}
+	if _, exists := findMachine(devActive.local.Machines, m1.ID); exists {
+		t.Fatal("m1 resurrected after retiring dev-old")
+	}
+}
+
+func TestBootstrapRepoRaceAdoptsWinningMetadata(t *testing.T) {
+	store := backup.NewMemStore()
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	pass := "shared-bootstrap-passphrase"
+
+	devA := newDevice(t, "dev-a", store, &now)
+	devB := newDevice(t, "dev-b", store, &now)
+	devA.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "from-a", RemoteAddress: "10.0.0.1", RemotePort: "22"}}
+	devB.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "from-b", RemoteAddress: "10.0.0.2", RemotePort: "22"}}
+
+	// Pause devA right after it writes repo.json? Better: let both read ErrNotFound,
+	// let devA write repo.json, then let devB overwrite repo.json BEFORE devA proceeds past ensureRepoAndMasterKey.
+	var (
+		bStarted atomic.Bool
+		aWrote   = make(chan struct{})
+		bDone    = make(chan struct{})
+		firstWr  atomic.Bool
+	)
+	store.FaultHook = func(_ context.Context, op, objectPath string) error {
+		if op == "write" && objectPath == RepoMetadataPath && firstWr.CompareAndSwap(false, true) {
+			// Wait until devB has overwritten repo.json right after this write?
+			// Signal main goroutine to trigger devB on next read of repo.json or after write.
+			go func() {
+				<-aWrote
+				if bStarted.CompareAndSwap(false, true) {
+					// Overwrite repo.json with a fresh distinct salt (simulating concurrent Device B bootstrap).
+					metaB, _, err := (testCodec{}).DeriveRepoMetadata(pass, domain.KDFParams{
+						Algorithm: "argon2id",
+						Time:      3,
+						MemoryKiB: 32 * 1024,
+						Threads:   2,
+						Salt:      []byte("bbbbbbbbbbbbbbbb"),
+					})
+					if err == nil {
+						bBytes, _ := json.Marshal(metaB)
+						_ = store.Write(context.Background(), RepoMetadataPath, bBytes)
+					}
+					close(bDone)
+				}
+			}()
+		}
+		if op == "read" && objectPath == RepoMetadataPath && firstWr.Load() {
+			// devA is re-reading repo.json after writing it; ensure devB's overwrite happened first.
+			select {
+			case <-aWrote:
+			default:
+				close(aWrote)
+			}
+			<-bDone
+		}
+		return nil
+	}
+
+	// devA syncs — it MUST re-read repo.json, detect devB's winning salt, and sign heads/dev-a.json with devB's masterKey!
+	devA.sync(t, pass)
+	store.FaultHook = nil
+
+	// If devA failed to re-read repo.json and signed heads/dev-a.json with its stale salt,
+	// devB.sync will FAIL with ErrTamperedHead!
+	devB.sync(t, pass)
+	if len(devB.local.Machines) != 2 {
+		t.Fatalf("expected devB to converge to 2 machines after bootstrap race, got %d", len(devB.local.Machines))
+	}
+}
+
+func TestRunGCOwnDeviceOnlyOrderAndLastModifiedClockSkew(t *testing.T) {
+	store := backup.NewMemStore()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	pass := "gc-hardening-passphrase"
+
+	engA, err := NewEngine(Config{
+		DeviceID:       "dev-a",
+		Store:          store,
+		Codec:          testCodec{},
+		RetentionCount: 1,
+		GCGraceWindow:  24 * time.Hour,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine A: %v", err)
+	}
+	engB, err := NewEngine(Config{
+		DeviceID:       "dev-b",
+		Store:          store,
+		Codec:          testCodec{},
+		RetentionCount: 10,
+		GCGraceWindow:  24 * time.Hour,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine B: %v", err)
+	}
+
+	// Device B writes 3 snapshots over 5 days (retention=10 on B).
+	var snapsB []string
+	stateB := domain.NewSyncState()
+	localB := LocalSnapshot{}
+	for i := range 3 {
+		now = now.Add(48 * time.Hour)
+		localB.Machines = append(localB.Machines, domain.Machine{
+			ID: uuid.New(), Name: fmt.Sprintf("b-%d", i), RemoteAddress: "10.0.1.1", RemotePort: "22",
+		})
+		resB, err := engB.SyncOnce(context.Background(), pass, localB, stateB, domain.DefaultSyncKindToggles())
+		if err != nil {
+			t.Fatalf("devB sync %d: %v", i, err)
+		}
+		stateB = resB.NextState
+		snapsB = append(snapsB, resB.SnapshotID)
+	}
+
+	// Device A (with RetentionCount=1) syncs — A's RunGC MUST NOT delete any of B's snapshots!
+	now = now.Add(48 * time.Hour)
+	resA, err := engA.SyncOnce(context.Background(), pass, LocalSnapshot{}, domain.NewSyncState(), domain.DefaultSyncKindToggles())
+	if err != nil {
+		t.Fatalf("devA sync: %v", err)
+	}
+	for _, snapB := range snapsB {
+		if _, err := store.Stat(context.Background(), SnapshotPath(snapB)); err != nil {
+			t.Fatalf("devA RunGC deleted devB's snapshot %s: %v", snapB, err)
+		}
+	}
+
+	// Clock-skew protection: write a snapshot for dev-a whose filename timestamp is 10 days old,
+	// but whose server LastModified is NOW (within grace window). RunGC MUST NOT delete it!
+	skewedID := fmt.Sprintf("%d_dev-a_01JSKEWED00000000000000000", now.Add(-10*24*time.Hour).UnixMilli())
+	if err := store.Write(context.Background(), SnapshotPath(skewedID), []byte("in-flight-skewed")); err != nil {
+		t.Fatalf("write skewed snapshot: %v", err)
+	}
+
+	// Also verify RunGC lists snapshots/ BEFORE heads/ to eliminate TOCTOU.
+	var listOrder []string
+	store.FaultHook = func(_ context.Context, op, objectPath string) error {
+		if op == "list" {
+			listOrder = append(listOrder, objectPath)
+		}
+		return nil
+	}
+	mk, err := engA.ensureRepoAndMasterKey(context.Background(), pass, now)
+	if err != nil {
+		t.Fatalf("ensureRepoAndMasterKey: %v", err)
+	}
+	if _, err := engA.RunGC(context.Background(), mk); err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	store.FaultHook = nil
+	if len(listOrder) < 2 || listOrder[0] != SnapshotsPrefix || listOrder[1] != HeadsPrefix {
+		t.Fatalf("RunGC list order = %v, want [%s %s ...]", listOrder, SnapshotsPrefix, HeadsPrefix)
+	}
+	if _, err := store.Stat(context.Background(), SnapshotPath(skewedID)); err != nil {
+		t.Fatalf("RunGC deleted recently-uploaded snapshot with skewed filename timestamp: %v (prev A snap=%s)", err, resA.SnapshotID)
+	}
+}
+
+func TestPostPublishGCFailurePreservesSyncResultAndRejectsPipeDeviceID(t *testing.T) {
+	store := backup.NewMemStore()
+	if _, err := NewEngine(Config{DeviceID: "dev|pipe", Store: store, Codec: testCodec{}}); !errors.Is(err, ErrInvalidDeviceID) {
+		t.Fatalf("NewEngine(dev|pipe) = %v, want ErrInvalidDeviceID", err)
+	}
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	pass := "gc-nonfatal-pass"
+
+	eng, err := NewEngine(Config{
+		DeviceID:       "dev-a",
+		Store:          store,
+		Codec:          testCodec{},
+		RetentionCount: 1,
+		GCGraceWindow:  time.Hour,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	state := domain.NewSyncState()
+	local := LocalSnapshot{Machines: []domain.Machine{{ID: uuid.New(), Name: "m1", RemoteAddress: "10.0.0.1", RemotePort: "22"}}}
+	r1, err := eng.SyncOnce(context.Background(), pass, local, state, domain.DefaultSyncKindToggles())
+	if err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	state = r1.NextState
+
+	// Advance past grace window and inject GC delete error on sync 2.
+	now = now.Add(48 * time.Hour)
+	local.Machines = append(local.Machines, domain.Machine{ID: uuid.New(), Name: "m2", RemoteAddress: "10.0.0.2", RemotePort: "22"})
+	injected := errors.New("transient gc delete error")
+	store.FaultHook = func(_ context.Context, op, _ string) error {
+		if op == "delete" {
+			return injected
+		}
+		return nil
+	}
+
+	r2, err := eng.SyncOnce(context.Background(), pass, local, state, domain.DefaultSyncKindToggles())
+	if err != nil {
+		t.Fatalf("expected non-fatal SyncOnce when only post-publish GC fails, got err=%v", err)
+	}
+	if !r2.Published || r2.SnapshotID == "" {
+		t.Fatalf("expected Published=true and SnapshotID set, got %+v", r2)
+	}
+	if !errors.Is(r2.GCErr, injected) {
+		t.Fatalf("expected GCErr=%v, got %v", injected, r2.GCErr)
+	}
+	if len(r2.NextState.Machines) != 2 {
+		t.Fatalf("expected intact NextState with 2 machines, got %d", len(r2.NextState.Machines))
 	}
 }

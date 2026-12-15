@@ -329,3 +329,140 @@ func assertNoPlaintextInTree(t *testing.T, root string, secrets [][]byte) {
 		t.Fatalf("expected >= 3 backup objects in %s (repo.json, head, snapshot), found %d", root, fileCount)
 	}
 }
+
+func TestCrossPackageLegacyV2UppercaseUUIDImportAndV3Sync(t *testing.T) {
+	dir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+	vs, err := store.OpenVault(dir, ks, store.WithDebounce(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vs.Close()
+
+	// Seed a local machine that should be deleted by an uppercase v2 tombstone.
+	tombID := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+	seedMach := domain.Machine{
+		ID:            tombID,
+		Name:          "to-be-deleted",
+		RemoteAddress: "10.0.0.99",
+		RemotePort:    "22",
+	}
+	if err := vs.UpsertMachine(seedMach); err != nil {
+		t.Fatalf("seed machine: %v", err)
+	}
+	// Record an older sync stamp matching seedMach's real digest so the newer v2 tombstone wins.
+	st := vs.SyncState()
+	oldDigest, err := syncengine.Digest(seedMach)
+	if err != nil {
+		t.Fatalf("Digest: %v", err)
+	}
+	st.Machines[tombID.String()] = domain.SyncStamp{
+		Digest:   &oldDigest,
+		Modified: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if err := vs.SetSyncState(st); err != nil {
+		t.Fatalf("SetSyncState: %v", err)
+	}
+
+	// Build a Swift-style v2 JSON envelope with UPPERCASE UUID keys.
+	liveID := "A1B2C3D4-E5F6-4789-8ABC-DEF012345678"
+	identID := "22222222-3333-4444-8555-666666666666"
+	tombUpper := "11111111-2222-4333-8444-555555555555"
+	swiftJSON := `{
+		"machines": {
+			"` + liveID + `": {
+				"modified": 797990400.5,
+				"value": {
+					"id": "` + liveID + `",
+					"remoteAddress": "198.51.100.10",
+					"remotePort": "22",
+					"name": "SwiftBox",
+					"group": "Prod",
+					"lastConnection": 0,
+					"lastBanner": "",
+					"comment": "",
+					"associatedIdentity": "` + identID + `",
+					"attachment": {}
+				}
+			},
+			"` + tombUpper + `": {
+				"modified": 797990400.5
+			}
+		},
+		"identities": {
+			"` + identID + `": {
+				"modified": 797990400.5,
+				"value": {
+					"id": "` + identID + `",
+					"username": "root",
+					"password": "pw",
+					"privateKey": "",
+					"publicKey": "",
+					"lastRecentUsed": 0,
+					"comment": "",
+					"group": "",
+					"authenticAutomatically": false,
+					"attachment": {"name": "SwiftKey"}
+				}
+			}
+		},
+		"snippets": {},
+		"portForwards": {},
+		"knownHosts": {},
+		"preferences": {},
+		"activity": []
+	}`
+
+	pass := "v2-migration-test-passphrase"
+	envBytes, err := crypto.SealV2RawJSONForTest(pass, []byte("0123456789abcdef"), 100_000, []byte(swiftJSON))
+	if err != nil {
+		t.Fatalf("SealV2RawJSONForTest: %v", err)
+	}
+
+	mem := backup.NewMemStore()
+	codec := crypto.NewSyncCodec()
+	eng, err := syncengine.NewEngine(syncengine.Config{
+		DeviceID: vs.DeviceID(),
+		Store:    mem,
+		Codec:    codec,
+		Now:      func() time.Time { return time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	gen := vs.Generation()
+	imp, err := eng.ImportLegacyV2(pass, envBytes, snapshotFromVault(vs), vs.SyncState(), domain.DefaultSyncKindToggles())
+	if err != nil {
+		t.Fatalf("ImportLegacyV2: %v", err)
+	}
+	if err := vs.ApplySyncBatchCAS(gen, func(d *store.VaultData) {
+		store.ApplyBatchToVaultData(d, toApplyBatch(imp))
+	}); err != nil {
+		t.Fatalf("ApplySyncBatchCAS: %v", err)
+	}
+
+	// Verify tombstone deleted local machine and live machine has lowercase AssociatedIdentity.
+	if _, err := vs.Machine(tombID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("uppercase v2 tombstone failed to delete local machine: err=%v", err)
+	}
+	gotLive, err := vs.Machine(uuid.MustParse(liveID))
+	if err != nil {
+		t.Fatalf("imported machine missing: %v", err)
+	}
+	if gotLive.AssociatedIdentity == nil || *gotLive.AssociatedIdentity != uuid.MustParse(identID).String() {
+		t.Fatalf("AssociatedIdentity not canonical lowercase: %v", gotLive.AssociatedIdentity)
+	}
+
+	// Follow-up v3 SyncOnce must NOT create duplicate entries or tombstone the imported machine!
+	res, err := eng.SyncOnce(context.Background(), pass, snapshotFromVault(vs), vs.SyncState(), domain.DefaultSyncKindToggles())
+	if err != nil {
+		t.Fatalf("SyncOnce after v2 import: %v", err)
+	}
+	if len(res.Merged.Machines) != 2 { // 1 live + 1 unexpired tombstone
+		t.Fatalf("expected 2 machine entries (1 live + 1 tombstone) without uppercase duplicates, got %d: %+v", len(res.Merged.Machines), res.Merged.Machines)
+	}
+	if entry := res.Merged.Machines[uuid.MustParse(liveID).String()]; entry.Value == nil {
+		t.Fatalf("imported machine was tombstoned on follow-up v3 sync!")
+	}
+}

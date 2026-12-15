@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,6 +78,7 @@ func (c *SyncCodec) OpenV2(passphrase string, rawEnvelopeJSON []byte) (domain.Sy
 	if err != nil {
 		return domain.SyncDocument{}, err
 	}
+	defer ZeroBytes(plainJSON)
 
 	return decodeLegacyV2SyncDocument(plainJSON)
 }
@@ -341,6 +343,29 @@ type v2SyncDocument struct {
 	Activity     []v2AgentActivity                          `json:"activity"`
 }
 
+func canonicalV2UUIDKey(rawKey string, itemID uuid.UUID) string {
+	if parsed, err := uuid.Parse(strings.TrimSpace(rawKey)); err == nil {
+		return parsed.String()
+	}
+	if itemID != uuid.Nil {
+		return itemID.String()
+	}
+	return strings.ToLower(strings.TrimSpace(rawKey))
+}
+
+func canonicalV2OptionalUUID(raw *string) *string {
+	if raw == nil {
+		return nil
+	}
+	s := strings.TrimSpace(*raw)
+	if parsed, err := uuid.Parse(s); err == nil {
+		c := parsed.String()
+		return &c
+	}
+	c := *raw
+	return &c
+}
+
 func decodeLegacyV2SyncDocument(plainJSON []byte) (domain.SyncDocument, error) {
 	var raw v2SyncDocument
 	if err := json.Unmarshal(plainJSON, &raw); err != nil {
@@ -350,7 +375,9 @@ func decodeLegacyV2SyncDocument(plainJSON []byte) (domain.SyncDocument, error) {
 	doc := domain.NewSyncDocument()
 	for k, e := range raw.Machines {
 		var val *domain.Machine
+		var itemID uuid.UUID
 		if e.Value != nil {
+			itemID = e.Value.ID
 			m := domain.Machine{
 				ID:                 e.Value.ID,
 				RemoteAddress:      e.Value.RemoteAddress,
@@ -360,16 +387,19 @@ func decodeLegacyV2SyncDocument(plainJSON []byte) (domain.SyncDocument, error) {
 				LastConnection:     e.Value.LastConnection.Time,
 				LastBanner:         e.Value.LastBanner,
 				Comment:            e.Value.Comment,
-				AssociatedIdentity: e.Value.AssociatedIdentity,
+				AssociatedIdentity: canonicalV2OptionalUUID(e.Value.AssociatedIdentity),
 				Attachment:         e.Value.Attachment,
 			}
 			val = &m
 		}
-		doc.Machines[k] = domain.SyncEntry[domain.Machine]{Modified: e.Modified.Time, Value: val}
+		key := canonicalV2UUIDKey(k, itemID)
+		doc.Machines[key] = domain.SyncEntry[domain.Machine]{Modified: e.Modified.Time, Value: val}
 	}
 	for k, e := range raw.Identities {
 		var val *domain.Identity
+		var itemID uuid.UUID
 		if e.Value != nil {
+			itemID = e.Value.ID
 			id := domain.Identity{
 				ID:                     e.Value.ID,
 				Username:               e.Value.Username,
@@ -384,20 +414,38 @@ func decodeLegacyV2SyncDocument(plainJSON []byte) (domain.SyncDocument, error) {
 			}
 			val = &id
 		}
-		doc.Identities[k] = domain.SyncEntry[domain.Identity]{Modified: e.Modified.Time, Value: val}
+		key := canonicalV2UUIDKey(k, itemID)
+		doc.Identities[key] = domain.SyncEntry[domain.Identity]{Modified: e.Modified.Time, Value: val}
 	}
 	for k, e := range raw.Snippets {
-		doc.Snippets[k] = domain.SyncEntry[domain.Snippet]{Modified: e.Modified.Time, Value: e.Value}
+		var itemID uuid.UUID
+		if e.Value != nil {
+			itemID = e.Value.ID
+		}
+		key := canonicalV2UUIDKey(k, itemID)
+		doc.Snippets[key] = domain.SyncEntry[domain.Snippet]{Modified: e.Modified.Time, Value: e.Value}
 	}
 	for k, e := range raw.PortForwards {
-		doc.PortForwards[k] = domain.SyncEntry[domain.PortForward]{Modified: e.Modified.Time, Value: e.Value}
+		var itemID uuid.UUID
+		if e.Value != nil {
+			itemID = e.Value.ID
+		}
+		key := canonicalV2UUIDKey(k, itemID)
+		doc.PortForwards[key] = domain.SyncEntry[domain.PortForward]{Modified: e.Modified.Time, Value: e.Value}
 	}
 	for k, e := range raw.KnownHosts {
-		doc.KnownHosts[k] = domain.SyncEntry[domain.KnownHost]{Modified: e.Modified.Time, Value: e.Value}
+		var itemID uuid.UUID
+		if e.Value != nil {
+			itemID = e.Value.ID
+		}
+		key := canonicalV2UUIDKey(k, itemID)
+		doc.KnownHosts[key] = domain.SyncEntry[domain.KnownHost]{Modified: e.Modified.Time, Value: e.Value}
 	}
 	for k, e := range raw.Preferences {
 		var val *domain.PreferenceItem
+		var itemID uuid.UUID
 		if e.Value != nil {
+			itemID = e.Value.ID
 			pi := domain.PreferenceItem{
 				ID:    e.Value.ID,
 				Key:   e.Value.Key,
@@ -405,7 +453,8 @@ func decodeLegacyV2SyncDocument(plainJSON []byte) (domain.SyncDocument, error) {
 			}
 			val = &pi
 		}
-		doc.Preferences[k] = domain.SyncEntry[domain.PreferenceItem]{Modified: e.Modified.Time, Value: val}
+		key := canonicalV2UUIDKey(k, itemID)
+		doc.Preferences[key] = domain.SyncEntry[domain.PreferenceItem]{Modified: e.Modified.Time, Value: val}
 	}
 	for _, a := range raw.Activity {
 		var updated *time.Time
@@ -427,13 +476,24 @@ func decodeLegacyV2SyncDocument(plainJSON []byte) (domain.SyncDocument, error) {
 				}
 			}
 		}
+		var hosts []string
+		if len(a.Hosts) > 0 {
+			hosts = make([]string, len(a.Hosts))
+			for i, h := range a.Hosts {
+				if parsed, err := uuid.Parse(strings.TrimSpace(h)); err == nil {
+					hosts[i] = parsed.String()
+				} else {
+					hosts[i] = h
+				}
+			}
+		}
 		doc.Activity = append(doc.Activity, domain.AgentActivity{
 			ID:        a.ID,
 			Date:      a.Date.Time,
 			Device:    a.Device,
 			Client:    a.Client,
 			Tool:      a.Tool,
-			Hosts:     a.Hosts,
+			Hosts:     hosts,
 			HostNames: a.HostNames,
 			Summary:   a.Summary,
 			Detail:    a.Detail,

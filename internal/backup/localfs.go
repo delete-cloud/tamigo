@@ -246,12 +246,46 @@ func (s *LocalFSStore) List(ctx context.Context, prefix string) ([]ObjectMeta, e
 		return nil, err
 	}
 
+	walkRoot := s.root
+	if normPrefix != "" {
+		prefixDir := strings.TrimSuffix(normPrefix, "/")
+		if !strings.HasSuffix(normPrefix, "/") {
+			if idx := strings.LastIndexByte(prefixDir, '/'); idx >= 0 {
+				prefixDir = prefixDir[:idx]
+			} else {
+				prefixDir = ""
+			}
+		}
+		if prefixDir != "" {
+			candidate := filepath.Join(s.root, filepath.FromSlash(prefixDir))
+			if !isWithinRoot(s.root, candidate) {
+				return nil, fmt.Errorf("%w: prefix %q escapes root", ErrInvalidPath, prefix)
+			}
+			if err := verifyNoSymlinkEscape(s.root, candidate); err != nil {
+				return nil, err
+			}
+			info, statErr := os.Lstat(candidate)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("backup: list %q: %w", prefix, statErr)
+			}
+			if info.IsDir() {
+				walkRoot = candidate
+			}
+		}
+	}
+
 	var out []ObjectMeta
-	walkErr := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if p == s.root {
@@ -278,6 +312,9 @@ func (s *LocalFSStore) List(ctx context.Context, prefix string) ([]ObjectMeta, e
 		}
 		info, err := d.Info()
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		out = append(out, ObjectMeta{

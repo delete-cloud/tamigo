@@ -511,3 +511,190 @@ func TestVaultStoreApplySyncBatchAndConcurrency(t *testing.T) {
 		t.Fatalf("final Flush: %v", err)
 	}
 }
+
+func TestVaultStoreApplySyncBatchCASAndGenerationMismatch(t *testing.T) {
+	dir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+	vs, err := store.OpenVault(dir, ks, store.WithDebounce(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vs.Close()
+
+	m1 := domain.Machine{ID: uuid.New(), RemoteAddress: "10.0.0.1", RemotePort: "22", Name: "Initial"}
+	if err := vs.UpsertMachine(m1); err != nil {
+		t.Fatalf("UpsertMachine: %v", err)
+	}
+	genBefore := vs.Generation()
+
+	// Concurrent local edit bumps generation.
+	mLocal := domain.Machine{ID: uuid.New(), RemoteAddress: "10.0.0.2", RemotePort: "22", Name: "LocalConcurrent"}
+	if err := vs.UpsertMachine(mLocal); err != nil {
+		t.Fatalf("UpsertMachine concurrent: %v", err)
+	}
+	genAfter := vs.Generation()
+	if genAfter <= genBefore {
+		t.Fatalf("expected generation to advance: before=%d after=%d", genBefore, genAfter)
+	}
+
+	// CAS with stale generation must fail without invoking fn.
+	called := false
+	err = vs.ApplySyncBatchCAS(genBefore, func(d *store.VaultData) {
+		called = true
+	})
+	if !errors.Is(err, store.ErrVaultGenerationMismatch) {
+		t.Fatalf("ApplySyncBatchCAS(stale) = %v, want ErrVaultGenerationMismatch", err)
+	}
+	if called {
+		t.Fatal("ApplySyncBatchCAS invoked fn on generation mismatch")
+	}
+
+	// CAS with current generation succeeds and commits batch atomically.
+	mRemote := domain.Machine{ID: uuid.New(), RemoteAddress: "10.0.0.3", RemotePort: "22", Name: "RemoteMerged"}
+	err = vs.ApplySyncBatchCAS(genAfter, func(d *store.VaultData) {
+		store.ApplyBatchToVaultData(d, store.SyncApplyBatch{
+			Machines: []domain.SyncChange[domain.Machine]{
+				{Kind: domain.SyncChangePut, ID: mRemote.ID, Value: &mRemote},
+			},
+			NextSyncState: d.SyncState,
+		})
+	})
+	if err != nil {
+		t.Fatalf("ApplySyncBatchCAS(current): %v", err)
+	}
+	if _, err := vs.Machine(mLocal.ID); err != nil {
+		t.Fatalf("local concurrent edit lost: %v", err)
+	}
+	if _, err := vs.Machine(mRemote.ID); err != nil {
+		t.Fatalf("remote merged machine missing: %v", err)
+	}
+}
+
+func TestVaultStoreCloseNeverDropsCommittedMutations(t *testing.T) {
+	for iter := range 20 {
+		dir := t.TempDir()
+		ks := store.NewMemoryKeyStore()
+		vs, err := store.OpenVault(dir, ks, store.WithDebounce(5*time.Millisecond))
+		if err != nil {
+			t.Fatalf("iter %d OpenVault: %v", iter, err)
+		}
+
+		// Seed initial dirty state so Close() actually performs disk I/O during Flush.
+		seed := domain.Machine{ID: uuid.New(), RemoteAddress: "10.0.0.1", RemotePort: "22", Name: "Seed"}
+		if err := vs.UpsertMachine(seed); err != nil {
+			t.Fatalf("iter %d seed: %v", iter, err)
+		}
+
+		var (
+			mu        sync.Mutex
+			committed []uuid.UUID
+			wg        sync.WaitGroup
+		)
+		committed = append(committed, seed.ID)
+
+		for w := range 4 {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for j := range 25 {
+					id := uuid.New()
+					m := domain.Machine{ID: id, RemoteAddress: "10.0.0.2", RemotePort: "22", Name: "Race"}
+					if err := vs.UpsertMachine(m); err == nil {
+						mu.Lock()
+						committed = append(committed, id)
+						mu.Unlock()
+					}
+					_ = worker
+					_ = j
+				}
+			}(w)
+		}
+
+		time.Sleep(1 * time.Millisecond)
+		if err := vs.Close(); err != nil {
+			t.Fatalf("iter %d Close: %v", iter, err)
+		}
+		wg.Wait()
+
+		vs2, err := store.OpenVault(dir, ks)
+		if err != nil {
+			t.Fatalf("iter %d reopen: %v", iter, err)
+		}
+		for _, id := range committed {
+			if _, err := vs2.Machine(id); err != nil {
+				_ = vs2.Close()
+				t.Fatalf("iter %d Close() silently dropped committed machine %s (total committed=%d)", iter, id, len(committed))
+			}
+		}
+		_ = vs2.Close()
+	}
+}
+
+func TestVaultStoreDebouncedFlushRetriesAfterTransientFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only dir test skipped as root")
+	}
+	dir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+	vs, err := store.OpenVault(dir, ks, store.WithDebounce(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vs.Close()
+
+	// Make dir non-writable so the first debounced Flush fails transiently.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	m := domain.Machine{ID: uuid.New(), RemoteAddress: "10.0.0.8", RemotePort: "22", Name: "RetryMe"}
+	if err := vs.UpsertMachine(m); err != nil {
+		t.Fatalf("UpsertMachine: %v", err)
+	}
+
+	// Wait for first debounced Flush failure to be recorded.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if vs.LastAsyncFlushError() != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if vs.LastAsyncFlushError() == nil {
+		t.Fatal("expected transient flush failure to be recorded in LastAsyncFlushError")
+	}
+
+	// Restore writable directory WITHOUT issuing another mutation — backoff retry must flush vault.enc!
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod 0700: %v", err)
+	}
+	vaultPath := filepath.Join(dir, store.VaultFileName)
+	retryDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(retryDeadline) {
+		if _, err := os.Stat(vaultPath); err == nil && vs.LastAsyncFlushError() == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(vaultPath); err != nil {
+		t.Fatalf("backoff retry did not flush vault.enc after dir became writable: %v (lastErr=%v)", err, vs.LastAsyncFlushError())
+	}
+}
+
+func TestVaultStoreRejectsSymlinkVaultFile(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "target.enc")
+	if err := os.WriteFile(outside, []byte("not-a-vault"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	vaultLink := filepath.Join(dir, store.VaultFileName)
+	if err := os.Symlink(outside, vaultLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	ks := store.NewMemoryKeyStore()
+	if _, err := store.OpenVault(dir, ks); err == nil {
+		t.Fatal("OpenVault followed symlink vault.enc; expected error")
+	}
+}

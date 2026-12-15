@@ -74,6 +74,48 @@ func Digest[T domain.SyncItem[T]](item T) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// LiveRemoteIDs tracks item IDs that are currently live (non-tombstone) in at
+// least one remote device head. Tombstones for these IDs must stay pinned past
+// TombstoneLifetime so inactive/retired device heads cannot resurrect deleted items.
+type LiveRemoteIDs struct {
+	Machines     map[string]struct{}
+	Identities   map[string]struct{}
+	Snippets     map[string]struct{}
+	PortForwards map[string]struct{}
+	KnownHosts   map[string]struct{}
+	Preferences  map[string]struct{}
+}
+
+// CollectLiveRemoteIDs scans all remote head documents and records every item ID
+// that still has a live (non-tombstone) value in at least one head.
+func CollectLiveRemoteIDs(docs []domain.SyncDocument) LiveRemoteIDs {
+	out := LiveRemoteIDs{
+		Machines:     make(map[string]struct{}),
+		Identities:   make(map[string]struct{}),
+		Snippets:     make(map[string]struct{}),
+		PortForwards: make(map[string]struct{}),
+		KnownHosts:   make(map[string]struct{}),
+		Preferences:  make(map[string]struct{}),
+	}
+	for _, doc := range docs {
+		collectLiveKeys(out.Machines, doc.Machines)
+		collectLiveKeys(out.Identities, doc.Identities)
+		collectLiveKeys(out.Snippets, doc.Snippets)
+		collectLiveKeys(out.PortForwards, doc.PortForwards)
+		collectLiveKeys(out.KnownHosts, doc.KnownHosts)
+		collectLiveKeys(out.Preferences, doc.Preferences)
+	}
+	return out
+}
+
+func collectLiveKeys[T any](dst map[string]struct{}, src map[string]domain.SyncEntry[T]) {
+	for id, e := range src {
+		if e.Value != nil {
+			dst[id] = struct{}{}
+		}
+	}
+}
+
 // ReconcileMap executes Tamio's deterministic per-item LWW + 180-day tombstone
 // reconciliation for one entity category.
 func ReconcileMap[T domain.SyncItem[T]](
@@ -82,7 +124,18 @@ func ReconcileMap[T domain.SyncItem[T]](
 	remote map[string]domain.SyncEntry[T],
 	now time.Time,
 ) (MapReconcileResult[T], map[string]domain.SyncStamp, error) {
+	return reconcileMapWithPinned(local, state, remote, nil, now)
+}
+
+func reconcileMapWithPinned[T domain.SyncItem[T]](
+	local []T,
+	state map[string]domain.SyncStamp,
+	remote map[string]domain.SyncEntry[T],
+	pinnedLive map[string]struct{},
+	now time.Time,
+) (MapReconcileResult[T], map[string]domain.SyncStamp, error) {
 	now = now.UTC()
+	expiry := now.Add(-domain.TombstoneLifetime)
 	nextState := cloneStampMap(state)
 	items := make(map[string]T, len(local))
 	for _, v := range local {
@@ -143,8 +196,16 @@ func ReconcileMap[T domain.SyncItem[T]](
 		switch {
 		case hasMine && !hasTheirs:
 			if mine.Digest == nil {
-				// Deleted locally and not present remotely: nothing left to track.
-				delete(nextState, id)
+				// Never drop an unexpired local tombstone (or one still pinned by a live
+				// remote head): publish it so offline devices with older live copies still
+				// receive the deletion instead of resurrecting the item.
+				_, pinned := pinnedLive[id]
+				if !pinned && mine.Modified.UTC().Before(expiry) {
+					delete(nextState, id)
+					continue
+				}
+				entries[id] = domain.SyncEntry[T]{Modified: mine.Modified.UTC(), Value: nil}
+				dirty = true
 				continue
 			}
 			val := items[id]
@@ -188,11 +249,14 @@ func ReconcileMap[T domain.SyncItem[T]](
 		}
 	}
 
-	// Step 3: Expire tombstones older than 180 days.
-	expiry := now.Add(-domain.TombstoneLifetime)
+	// Step 3: Expire tombstones older than 180 days, UNLESS any remote head still
+	// carries a live entry for the same ID (preventing multi-head zombie resurrection).
 	for _, id := range sortedEntryKeys(entries) {
 		entry := entries[id]
 		if entry.Value == nil && entry.Modified.UTC().Before(expiry) {
+			if _, pinned := pinnedLive[id]; pinned {
+				continue
+			}
 			delete(entries, id)
 			delete(nextState, id)
 			dirty = true
@@ -333,6 +397,19 @@ func MergeSnapshot(
 	toggles domain.SyncKindToggles,
 	now time.Time,
 ) (MergeOutcome, error) {
+	return MergeSnapshotWithPinned(local, state, remote, LiveRemoteIDs{}, toggles, now)
+}
+
+// MergeSnapshotWithPinned behaves like MergeSnapshot while pinning tombstones
+// whose IDs still appear live in any remote device head.
+func MergeSnapshotWithPinned(
+	local LocalSnapshot,
+	state domain.SyncState,
+	remote domain.SyncDocument,
+	pinned LiveRemoteIDs,
+	toggles domain.SyncKindToggles,
+	now time.Time,
+) (MergeOutcome, error) {
 	outDoc := domain.NewSyncDocument()
 	nextState := domain.NewSyncState()
 	nextState.ActivityClearedAt = state.ActivityClearedAt
@@ -341,7 +418,7 @@ func MergeSnapshot(
 	dirty := false
 
 	if toggles.Servers {
-		res, st, err := ReconcileMap(local.Machines, state.Machines, remote.Machines, now)
+		res, st, err := reconcileMapWithPinned(local.Machines, state.Machines, remote.Machines, pinned.Machines, now)
 		if err != nil {
 			return MergeOutcome{}, err
 		}
@@ -355,7 +432,7 @@ func MergeSnapshot(
 	}
 
 	if toggles.Identities {
-		res, st, err := ReconcileMap(local.Identities, state.Identities, remote.Identities, now)
+		res, st, err := reconcileMapWithPinned(local.Identities, state.Identities, remote.Identities, pinned.Identities, now)
 		if err != nil {
 			return MergeOutcome{}, err
 		}
@@ -369,7 +446,7 @@ func MergeSnapshot(
 	}
 
 	if toggles.Snippets {
-		res, st, err := ReconcileMap(local.Snippets, state.Snippets, remote.Snippets, now)
+		res, st, err := reconcileMapWithPinned(local.Snippets, state.Snippets, remote.Snippets, pinned.Snippets, now)
 		if err != nil {
 			return MergeOutcome{}, err
 		}
@@ -383,7 +460,7 @@ func MergeSnapshot(
 	}
 
 	if toggles.PortForwards {
-		res, st, err := ReconcileMap(local.PortForwards, state.PortForwards, remote.PortForwards, now)
+		res, st, err := reconcileMapWithPinned(local.PortForwards, state.PortForwards, remote.PortForwards, pinned.PortForwards, now)
 		if err != nil {
 			return MergeOutcome{}, err
 		}
@@ -397,7 +474,7 @@ func MergeSnapshot(
 	}
 
 	if toggles.KnownHosts {
-		res, st, err := ReconcileMap(local.KnownHosts, state.KnownHosts, remote.KnownHosts, now)
+		res, st, err := reconcileMapWithPinned(local.KnownHosts, state.KnownHosts, remote.KnownHosts, pinned.KnownHosts, now)
 		if err != nil {
 			return MergeOutcome{}, err
 		}
@@ -411,7 +488,7 @@ func MergeSnapshot(
 	}
 
 	if toggles.Settings {
-		res, st, err := ReconcileMap(local.Preferences, state.Preferences, remote.Preferences, now)
+		res, st, err := reconcileMapWithPinned(local.Preferences, state.Preferences, remote.Preferences, pinned.Preferences, now)
 		if err != nil {
 			return MergeOutcome{}, err
 		}

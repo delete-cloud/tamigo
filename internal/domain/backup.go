@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -10,22 +11,41 @@ import (
 
 // forbiddenProfileOptionKeys lists keys that must never appear in plaintext BackupProfile.Options.
 var forbiddenProfileOptionKeys = map[string]struct{}{
-	"secret_access_key": {},
-	"access_key_secret": {}, // Aliyun OSS
-	"secret_key":        {}, // Tencent COS
-	"application_key":   {}, // Backblaze B2
-	"session_token":     {}, // STS / S3
-	"security_token":    {}, // STS / OSS / COS
-	"key":               {}, // SFTP private key
-	"secret":            {},
-	"password":          {},
-	"private_key":       {},
-	"passphrase":        {},
-	"refresh_token":     {},
-	"access_token":      {},
-	"client_secret":     {},
-	"token":             {},
-	"sync_passphrase":   {},
+	"secret_access_key":                   {},
+	"aws_secret_access_key":               {},
+	"access_key_secret":                   {}, // Aliyun OSS
+	"secret_key":                          {}, // Tencent COS
+	"application_key":                     {}, // Backblaze B2
+	"session_token":                       {}, // STS / S3
+	"security_token":                      {}, // STS / OSS / COS
+	"server_side_encryption_customer_key": {}, // S3 SSE-C
+	"key":                                 {}, // SFTP private key / key path
+	"key_file":                            {},
+	"key_passphrase":                      {},
+	"secret":                              {},
+	"password":                            {},
+	"private_key":                         {},
+	"passphrase":                          {},
+	"refresh_token":                       {},
+	"access_token":                        {},
+	"bearer_token":                        {},
+	"authorization":                       {},
+	"client_secret":                       {},
+	"token":                               {},
+	"oidc_token":                          {},
+	"credential":                          {},
+	"credential_path":                     {},
+	"shared_credentials_file":             {},
+	"web_identity_token_file":             {},
+	"sync_passphrase":                     {},
+}
+
+// IsForbiddenProfileOptionKey reports whether key names a secret/credential option
+// that must never be stored in plaintext BackupProfile.Options or logged unredacted.
+func IsForbiddenProfileOptionKey(key string) bool {
+	norm := strings.ToLower(strings.TrimSpace(key))
+	_, forbidden := forbiddenProfileOptionKeys[norm]
+	return forbidden
 }
 
 // BackupProfile holds ONLY non-secret backend configuration for an OpenDAL backup target.
@@ -85,6 +105,11 @@ func (p BackupProfile) Validate() error {
 	default:
 		return fmt.Errorf("%w: backupProfile %s unsupported scheme %q", ErrValidation, p.ID, p.Scheme)
 	}
+	if ep := strings.TrimSpace(p.Endpoint); ep != "" {
+		if endpointHasUserinfo(ep) {
+			return fmt.Errorf("%w: endpoint on backupProfile %s must not embed user credentials", ErrSecretInConfig, p.ID)
+		}
+	}
 	if p.TimeoutSeconds < 0 || p.TimeoutSeconds > 600 {
 		return fmt.Errorf("%w: backupProfile %s timeoutSeconds %d out of range [0, 600]", ErrValidation, p.ID, p.TimeoutSeconds)
 	}
@@ -92,12 +117,28 @@ func (p BackupProfile) Validate() error {
 		return fmt.Errorf("%w: backupProfile %s retentionCount %d must not be negative", ErrValidation, p.ID, p.RetentionCount)
 	}
 	for k := range p.Options {
-		norm := strings.ToLower(strings.TrimSpace(k))
-		if _, forbidden := forbiddenProfileOptionKeys[norm]; forbidden {
+		if IsForbiddenProfileOptionKey(k) {
 			return fmt.Errorf("%w: option %q on backupProfile %s", ErrSecretInConfig, k, p.ID)
 		}
 	}
 	return nil
+}
+
+func endpointHasUserinfo(endpoint string) bool {
+	if strings.Contains(endpoint, "://") {
+		if u, err := url.Parse(endpoint); err == nil && u.User != nil {
+			return true
+		}
+	}
+	// Bare host:port or sftp endpoint with inline user@host / user:pass@host.
+	authority := endpoint
+	if idx := strings.Index(authority, "://"); idx >= 0 {
+		authority = authority[idx+3:]
+	}
+	if slash := strings.IndexByte(authority, '/'); slash >= 0 {
+		authority = authority[:slash]
+	}
+	return strings.Contains(authority, "@")
 }
 
 // BackupSecret holds sensitive credentials for one BackupProfile.

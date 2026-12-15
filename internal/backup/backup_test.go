@@ -281,6 +281,7 @@ func TestBuildOperatorConfigAllSchemesAndScrubbing(t *testing.T) {
 			profile: domain.BackupProfile{
 				ID: pid, Name: "Backblaze", Scheme: "b2",
 				Bucket: "tamio-b2", AccessKeyID: "004keyid",
+				Options: map[string]string{"bucket_id": "b2-bucket-id-123"},
 			},
 			secret:    domain.BackupSecret{ProfileID: pid, SecretAccessKey: "K004appkey"},
 			wantKey:   "application_key",
@@ -364,5 +365,138 @@ func TestBuildOperatorConfigAllSchemesAndScrubbing(t *testing.T) {
 	cleaned := ScrubString("auth failed for TOPSECRET99 with aaaa-bbbb-cccc-dddd", sec)
 	if cleaned != "auth failed for [REDACTED] with [REDACTED]" {
 		t.Fatalf("ScrubString = %q", cleaned)
+	}
+}
+
+func TestBuildOperatorConfigStrictBackendRulesAndSFTPTempKeyFile(t *testing.T) {
+	pid := uuid.New()
+	pemKey := "-----BEGIN OPENSSH PRIVATE KEY-----\n" +
+		"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n" +
+		"QyNTUxOQAAACBTestSecretKeyPayloadLine1234567890abcdef\n" +
+		"-----END OPENSSH PRIVATE KEY-----\n"
+
+	// 1. SFTP must reject simultaneous PrivateKey + Password.
+	_, _, err := BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "NAS", Scheme: "sftp", Host: "nas.local", Username: "ops"},
+		domain.BackupSecret{ProfileID: pid, PrivateKey: pemKey, Password: "also-password"},
+	)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("sftp both privateKey+password = %v, want ErrInvalidConfig", err)
+	}
+
+	// 2. SFTP must NOT place raw inline PEM directly in opts["key"].
+	_, opts, err := BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "NAS", Scheme: "sftp", Host: "nas.local", Username: "ops"},
+		domain.BackupSecret{ProfileID: pid, PrivateKey: pemKey},
+	)
+	if err != nil {
+		t.Fatalf("sftp inline PEM BuildOperatorConfig: %v", err)
+	}
+	if strings.Contains(opts["key"], "BEGIN OPENSSH PRIVATE KEY") || strings.Contains(opts["key"], "TestSecretKeyPayload") {
+		t.Fatalf("sftp leaked raw PEM directly into opts[key]: %q", opts["key"])
+	}
+
+	// 3. MaterializeTempKeyFile creates a 0600 file and cleanup removes it securely.
+	keyPath, cleanup, err := MaterializeTempKeyFile(pemKey)
+	if err != nil {
+		t.Fatalf("MaterializeTempKeyFile: %v", err)
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat materialized key file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("temp key file perm = %o, want 0600", perm)
+	}
+	gotKeyBytes, err := os.ReadFile(keyPath)
+	if err != nil || string(gotKeyBytes) != pemKey {
+		t.Fatalf("materialized key content mismatch: err=%v", err)
+	}
+	cleanup()
+	cleanup() // idempotent
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("cleanup did not remove temp key file: %v", err)
+	}
+
+	// 4. WrapStoreCleanup invokes cleanup on Close().
+	cleanedUp := false
+	wrapped := WrapStoreCleanup(NewMemStore(), func() { cleanedUp = true })
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped.Close: %v", err)
+	}
+	if !cleanedUp {
+		t.Fatal("WrapStoreCleanup did not invoke cleanup on Close()")
+	}
+
+	// 5. ScrubString / ScrubError must scrub PEM blocks AND individual PEM lines.
+	errMsg := "open failed: " + pemKey + " tail=QyNTUxOQAAACBTestSecretKeyPayloadLine1234567890abcdef"
+	scrubbed := ScrubString(errMsg, domain.BackupSecret{ProfileID: pid, PrivateKey: pemKey})
+	if strings.Contains(scrubbed, "BEGIN OPENSSH") || strings.Contains(scrubbed, "TestSecretKeyPayload") {
+		t.Fatalf("ScrubString leaked PEM material: %q", scrubbed)
+	}
+
+	// 6. B2 requires bucket_id option.
+	_, _, err = BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "B2", Scheme: "b2", Bucket: "bkt", AccessKeyID: "kid"},
+		domain.BackupSecret{ProfileID: pid, SecretAccessKey: "ksec"},
+	)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("b2 without bucket_id = %v, want ErrInvalidConfig", err)
+	}
+
+	// 7. GDrive requires client_id + client_secret + refresh_token.
+	_, _, err = BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "GD", Scheme: "gdrive"},
+		domain.BackupSecret{ProfileID: pid, RefreshToken: "rt"},
+	)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("gdrive missing client_id/client_secret = %v, want ErrInvalidConfig", err)
+	}
+
+	// 8. OneDrive requires client_id + refresh_token.
+	_, _, err = BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "OD", Scheme: "onedrive"},
+		domain.BackupSecret{ProfileID: pid, RefreshToken: "rt"},
+	)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("onedrive missing client_id = %v, want ErrInvalidConfig", err)
+	}
+
+	// 9. Custom S3 endpoint defaults region to "auto" when unset.
+	_, s3Opts, err := BuildOperatorConfig(
+		domain.BackupProfile{
+			ID: pid, Name: "MinIO", Scheme: "s3", Bucket: "bkt",
+			Endpoint: "https://minio.local:9000", AccessKeyID: "ak",
+		},
+		domain.BackupSecret{ProfileID: pid, SecretAccessKey: "sk"},
+	)
+	if err != nil {
+		t.Fatalf("s3 custom endpoint without region: %v", err)
+	}
+	if s3Opts["region"] != "auto" {
+		t.Fatalf("s3 custom endpoint default region = %q, want auto", s3Opts["region"])
+	}
+
+	// 10. Unbound secret (ProfileID == uuid.Nil) carrying credentials must fail-fast.
+	_, _, err = BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "S3", Scheme: "s3", Bucket: "bkt", AccessKeyID: "ak"},
+		domain.BackupSecret{SecretAccessKey: "sk"},
+	)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unbound secret with credentials = %v, want ErrInvalidConfig", err)
+	}
+
+	// 11. ScrubOptions redacts unified forbidden keys (e.g. server_side_encryption_customer_key, sync_passphrase).
+	redacted := ScrubOptions(map[string]string{
+		"bucket":                              "bkt",
+		"server_side_encryption_customer_key": "raw-aes-key",
+		"sync_passphrase":                     "secret-pass",
+		"bearer_token":                        "tok-123",
+	})
+	if redacted["bucket"] != "bkt" ||
+		redacted["server_side_encryption_customer_key"] != "[REDACTED]" ||
+		redacted["sync_passphrase"] != "[REDACTED]" ||
+		redacted["bearer_token"] != "[REDACTED]" {
+		t.Fatalf("ScrubOptions failed unified redaction: %+v", redacted)
 	}
 }
