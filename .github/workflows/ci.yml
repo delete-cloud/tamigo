@@ -60,10 +60,7 @@ jobs:
 
   build-desktop:
     name: Desktop Build (${{ matrix.name }})
-    # Security: only route trusted upstream pushes (delete-cloud/tamio-mygo) to
-    # the self-hosted kinadeAir macOS runner; pull_request events (including
-    # external forks) always stay on ephemeral GitHub-hosted macos-latest.
-    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
