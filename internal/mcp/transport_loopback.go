@@ -36,11 +36,12 @@ type LoopbackEndpoint struct {
 
 // LoopbackTransport listens on 127.0.0.1 with a per-session random bearer token stored in a 0600 file.
 type LoopbackTransport struct {
-	server       *Server
-	endpointPath string
-	address      string
-	token        string
-	listener     net.Listener
+	server         *Server
+	endpointPath   string
+	address        string
+	token          string
+	listener       net.Listener
+	maxConnections int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -49,6 +50,16 @@ type LoopbackTransport struct {
 	running bool
 	conns   map[net.Conn]struct{}
 	wg      sync.WaitGroup
+}
+
+func (t *LoopbackTransport) maxConns() int {
+	if t.maxConnections > 0 {
+		return t.maxConnections
+	}
+	if t.server != nil && t.server.maxConnections > 0 {
+		return t.server.maxConnections
+	}
+	return MaxConnections
 }
 
 // StartLoopbackTransport starts a localhost TCP MCP server and writes endpointPath (0600).
@@ -87,15 +98,16 @@ func StartLoopbackTransport(server *Server, endpointPath string) (*LoopbackTrans
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &LoopbackTransport{
-		server:       server,
-		endpointPath: endpointPath,
-		address:      ep.Address,
-		token:        token,
-		listener:     ln,
-		ctx:          ctx,
-		cancel:       cancel,
-		running:      true,
-		conns:        make(map[net.Conn]struct{}),
+		server:         server,
+		endpointPath:   endpointPath,
+		address:        ep.Address,
+		token:          token,
+		listener:       ln,
+		maxConnections: server.maxConnections,
+		ctx:            ctx,
+		cancel:         cancel,
+		running:        true,
+		conns:          make(map[net.Conn]struct{}),
 	}
 
 	t.wg.Add(1)
@@ -174,6 +186,11 @@ func (t *LoopbackTransport) acceptLoop() {
 			t.mu.Unlock()
 			_ = conn.Close()
 			return
+		}
+		if len(t.conns) >= t.maxConns() {
+			t.mu.Unlock()
+			_ = conn.Close()
+			continue
 		}
 		t.conns[conn] = struct{}{}
 		t.mu.Unlock()

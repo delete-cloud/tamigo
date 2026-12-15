@@ -137,6 +137,16 @@ func (t *activeTunnel) closeAllConns() {
 	}
 }
 
+func (t *activeTunnel) cancelAndAbortTransport() {
+	t.cancel()
+	t.mu.Lock()
+	sshClient := t.sshClient
+	t.mu.Unlock()
+	if sshClient != nil {
+		_ = sshClient.Close()
+	}
+}
+
 func validateBindHost(raw string) (string, error) {
 	host := strings.TrimSpace(raw)
 	if host == "" {
@@ -226,8 +236,13 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 	cleanupReservation := func(startErr error) error {
 		cancel()
 		tun.mu.Lock()
-		tun.state = StateError
-		tun.lastErr = startErr.Error()
+		if tunCtx.Err() != nil {
+			tun.state = StateStopped
+			tun.lastErr = ""
+		} else {
+			tun.state = StateError
+			tun.lastErr = startErr.Error()
+		}
 		tun.mu.Unlock()
 		snap := tun.snapshot()
 		m.mu.Lock()
@@ -242,6 +257,9 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 	if err != nil {
 		return cleanupReservation(fmt.Errorf("tunnel: dial ssh for forward %s: %w", pf.ID, err))
 	}
+	tun.mu.Lock()
+	tun.sshClient = sshClient
+	tun.mu.Unlock()
 	if err := tunCtx.Err(); err != nil {
 		_ = sshClient.Close()
 		return cleanupReservation(err)
@@ -249,32 +267,47 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 
 	bindAddr := net.JoinHostPort(bindHost, strconv.Itoa(pf.BindPort))
 
+	listenDone := make(chan struct{})
+	go func() {
+		select {
+		case <-tunCtx.Done():
+			_ = sshClient.Close()
+		case <-listenDone:
+		}
+	}()
+
 	var listener net.Listener
 	switch pf.ForwardOrientation {
 	case domain.ForwardLocal:
 		listener, err = net.Listen("tcp", bindAddr)
 		if err != nil {
+			close(listenDone)
 			_ = sshClient.Close()
 			return cleanupReservation(fmt.Errorf("tunnel: listen local %s: %w", bindAddr, err))
 		}
 	case domain.ForwardRemote:
 		listener, err = sshClient.RawClient().Listen("tcp", bindAddr)
 		if err != nil {
+			close(listenDone)
 			_ = sshClient.Close()
+			if tunCtx.Err() != nil {
+				return cleanupReservation(tunCtx.Err())
+			}
 			return cleanupReservation(fmt.Errorf("tunnel: listen remote %s: %w", bindAddr, err))
 		}
 	default:
+		close(listenDone)
 		_ = sshClient.Close()
 		return cleanupReservation(fmt.Errorf("tunnel: unsupported orientation %q", pf.ForwardOrientation))
 	}
+	close(listenDone)
 	if err := tunCtx.Err(); err != nil {
-		_ = listener.Close()
 		_ = sshClient.Close()
+		_ = listener.Close()
 		return cleanupReservation(err)
 	}
 
 	tun.mu.Lock()
-	tun.sshClient = sshClient
 	tun.listener = listener
 	tun.listenAddr = listener.Addr().String()
 	tun.startedAt = time.Now().UTC()
@@ -292,13 +325,21 @@ func (m *Manager) serve(ctx context.Context, tun *activeTunnel) {
 	shutdownTransport := func() {
 		tun.stopOnce.Do(func() {
 			tun.mu.Lock()
-			if tun.state == StateActive {
+			if tun.state == StateActive || tun.state == StateStarting {
 				tun.state = StateStopping
 			}
+			sshClient := tun.sshClient
+			listener := tun.listener
 			tun.mu.Unlock()
-			_ = tun.listener.Close()
+			// Close the SSH transport FIRST before listener.Close() and connWG.Wait() so a
+			// hung remote-forward cancel-tcpip-forward request or stalled dial cannot deadlock Stop().
+			if sshClient != nil {
+				_ = sshClient.Close()
+			}
+			if listener != nil {
+				_ = listener.Close()
+			}
 			tun.closeAllConns()
-			_ = tun.sshClient.Close()
 		})
 	}
 
@@ -409,7 +450,7 @@ func pipeBidirectional(a, b net.Conn, bytesAtoB, bytesBtoA *atomic.Int64) {
 	wg.Wait()
 }
 
-// Stop terminates an active port forward and waits until all resources are released.
+// Stop terminates an active or starting port forward and waits until all resources are released.
 func (m *Manager) Stop(id uuid.UUID) error {
 	m.mu.Lock()
 	tun, ok := m.tunnels[id]
@@ -417,12 +458,12 @@ func (m *Manager) Stop(id uuid.UUID) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrNotRunning, id)
 	}
-	tun.cancel()
+	tun.cancelAndAbortTransport()
 	<-tun.doneCh
 	return nil
 }
 
-// StopAll terminates all active port forwards and waits for clean shutdown.
+// StopAll terminates all active and starting port forwards and waits for clean shutdown.
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	active := make([]*activeTunnel, 0, len(m.tunnels))
@@ -432,7 +473,7 @@ func (m *Manager) StopAll() {
 	m.mu.Unlock()
 
 	for _, tun := range active {
-		tun.cancel()
+		tun.cancelAndAbortTransport()
 	}
 	for _, tun := range active {
 		<-tun.doneCh

@@ -51,9 +51,10 @@ func DefaultEndpointPath() (string, error) {
 
 // Transport serves Tamigo's MCP Server over a mode-0600 Unix domain socket with peer UID verification.
 type Transport struct {
-	server     *Server
-	socketPath string
-	listener   *net.UnixListener
+	server         *Server
+	socketPath     string
+	listener       *net.UnixListener
+	maxConnections int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -62,6 +63,16 @@ type Transport struct {
 	running bool
 	conns   map[*net.UnixConn]struct{}
 	wg      sync.WaitGroup
+}
+
+func (t *Transport) maxConns() int {
+	if t.maxConnections > 0 {
+		return t.maxConnections
+	}
+	if t.server != nil && t.server.maxConnections > 0 {
+		return t.server.maxConnections
+	}
+	return MaxConnections
 }
 
 // StartTransport binds a Unix domain socket at socketPath (0600 perms) and starts serving MCP requests.
@@ -113,13 +124,14 @@ func StartTransport(server *Server, socketPath string) (*Transport, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Transport{
-		server:     server,
-		socketPath: socketPath,
-		listener:   ln,
-		ctx:        ctx,
-		cancel:     cancel,
-		running:    true,
-		conns:      make(map[*net.UnixConn]struct{}),
+		server:         server,
+		socketPath:     socketPath,
+		listener:       ln,
+		maxConnections: server.maxConnections,
+		ctx:            ctx,
+		cancel:         cancel,
+		running:        true,
+		conns:          make(map[*net.UnixConn]struct{}),
 	}
 	t.wg.Add(1)
 	go t.acceptLoop()
@@ -197,6 +209,11 @@ func (t *Transport) acceptLoop() {
 			t.mu.Unlock()
 			_ = conn.Close()
 			return
+		}
+		if len(t.conns) >= t.maxConns() {
+			t.mu.Unlock()
+			_ = conn.Close()
+			continue
 		}
 		t.conns[conn] = struct{}{}
 		t.mu.Unlock()

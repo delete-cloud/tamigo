@@ -1,10 +1,12 @@
 package sftp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"path"
 	"sort"
 	"strings"
@@ -67,13 +69,49 @@ func NewClient(sshClient *tssh.Client) (*Client, error) {
 // sshClient so that Client.Close() closes both the SFTP subsystem and sshClient.
 // If opening the SFTP subsystem fails, sshClient is closed before returning the error.
 func NewClientOwned(sshClient *tssh.Client) (*Client, error) {
+	return NewClientOwnedContext(context.Background(), sshClient)
+}
+
+// NewClientOwnedContext opens an SFTP subsystem over sshClient with context cancellation
+// and takes ownership of sshClient. If ctx is cancelled while opening the subsystem
+// (session open, subsystem request, or SFTP init/version handshake), sshClient is closed
+// immediately to unblock initialization and a wrapped context error is returned.
+func NewClientOwnedContext(ctx context.Context, sshClient *tssh.Client) (*Client, error) {
 	if sshClient == nil || sshClient.RawClient() == nil {
 		return nil, fmt.Errorf("sftp: ssh client must not be nil")
 	}
-	sc, err := pkgsftp.NewClient(sshClient.RawClient())
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		_ = sshClient.Close()
 		return nil, fmt.Errorf("sftp: open subsystem: %w", err)
+	}
+
+	initDone := make(chan struct{})
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = sshClient.Close()
+			case <-initDone:
+			}
+		}()
+	}
+
+	sc, err := pkgsftp.NewClient(sshClient.RawClient())
+	close(initDone)
+	if err != nil {
+		_ = sshClient.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("sftp: open subsystem: %w", ctxErr)
+		}
+		return nil, fmt.Errorf("sftp: open subsystem: %w", err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = sshClient.Close()
+		_ = sc.Close()
+		return nil, fmt.Errorf("sftp: open subsystem: %w", ctxErr)
 	}
 	return &Client{raw: sc, ownedCloser: sshClient}, nil
 }
@@ -95,22 +133,26 @@ func (c *Client) Raw() *pkgsftp.Client {
 	return c.raw
 }
 
-// Close closes the SFTP subsystem channel and, if constructed via NewClientOwned,
-// the underlying SSH connection. Safe to call multiple times.
+// Close closes the underlying owned SSH connection (if constructed via NewClientOwned /
+// NewClientOwnedContext) and the SFTP subsystem channel. Closing the owned SSH transport
+// first immediately unblocks pkg/sftp's receiver loop on dead or hung connections.
+// Safe to call multiple times.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
 	c.closeOnce.Do(func() {
 		var errs []error
-		if c.raw != nil {
-			if err := c.raw.Close(); err != nil && !errors.Is(err, io.EOF) {
+		if c.ownedCloser != nil {
+			if err := c.ownedCloser.Close(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}
-		if c.ownedCloser != nil {
-			if err := c.ownedCloser.Close(); err != nil {
-				errs = append(errs, err)
+		if c.raw != nil {
+			if err := c.raw.Close(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				if c.ownedCloser == nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 		c.closeErr = errors.Join(errs...)

@@ -431,3 +431,68 @@ func TestM2AcceptLoopRetriesTransientErrors(t *testing.T) {
 		t.Fatalf("Close hung while acceptLoop was in backoff")
 	}
 }
+
+func TestH11LoopbackMaxConnectionsCapEnforced(t *testing.T) {
+	h := newTestHarness(t)
+	epPath := filepath.Join(t.TempDir(), "cap.endpoint")
+	tr, err := StartLoopbackTransport(h.server, epPath)
+	if err != nil {
+		t.Fatalf("StartLoopbackTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// Open 64 idle authenticated connections (filling the cap).
+	const capLimit = 64
+	conns := make([]net.Conn, 0, capLimit)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < capLimit; i++ {
+		c, err := DialLoopbackEndpoint(context.Background(), epPath)
+		if err != nil {
+			t.Fatalf("Dial #%d failed before reaching cap %d: %v", i, capLimit, err)
+		}
+		conns = append(conns, c)
+	}
+
+	// The 65th connection MUST be rejected/closed immediately because the cap is full.
+	extra, err := DialLoopbackEndpoint(context.Background(), epPath)
+	if err == nil {
+		// Even if TCP accept raced before auth, sending ping MUST fail (closed connection).
+		_ = extra.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = io.WriteString(extra, `{"jsonrpc":"2.0","id":999,"method":"ping"}`+"\n")
+		line, rerr := bufio.NewReader(extra).ReadString('\n')
+		_ = extra.Close()
+		if rerr == nil && strings.Contains(line, `"id":999`) {
+			t.Fatalf("65th connection succeeded despite max connection cap %d: %s", capLimit, line)
+		}
+	}
+
+	// Closing one idle connection MUST free a slot so a new connection succeeds!
+	_ = conns[0].Close()
+	conns = conns[1:]
+
+	var recovered net.Conn
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, derr := DialLoopbackEndpoint(context.Background(), epPath)
+		if derr == nil {
+			recovered = c
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if recovered == nil {
+		t.Fatal("failed to connect after freeing a slot below max connection cap")
+	}
+	defer recovered.Close()
+
+	_ = recovered.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(recovered, `{"jsonrpc":"2.0","id":1000,"method":"ping"}`+"\n")
+	line, err := bufio.NewReader(recovered).ReadString('\n')
+	if err != nil || !strings.Contains(line, `"id":1000`) {
+		t.Fatalf("recovered connection ping failed: line=%q err=%v", line, err)
+	}
+}
