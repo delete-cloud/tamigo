@@ -915,9 +915,30 @@ func downloadFile(ctx context.Context, srcClient *Client, remotePath, localPath 
 	return nil
 }
 
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // execRelay streams files directly from source SFTP to destination SFTP without
 // buffering whole files to local disk.
 func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, tracker *progressTracker) error {
+	isSameServer := sameMachine(*req.From, *req.To)
+	if isSameServer {
+		// Reject any source containing a ".." traversal segment before Lstat or
+		// path.Clean so lexical cleaning can never disagree with server symlink
+		// resolution during same-server preflight conflict checks.
+		for _, src := range req.Sources {
+			if hasDotDotSegment(src) {
+				return fmt.Errorf("%w: same-server relay source %q must not contain '..' segment", ErrInvalidPath, src)
+			}
+		}
+	}
+
 	srcClient, err := q.opener(ctx, *req.From)
 	if err != nil {
 		return fmt.Errorf("sftp: open relay source: %w", err)
@@ -940,7 +961,6 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		return err
 	}
 
-	isSameServer := sameMachine(*req.From, *req.To)
 	var destCanon string
 	if isSameServer {
 		destCanon, err = canonicalRemotePath(dstClient, req.Destination)

@@ -981,3 +981,69 @@ func TestVaultStorePreservesEmptyGhosttyConfigBytesAcrossFlush(t *testing.T) {
 		t.Fatalf("persisted PreferenceItem.Value.Data = %#v, want non-nil []byte{}", gotItems2)
 	}
 }
+
+func TestVaultStoreDirectFlushFailureRearmsBackoffRetry(t *testing.T) {
+	parent := t.TempDir()
+	dataDir := filepath.Join(parent, "vault-data")
+	movedDir := filepath.Join(parent, "vault-data-away")
+	ks := store.NewMemoryKeyStore()
+
+	// Use a 40ms debounce so we invoke Flush() directly well before the timer fires.
+	vs, err := store.OpenVault(dataDir, ks, store.WithDebounce(40*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vs.Close()
+
+	m := domain.Machine{ID: uuid.New(), RemoteAddress: "10.0.0.77", RemotePort: "22", Name: "DirectFlushRetry"}
+	if err := vs.UpsertMachine(m); err != nil {
+		t.Fatalf("UpsertMachine: %v", err)
+	}
+
+	// Simulate transient disk outage by moving dataDir out of the way before direct Flush().
+	if err := os.Rename(dataDir, movedDir); err != nil {
+		t.Fatalf("rename dataDir away: %v", err)
+	}
+	restored := false
+	defer func() {
+		if !restored {
+			_ = os.Rename(movedDir, dataDir)
+		}
+	}()
+
+	if err := vs.Flush(); err == nil {
+		t.Fatal("expected direct Flush() to fail while dataDir is unavailable")
+	}
+	if vs.LastAsyncFlushError() == nil {
+		t.Fatal("expected failed direct Flush() to record LastAsyncFlushError")
+	}
+
+	// Restore dataDir WITHOUT issuing any further mutation.
+	// Flush() MUST have re-armed the backoff retry timer so vault.enc is persisted automatically.
+	if err := os.Rename(movedDir, dataDir); err != nil {
+		t.Fatalf("restore dataDir: %v", err)
+	}
+	restored = true
+
+	vaultPath := filepath.Join(dataDir, store.VaultFileName)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(vaultPath); err == nil && vs.LastAsyncFlushError() == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(vaultPath); err != nil {
+		t.Fatalf("re-armed backoff retry after direct Flush() failure never wrote vault.enc: %v (lastErr=%v)", err, vs.LastAsyncFlushError())
+	}
+
+	vs2, err := store.OpenVault(dataDir, ks)
+	if err != nil {
+		t.Fatalf("reopen VaultStore: %v", err)
+	}
+	defer vs2.Close()
+	got, err := vs2.Machine(m.ID)
+	if err != nil || got.Name != "DirectFlushRetry" {
+		t.Fatalf("reopened machine = (%+v, %v), want DirectFlushRetry", got, err)
+	}
+}

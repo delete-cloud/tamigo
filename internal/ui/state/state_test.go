@@ -1738,3 +1738,244 @@ func TestH5TriggerSyncScrubsSecretBearingGCErr(t *testing.T) {
 		t.Fatalf("expected res.GCErr to contain [REDACTED], got %q", msg)
 	}
 }
+
+func TestC2aTriggerSyncFlushFailureReturnsScrubbedErrorAndRearmsRetry(t *testing.T) {
+	parent := t.TempDir()
+	dataDir := filepath.Join(parent, "vault-data")
+	movedDir := filepath.Join(parent, "vault-data-away")
+	ks := store.NewMemoryKeyStore()
+
+	v, err := store.OpenVault(dataDir, ks, store.WithDebounce(40*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	sharedMem := backup.NewMemStore()
+	var (
+		st          *AppState
+		machineID   = uuid.New()
+		headWrites  atomic.Int32
+		faultInject sync.Once
+		movedAway   atomic.Bool
+	)
+	defer func() {
+		if movedAway.CompareAndSwap(true, false) {
+			_ = os.Rename(movedDir, dataDir)
+		}
+	}()
+
+	openHooked := func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return &hookObjectStore{
+			ObjectStore: nonClosingStore{sharedMem},
+			onWrite: func(objectPath string) {
+				if !strings.Contains(objectPath, "heads/") {
+					return
+				}
+				headWrites.Add(1)
+				faultInject.Do(func() {
+					// 1. Trigger a concurrent local edit so ApplySyncBatchCAS fails with generation mismatch.
+					if m, ok := st.MachineByID(machineID); ok {
+						m.Name = "concurrent-edit-during-flush-fault"
+						_ = st.SaveMachine(m)
+					}
+					// 2. Move dataDir away so the immediate s.vault.Flush() after SetPendingPublishedSyncState fails!
+					if err := os.Rename(dataDir, movedDir); err == nil {
+						movedAway.Store(true)
+					}
+				})
+			},
+		}, nil
+	}
+
+	st, err = NewAppState(Options{
+		Vault:           v,
+		OpenStore:       openHooked,
+		Debounce:        25 * time.Millisecond,
+		ApprovalTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		_ = v.Close()
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	prof := domain.BackupProfile{
+		ID:          uuid.New(),
+		Name:        "S3-C2a",
+		Scheme:      "s3",
+		Bucket:      "b-c2a",
+		Endpoint:    "https://s3.example.com",
+		Region:      "auto",
+		AccessKeyID: "ak",
+	}
+	const secretKey = "C2A-SECRET-KEY-SHOULD-BE-SCRUBBED"
+	const pass = "sync-c2a-flush-fault-passphrase-123"
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: secretKey}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	if err := st.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+	if err := st.SaveMachine(domain.Machine{
+		ID: machineID, Name: "c2a-initial", RemoteAddress: "10.0.2.10", RemotePort: "22",
+	}); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+	if err := v.Flush(); err != nil {
+		t.Fatalf("initial Flush: %v", err)
+	}
+
+	// TriggerSync must FAIL immediately on attempt 1 when s.vault.Flush() fails after CAS mismatch
+	// instead of discarding the Flush error and retrying!
+	_, syncErr := st.TriggerSync(context.Background())
+	if syncErr == nil {
+		t.Fatal("expected TriggerSync to return an error when s.vault.Flush() fails after SetPendingPublishedSyncState")
+	}
+	if got := headWrites.Load(); got != 1 {
+		t.Fatalf("expected TriggerSync to stop after 1st failed Flush (want 1 head write, got %d)", got)
+	}
+	if !strings.Contains(syncErr.Error(), "write vault") {
+		t.Fatalf("expected TriggerSync error to wrap vault write/flush failure, got %q", syncErr.Error())
+	}
+	if strings.Contains(syncErr.Error(), secretKey) || strings.Contains(syncErr.Error(), pass) {
+		t.Fatalf("TriggerSync flush error leaked secret/passphrase: %q", syncErr.Error())
+	}
+	if st.SyncStatus.Peek().Status != domain.BackupStatusFailed {
+		t.Fatalf("SyncStatus = %s, want BackupStatusFailed", st.SyncStatus.Peek().Status)
+	}
+	if v.LastAsyncFlushError() == nil {
+		t.Fatal("expected VaultStore.LastAsyncFlushError() to be set after failed Flush()")
+	}
+
+	// Restore dataDir WITHOUT issuing any further mutation.
+	// The re-armed VaultStore backoff retry timer MUST flush pending published stamps to vault.enc!
+	if movedAway.CompareAndSwap(true, false) {
+		if err := os.Rename(movedDir, dataDir); err != nil {
+			t.Fatalf("restore dataDir: %v", err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if v.LastAsyncFlushError() == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := v.LastAsyncFlushError(); err != nil {
+		t.Fatalf("VaultStore retry timer did not flush pending published state after dataDir restored: lastErr=%v", err)
+	}
+
+	// Reopen a fresh VaultStore directly from disk without closing v first to prove disk already has the pending stamps.
+	vReopen, err := store.OpenVault(dataDir, ks)
+	if err != nil {
+		t.Fatalf("reopen VaultStore: %v", err)
+	}
+	defer vReopen.Close()
+	scopeKey := pendingPublishedScopeKey(prof)
+	if pending, ok := vReopen.PendingPublishedSyncState(scopeKey); !ok || len(pending.Machines) == 0 {
+		t.Fatalf("expected pending published stamps persisted on disk by re-armed retry timer, got ok=%v pending=%+v", ok, pending)
+	}
+}
+
+func TestC2bPendingPublishedScopeIsolatesSFTPUsernameAndOptions(t *testing.T) {
+	profID := uuid.New()
+	aliceProf := domain.BackupProfile{
+		ID:       profID,
+		Name:     "Team SFTP",
+		Scheme:   "sftp",
+		Host:     "sftp.example.com",
+		Port:     22,
+		Root:     "tamio-sync",
+		Username: "alice",
+		Options:  map[string]string{"known_hosts_strategy": "accept", "extra_ns": "ns-a"},
+	}
+	bobProf := aliceProf
+	bobProf.Username = "bob"
+
+	keyAlice := pendingPublishedScopeKey(aliceProf)
+	keyBob := pendingPublishedScopeKey(bobProf)
+	if keyAlice == keyBob {
+		t.Fatalf("expected distinct scope keys when SFTP Username changes on same profile ID: both=%q", keyAlice)
+	}
+	if !strings.HasPrefix(keyAlice, profID.String()+"|") || !strings.HasPrefix(keyBob, profID.String()+"|") {
+		t.Fatalf("scope keys must keep profile ID prefix for DeleteBackupProfile cleanup: alice=%q bob=%q", keyAlice, keyBob)
+	}
+
+	// Changing Region or non-secret Options must also produce distinct scope keys;
+	// non-target metadata (Name/AutoSync/RetentionCount) must keep the same scope key.
+	diffOpt := aliceProf
+	diffOpt.Options = map[string]string{"known_hosts_strategy": "accept", "extra_ns": "ns-b"}
+	if pendingPublishedScopeKey(diffOpt) == keyAlice {
+		t.Fatal("expected distinct scope key when non-secret Options change")
+	}
+	diffRegion := aliceProf
+	diffRegion.Region = "eu-central-1"
+	if pendingPublishedScopeKey(diffRegion) == keyAlice {
+		t.Fatal("expected distinct scope key when Region changes")
+	}
+	metaOnly := aliceProf
+	metaOnly.Name = "Renamed SFTP"
+	metaOnly.AutoSync = true
+	metaOnly.RetentionCount = 25
+	metaOnly.Options = map[string]string{"extra_ns": "ns-a", "known_hosts_strategy": "accept"}
+	if got := pendingPublishedScopeKey(metaOnly); got != keyAlice {
+		t.Fatalf("metadata-only/option-order change altered scope key:\ngot:  %q\nwant: %q", got, keyAlice)
+	}
+
+	// End-to-end isolation: switching SFTP Username on the same profile ID MUST NOT reuse
+	// or clear Alice's pending published stamps when syncing Bob's repository.
+	memAlice := backup.NewMemStore()
+	memBob := backup.NewMemStore()
+	st := newTestAppState(t, func(p domain.BackupProfile, _ domain.BackupSecret) (backup.ObjectStore, error) {
+		if p.Username == "alice" {
+			return nonClosingStore{memAlice}, nil
+		}
+		return nonClosingStore{memBob}, nil
+	})
+
+	aliceSec := domain.BackupSecret{ProfileID: profID, Password: "alice-password"}
+	if err := st.SaveBackupProfile(aliceProf, aliceSec); err != nil {
+		t.Fatalf("SaveBackupProfile(alice): %v", err)
+	}
+	if err := st.SetSyncPassphrase("sync-c2b-sftp-scope-pass-123"); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	// Seed pending published stamps scoped to Alice's SFTP account.
+	aliceStampDigest := "alice-published-digest"
+	alicePending := domain.NewSyncState()
+	alicePending.Machines[uuid.NewString()] = domain.SyncStamp{
+		Digest:   &aliceStampDigest,
+		Modified: time.Now().UTC(),
+	}
+	if err := st.vault.SetPendingPublishedSyncState(keyAlice, alicePending); err != nil {
+		t.Fatalf("SetPendingPublishedSyncState(alice): %v", err)
+	}
+
+	// Switch the SAME profile ID to Bob's SFTP username.
+	bobSec := domain.BackupSecret{ProfileID: profID, Password: "bob-password"}
+	if err := st.SaveBackupProfile(bobProf, bobSec); err != nil {
+		t.Fatalf("SaveBackupProfile(bob): %v", err)
+	}
+
+	// Bob MUST NOT see Alice's pending published stamps!
+	if gotBobPending := st.pendingPublishedState(keyBob); gotBobPending != nil {
+		t.Fatalf("switching SFTP Username to bob leaked alice's pending stamps: %+v", gotBobPending)
+	}
+	// Syncing Bob must succeed against Bob's repository and leave Alice's pending scope isolated.
+	if _, err := st.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync(bob): %v", err)
+	}
+	if _, stillAlice := st.vault.PendingPublishedSyncState(keyAlice); !stillAlice {
+		t.Fatal("syncing bob unexpectedly cleared alice's isolated pending published scope")
+	}
+
+	// Deleting the profile ID cleans up all pending scopes belonging to that profile ID.
+	if err := st.DeleteBackupProfile(profID); err != nil {
+		t.Fatalf("DeleteBackupProfile: %v", err)
+	}
+	if _, stillAlice := st.vault.PendingPublishedSyncState(keyAlice); stillAlice {
+		t.Fatal("DeleteBackupProfile did not purge pending published scope with matching profile ID prefix")
+	}
+}

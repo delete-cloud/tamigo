@@ -2,8 +2,10 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -421,7 +423,15 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		// Flush pending published stamps to disk immediately on CAS failure so an
 		// abrupt exit or crash never drops them before the 1.5s debounce timer fires.
 		if priorPublished != nil {
-			_ = s.vault.Flush()
+			if flushErr := s.vault.Flush(); flushErr != nil {
+				scrubbed := scrubSyncError(
+					fmt.Errorf("persist pending published sync state after CAS failure (%w): %w", applyErr, flushErr),
+					secret,
+					passphrase,
+				)
+				s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, scrubbed.Error(), "", nil)
+				return syncengine.SyncResult{}, scrubbed
+			}
 		}
 		if errors.Is(applyErr, store.ErrVaultGenerationMismatch) && attempt+1 < maxSyncCASAttempts {
 			continue
@@ -435,15 +445,69 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 }
 
 func pendingPublishedScopeKey(p domain.BackupProfile) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s",
-		p.ID.String(),
-		strings.ToLower(strings.TrimSpace(p.Scheme)),
-		strings.TrimSpace(p.Endpoint),
-		strings.TrimSpace(p.Bucket),
-		strings.TrimSpace(p.Host),
-		p.Port,
-		strings.TrimSpace(p.Root),
-	)
+	type scopeOption struct {
+		K string `json:"k"`
+		V string `json:"v"`
+	}
+	var opts []scopeOption
+	if len(p.Options) > 0 {
+		opts = make([]scopeOption, 0, len(p.Options))
+		for k, v := range p.Options {
+			if domain.IsForbiddenProfileOptionKey(k) {
+				continue
+			}
+			opts = append(opts, scopeOption{
+				K: strings.TrimSpace(k),
+				V: v,
+			})
+		}
+		sort.Slice(opts, func(i, j int) bool {
+			if opts[i].K != opts[j].K {
+				return opts[i].K < opts[j].K
+			}
+			return opts[i].V < opts[j].V
+		})
+	}
+	payload := struct {
+		Scheme      string        `json:"scheme"`
+		Endpoint    string        `json:"endpoint,omitempty"`
+		Bucket      string        `json:"bucket,omitempty"`
+		Region      string        `json:"region,omitempty"`
+		Host        string        `json:"host,omitempty"`
+		Port        int           `json:"port,omitempty"`
+		Root        string        `json:"root,omitempty"`
+		Username    string        `json:"username,omitempty"`
+		AccessKeyID string        `json:"accessKeyId,omitempty"`
+		ClientID    string        `json:"clientId,omitempty"`
+		Options     []scopeOption `json:"options,omitempty"`
+	}{
+		Scheme:      strings.ToLower(strings.TrimSpace(p.Scheme)),
+		Endpoint:    strings.TrimSpace(p.Endpoint),
+		Bucket:      strings.TrimSpace(p.Bucket),
+		Region:      strings.TrimSpace(p.Region),
+		Host:        strings.TrimSpace(p.Host),
+		Port:        p.Port,
+		Root:        strings.TrimSpace(p.Root),
+		Username:    strings.TrimSpace(p.Username),
+		AccessKeyID: strings.TrimSpace(p.AccessKeyID),
+		ClientID:    strings.TrimSpace(p.ClientID),
+		Options:     opts,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%s|%s",
+			p.ID.String(),
+			payload.Scheme,
+			payload.Endpoint,
+			payload.Bucket,
+			payload.Region,
+			payload.Host,
+			payload.Port,
+			payload.Root,
+			payload.Username,
+		)
+	}
+	return p.ID.String() + "|" + string(raw)
 }
 
 func (s *AppState) pendingPublishedState(scopeKey string) *domain.SyncState {

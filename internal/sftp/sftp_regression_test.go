@@ -1051,3 +1051,126 @@ func TestH9NewClientOwnedContextJoinsWatcherBeforeReturn(t *testing.T) {
 		_ = sc.Close()
 	}
 }
+
+func TestC3SameServerRelayRejectsDotDotSourceBeforeLstatOrRemove(t *testing.T) {
+	for _, tc := range []struct {
+		p    string
+		want bool
+	}{
+		{p: "/link/../secret", want: true},
+		{p: "../secret", want: true},
+		{p: "/a/b/..", want: true},
+		{p: "..", want: true},
+		{p: `a\..\b`, want: true},
+		{p: "/a/..hidden/file", want: false},
+		{p: "/a/foo../bar", want: false},
+		{p: "/a/b/c.txt", want: false},
+	} {
+		if got := hasDotDotSegment(tc.p); got != tc.want {
+			t.Fatalf("hasDotDotSegment(%q) = %v, want %v", tc.p, got, tc.want)
+		}
+	}
+
+	srv := startTestSFTPServer(t, "c3-dotdot-src")
+
+	otherDir := filepath.Join(srv.rootDir, "other")
+	dataDir := filepath.Join(srv.rootDir, "data")
+	dataSubDir := filepath.Join(dataDir, "sub")
+	subDir := filepath.Join(srv.rootDir, "sub")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatalf("mkdir other: %v", err)
+	}
+	if err := os.MkdirAll(dataSubDir, 0o755); err != nil {
+		t.Fatalf("mkdir data/sub: %v", err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	otherDataFile := filepath.Join(otherDir, "data")
+	if err := os.WriteFile(otherDataFile, []byte("file-named-data"), 0o644); err != nil {
+		t.Fatalf("write other/data: %v", err)
+	}
+	secretFile := filepath.Join(dataDir, "secret")
+	if err := os.WriteFile(secretFile, []byte("DO-NOT-DELETE"), 0o644); err != nil {
+		t.Fatalf("write data/secret: %v", err)
+	}
+	subLink := filepath.Join(subDir, "link")
+	symlinkCreated := os.Symlink(dataSubDir, subLink) == nil
+
+	opener := func(ctx context.Context, m domain.Machine) (*Client, error) {
+		checker, _ := tssh.NewTOFUChecker(tssh.NewMemoryKnownHostStore(), true)
+		sc, err := tssh.Dial(ctx, tssh.DialOptions{
+			Machine:        srv.machine,
+			Identity:       srv.identity,
+			HostKeyChecker: checker,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return NewClientOwnedContext(ctx, sc)
+	}
+
+	q, err := NewTransferQueue(opener, 1)
+	if err != nil {
+		t.Fatalf("NewTransferQueue: %v", err)
+	}
+	defer q.Close()
+
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "nonexistent_link_dotdot_secret_fails_before_lstat",
+			src:  "/link/../secret",
+		},
+		{
+			name: "existing_dotdot_traversal_fails_before_remove",
+			src:  filepath.ToSlash(dataSubDir) + "/../secret",
+		},
+	}
+	if symlinkCreated {
+		cases = append(cases, struct {
+			name string
+			src  string
+		}{
+			name: "symlink_ancestor_dotdot_secret_fails_before_remove",
+			src:  filepath.ToSlash(subLink) + "/../secret",
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jobID, err := q.Enqueue(TransferRequest{
+				Direction:   DirectionRelay,
+				Sources:     []string{filepath.ToSlash(otherDataFile), tc.src},
+				From:        &srv.machine,
+				To:          &srv.machine,
+				Destination: filepath.ToSlash(srv.rootDir),
+				Collision:   CollisionReplace,
+			})
+			if err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			prog, err := q.Wait(context.Background(), jobID)
+			if err != nil {
+				t.Fatalf("Wait: %v", err)
+			}
+			if prog.State != StateFailed {
+				t.Fatalf("expected same-server relay with %q to FAIL, got state=%s err=%q", tc.src, prog.State, prog.Error)
+			}
+			if !strings.Contains(prog.Error, ErrInvalidPath.Error()) {
+				t.Fatalf("expected ErrInvalidPath for %q BEFORE Lstat/Remove, got %q", tc.src, prog.Error)
+			}
+
+			// Verify /data and /data/secret were NEVER removed!
+			if info, err := os.Lstat(dataDir); err != nil || !info.IsDir() {
+				t.Fatalf("data directory was removed or replaced: info=%v err=%v", info, err)
+			}
+			got, err := os.ReadFile(secretFile)
+			if err != nil || string(got) != "DO-NOT-DELETE" {
+				t.Fatalf("data/secret was lost or modified: got=(%q, %v)", string(got), err)
+			}
+		})
+	}
+}

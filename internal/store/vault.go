@@ -521,20 +521,26 @@ func (s *VaultStore) Flush() error {
 	cipherRef := s.cipher
 	s.mu.Unlock()
 
+	var flushErr error
 	plain, err := json.Marshal(snapshot)
 	if err != nil {
-		return fmt.Errorf("store: marshal vault: %w", err)
-	}
-	sealed, err := cipherRef.Seal(plain)
-	crypto.ZeroBytes(plain)
-	if err != nil {
-		return fmt.Errorf("store: encrypt vault: %w", err)
-	}
-	if err := atomicWriteFile(s.vaultPath, sealed, 0o600); err != nil {
-		return fmt.Errorf("store: write vault: %w", err)
+		flushErr = fmt.Errorf("store: marshal vault: %w", err)
+	} else {
+		sealed, sealErr := cipherRef.Seal(plain)
+		crypto.ZeroBytes(plain)
+		if sealErr != nil {
+			flushErr = fmt.Errorf("store: encrypt vault: %w", sealErr)
+		} else if writeErr := atomicWriteFile(s.vaultPath, sealed, 0o600); writeErr != nil {
+			flushErr = fmt.Errorf("store: write vault: %w", writeErr)
+		}
 	}
 
 	s.mu.Lock()
+	if flushErr != nil {
+		s.rearmFlushRetryLocked(flushErr)
+		s.mu.Unlock()
+		return flushErr
+	}
 	if s.generation == snapGen {
 		s.dirty = false
 	}
@@ -650,29 +656,31 @@ func (s *VaultStore) mutateWithScope(syncRelevant bool, fn func(d *VaultData) (b
 	return nil
 }
 
+func (s *VaultStore) rearmFlushRetryLocked(err error) {
+	if s.closed || s.readOnly {
+		return
+	}
+	s.lastAsyncFlushErr = err
+	if !s.dirty {
+		return
+	}
+	nextDelay := s.flushRetryDelay * 2
+	if nextDelay < s.debounce {
+		nextDelay = s.debounce
+	}
+	if nextDelay > maxFlushRetryDelay {
+		nextDelay = maxFlushRetryDelay
+	}
+	s.flushRetryDelay = nextDelay
+	s.scheduleDebounceLocked(nextDelay)
+}
+
 func (s *VaultStore) scheduleDebounceLocked(delay time.Duration) {
 	if s.debounceTimer != nil {
 		s.debounceTimer.Stop()
 	}
 	s.debounceTimer = time.AfterFunc(delay, func() {
-		if err := s.Flush(); err != nil && !errors.Is(err, ErrReadOnly) {
-			s.mu.Lock()
-			if !s.closed {
-				s.lastAsyncFlushErr = err
-				if s.dirty {
-					nextDelay := s.flushRetryDelay * 2
-					if nextDelay < s.debounce {
-						nextDelay = s.debounce
-					}
-					if nextDelay > maxFlushRetryDelay {
-						nextDelay = maxFlushRetryDelay
-					}
-					s.flushRetryDelay = nextDelay
-					s.scheduleDebounceLocked(nextDelay)
-				}
-			}
-			s.mu.Unlock()
-		}
+		_ = s.Flush()
 	})
 }
 
