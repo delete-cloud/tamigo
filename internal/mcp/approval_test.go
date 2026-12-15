@@ -115,7 +115,9 @@ func TestApprovalScopesOnceHourAlwaysDenyTimeout(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewServer: %v", err)
 		}
-		txt, isErr := callTool(t, srv, NewSession(), "remove_host", map[string]any{"host": "safe-host"})
+		sess := NewSession()
+		sess.TryInitialize("claude-code", "")
+		txt, isErr := callTool(t, srv, sess, "remove_host", map[string]any{"host": "safe-host"})
 		if !isErr || !strings.Contains(txt, "not ready") {
 			t.Fatalf("expected not ready error, got isErr=%v txt=%q", isErr, txt)
 		}

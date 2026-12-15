@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type backupSectionState struct {
 	wizardRedacted  *ui.Signal[domain.RedactedBackupSecret]
 	testStatusText  *ui.Signal[string]
 	testStatusTone  *ui.Signal[theme.Tone]
+	testBusy        *ui.Signal[bool]
 	wizardErrorText *ui.Signal[string]
 	syncBusy        *ui.Signal[bool]
 	lastSyncSummary *ui.Signal[string]
@@ -46,6 +48,7 @@ type backupSectionState struct {
 	// Legacy Tamio iCloud v2 importer
 	legacyJSON       *ui.Signal[string]
 	legacyPassphrase *ui.Signal[string]
+	legacyBusy       *ui.Signal[bool]
 	legacyStatusText *ui.Signal[string]
 	legacyStatusTone *ui.Signal[theme.Tone]
 }
@@ -75,11 +78,13 @@ func newBackupSectionState(app *state.AppState) *backupSectionState {
 		wizardRedacted:   ui.NewSignal(domain.RedactedBackupSecret{}),
 		testStatusText:   ui.NewSignal(""),
 		testStatusTone:   ui.NewSignal(theme.ToneNeutral),
+		testBusy:         ui.NewSignal(false),
 		wizardErrorText:  ui.NewSignal(""),
 		syncBusy:         ui.NewSignal(false),
 		lastSyncSummary:  ui.NewSignal(""),
 		legacyJSON:       ui.NewSignal(""),
 		legacyPassphrase: ui.NewSignal(""),
+		legacyBusy:       ui.NewSignal(false),
 		legacyStatusText: ui.NewSignal(""),
 		legacyStatusTone: ui.NewSignal(theme.ToneNeutral),
 	}
@@ -155,26 +160,37 @@ func (vm *backupSectionState) buildWithPreservedSecrets(app *state.AppState) (do
 		return domain.BackupProfile{}, domain.BackupSecret{}, err
 	}
 	// When editing an existing profile, blank secret fields keep existing stored credentials
-	// inside VaultStore without ever exposing them back to UI signals.
+	// ONLY if the target identity (scheme, endpoint, bucket, username, access key, client ID)
+	// has not changed — preventing stored credentials from being sent to a redirected endpoint.
 	if existingID != uuid.Nil {
-		if prev, err := app.Vault().BackupSecret(existingID); err == nil {
-			if secret.SecretAccessKey == "" {
-				secret.SecretAccessKey = prev.SecretAccessKey
-			}
-			if secret.Password == "" {
-				secret.Password = prev.Password
-			}
-			if secret.PrivateKey == "" {
-				secret.PrivateKey = prev.PrivateKey
-			}
-			if secret.RefreshToken == "" {
-				secret.RefreshToken = prev.RefreshToken
-			}
-			if secret.ClientSecret == "" {
-				secret.ClientSecret = prev.ClientSecret
-			}
-			if secret.Passphrase == "" {
-				secret.Passphrase = prev.Passphrase
+		prevProfile, pErr := app.Vault().BackupProfile(existingID)
+		sameTarget := pErr == nil &&
+			prevProfile.Scheme == profile.Scheme &&
+			prevProfile.Endpoint == profile.Endpoint &&
+			prevProfile.Bucket == profile.Bucket &&
+			prevProfile.Username == profile.Username &&
+			prevProfile.AccessKeyID == profile.AccessKeyID &&
+			prevProfile.ClientID == profile.ClientID
+		if sameTarget {
+			if prev, err := app.Vault().BackupSecret(existingID); err == nil {
+				if secret.SecretAccessKey == "" {
+					secret.SecretAccessKey = prev.SecretAccessKey
+				}
+				if secret.Password == "" {
+					secret.Password = prev.Password
+				}
+				if secret.PrivateKey == "" {
+					secret.PrivateKey = prev.PrivateKey
+				}
+				if secret.RefreshToken == "" {
+					secret.RefreshToken = prev.RefreshToken
+				}
+				if secret.ClientSecret == "" {
+					secret.ClientSecret = prev.ClientSecret
+				}
+				if secret.Passphrase == "" {
+					secret.Passphrase = prev.Passphrase
+				}
 			}
 		}
 	}
@@ -229,18 +245,25 @@ func renderSyncOverviewGroup(app *state.AppState, vm *backupSectionState, loc i1
 		if vm.syncBusy.Peek() {
 			return
 		}
+		uiCtx := ui.Current()
 		vm.syncBusy.Set(true)
-		res, err := app.TriggerSync(context.Background())
-		vm.syncBusy.Set(false)
-		if err != nil {
-			vm.lastSyncSummary.Set(err.Error())
-			app.ShowToast(err.Error(), theme.ToneDanger)
-			return
-		}
-		summary := fmt.Sprintf("Snapshot %s (%d remote heads merged, %d pruned)",
-			res.SnapshotID, res.RemoteHeads, res.PrunedCount)
-		vm.lastSyncSummary.Set(summary)
-		app.ShowToast(trNow(app, "Backup synced", "备份同步完成"), theme.ToneOK)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			res, err := app.TriggerSync(ctx)
+			uiCtx.Post(func() {
+				vm.syncBusy.Set(false)
+				if err != nil {
+					vm.lastSyncSummary.Set(err.Error())
+					app.ShowToast(err.Error(), theme.ToneDanger)
+					return
+				}
+				summary := fmt.Sprintf("Snapshot %s (%d remote heads merged, %d pruned)",
+					res.SnapshotID, res.RemoteHeads, res.PrunedCount)
+				vm.lastSyncSummary.Set(summary)
+				app.ShowToast(trNow(app, "Backup synced", "备份同步完成"), theme.ToneOK)
+			})
+		}()
 	}
 
 	renderGroup(
@@ -610,7 +633,15 @@ func renderProfileWizard(app *state.AppState, vm *backupSectionState, loc i18n.L
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-			theme.ButtonWith(trLoc(loc, "Test Connection", "测试连接"), theme.IconPlug, theme.ButtonSecondary, theme.ButtonRegular, func() {
+			theme.ButtonWith(func() string {
+				if vm.testBusy.Get() {
+					return trLoc(loc, "Testing…", "测试中…")
+				}
+				return trLoc(loc, "Test Connection", "测试连接")
+			}, theme.IconPlug, theme.ButtonSecondary, theme.ButtonRegular, func() {
+				if vm.testBusy.Peek() {
+					return
+				}
 				vm.wizardErrorText.Set("")
 				profile, secret, err := vm.buildWithPreservedSecrets(app)
 				if err != nil {
@@ -618,17 +649,30 @@ func renderProfileWizard(app *state.AppState, vm *backupSectionState, loc i18n.L
 					vm.testStatusText.Set(err.Error())
 					return
 				}
-				start := time.Now()
-				if err := app.TestBackupProfile(context.Background(), profile, secret); err != nil {
-					vm.testStatusTone.Set(theme.ToneDanger)
-					vm.testStatusText.Set(trNow(app, "Connection failed: ", "连接失败：") + err.Error())
-					return
-				}
-				vm.testStatusTone.Set(theme.ToneOK)
-				vm.testStatusText.Set(fmt.Sprintf("%s (%dms)",
-					trNow(app, "Connected successfully", "连接测试成功"),
-					time.Since(start).Milliseconds(),
-				))
+				uiCtx := ui.Current()
+				vm.testBusy.Set(true)
+				vm.testStatusTone.Set(theme.ToneNeutral)
+				vm.testStatusText.Set(trNow(app, "Testing connection…", "正在测试连接…"))
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					start := time.Now()
+					testErr := app.TestBackupProfile(ctx, profile, secret)
+					elapsed := time.Since(start).Milliseconds()
+					uiCtx.Post(func() {
+						vm.testBusy.Set(false)
+						if testErr != nil {
+							vm.testStatusTone.Set(theme.ToneDanger)
+							vm.testStatusText.Set(trNow(app, "Connection failed: ", "连接失败：") + testErr.Error())
+							return
+						}
+						vm.testStatusTone.Set(theme.ToneOK)
+						vm.testStatusText.Set(fmt.Sprintf("%s (%dms)",
+							trNow(app, "Connected successfully", "连接测试成功"),
+							elapsed,
+						))
+					})
+				}()
 			})
 			theme.Button(tLoc(app, loc, i18n.KeyCommonCancel), theme.ButtonGhost, func() {
 				vm.clearFieldSignals()
@@ -678,7 +722,7 @@ func renderSchemeField(
 						theme.Tag(trLoc(loc, "Configured (leave blank to keep)", "已配置（留空保持不变）"), theme.IconLock, theme.TagSuccess)
 					})
 				}
-				if sc == backup.SchemeFS && sp.Key == "root" {
+				if sc == backup.SchemeFS && sp.Key == "root" && runtime.GOOS != "android" {
 					theme.ButtonWith(trLoc(loc, "Choose Folder...", "选择目录..."), theme.IconFolderOpen, theme.ButtonGhost, theme.ButtonSmall, func() {
 						c := ui.Current()
 						go func() {
@@ -687,7 +731,14 @@ func renderSchemeField(
 								Directory:         true,
 								CreateDirectories: true,
 							})
-							if err == nil && len(paths) > 0 {
+							if err != nil {
+								errMsg := err.Error()
+								c.Post(func() {
+									vm.wizardErrorText.Set(trNow(app, "Folder picker failed: ", "选择目录失败：") + errMsg)
+								})
+								return
+							}
+							if len(paths) > 0 {
 								chosen := paths[0]
 								c.Post(func() { sig.Set(chosen) })
 							}
@@ -706,7 +757,12 @@ func renderSchemeField(
 			}
 		}
 
-		if help := sp.Help(loc); help != "" {
+		if sc == backup.SchemeFS && sp.Key == "root" && runtime.GOOS == "android" {
+			theme.HelpText(trLoc(loc,
+				"Android restricts arbitrary local folder sync. Use a remote OpenDAL backend (S3, WebDAV, SFTP, OSS, COS, B2, or OAuth2) instead.",
+				"Android 受限于沙盒权限不支持任意本地目录同步，建议使用 S3、WebDAV、SFTP、OSS、COS、B2 或云盘等远程 OpenDAL 后端。",
+			), true)
+		} else if help := sp.Help(loc); help != "" {
 			theme.HelpText(help, false)
 		}
 	})
@@ -764,9 +820,17 @@ func renderPassphraseGroup(app *state.AppState, vm *backupSectionState, loc i18n
 					ui.Row().Style(sunkenCodeBoxStyle, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
 						ui.Text(vm.generatedPass.Get).Style(theme.FCode)
 						theme.ButtonWith(trLoc(loc, "Copy & Hide", "复制并隐藏"), theme.IconCopy, theme.ButtonGhost, theme.ButtonSmall, func() {
-							mygo.Clipboard.WriteText(vm.generatedPass.Peek())
-							vm.generatedPass.Set("")
-							app.ShowToast(trNow(app, "Passphrase copied to clipboard", "口令已复制到剪贴板"), theme.ToneOK)
+							pass := vm.generatedPass.Peek()
+							if uiCtx := ui.Current(); uiCtx != nil {
+								uiCtx.WriteClipboardThen(pass, func(err error) {
+									if err != nil {
+										app.ShowToast(trNow(app, "Clipboard copy failed — passphrase kept visible: ", "复制失败，已保留口令显示：")+err.Error(), theme.ToneDanger)
+										return
+									}
+									vm.generatedPass.Set("")
+									app.ShowToast(trNow(app, "Passphrase copied to clipboard", "口令已复制到剪贴板"), theme.ToneOK)
+								})
+							}
 						})
 					})
 				})
@@ -789,7 +853,15 @@ func renderLegacyImportGroup(app *state.AppState, vm *backupSectionState, loc i1
 					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 						Title: "Select Legacy Tamio v2 JSON",
 					})
-					if err != nil || len(paths) == 0 {
+					if err != nil {
+						errMsg := err.Error()
+						c.Post(func() {
+							vm.legacyStatusTone.Set(theme.ToneDanger)
+							vm.legacyStatusText.Set(trNow(app, "File picker failed: ", "选择文件失败：") + errMsg)
+						})
+						return
+					}
+					if len(paths) == 0 {
 						return
 					}
 					raw, err := os.ReadFile(paths[0])
@@ -844,7 +916,15 @@ func renderLegacyImportBody(app *state.AppState, vm *backupSectionState, loc i18
 		})
 
 		ui.Row().Style(rowWrapStyle).Children(func() {
-			theme.ButtonWith(trLoc(loc, "Import Legacy v2 Backup", "导入旧版 v2 备份"), theme.IconDownload, theme.ButtonPrimary, theme.ButtonRegular, func() {
+			theme.ButtonWith(func() string {
+				if vm.legacyBusy.Get() {
+					return trLoc(loc, "Importing…", "导入中…")
+				}
+				return trLoc(loc, "Import Legacy v2 Backup", "导入旧版 v2 备份")
+			}, theme.IconDownload, theme.ButtonPrimary, theme.ButtonRegular, func() {
+				if vm.legacyBusy.Peek() {
+					return
+				}
 				raw := strings.TrimSpace(vm.legacyJSON.Peek())
 				pass := vm.legacyPassphrase.Peek()
 				if raw == "" || pass == "" {
@@ -852,26 +932,37 @@ func renderLegacyImportBody(app *state.AppState, vm *backupSectionState, loc i18
 					vm.legacyStatusText.Set(trNow(app, "Both legacy v2 JSON and passphrase are required.", "请同时提供旧版 v2 JSON 和同步口令。"))
 					return
 				}
-				res, err := app.ImportLegacyV2(context.Background(), pass, []byte(raw))
-				if err != nil {
-					vm.legacyStatusTone.Set(theme.ToneDanger)
-					vm.legacyStatusText.Set(err.Error())
-					app.ShowToast(err.Error(), theme.ToneDanger)
-					return
-				}
-				vm.legacyPassphrase.Set("")
-				summary := fmt.Sprintf(
-					"Imported legacy v2: %d servers, %d identities, %d snippets, %d forwards, %d known hosts, %d activity entries",
-					len(res.Changes.Machines),
-					len(res.Changes.Identities),
-					len(res.Changes.Snippets),
-					len(res.Changes.PortForwards),
-					len(res.Changes.KnownHosts),
-					len(res.Changes.Activity),
-				)
-				vm.legacyStatusTone.Set(theme.ToneOK)
-				vm.legacyStatusText.Set(summary)
-				app.ShowToast(trNow(app, "Legacy v2 backup imported", "旧版 v2 备份已导入"), theme.ToneOK)
+				uiCtx := ui.Current()
+				vm.legacyBusy.Set(true)
+				vm.legacyStatusTone.Set(theme.ToneNeutral)
+				vm.legacyStatusText.Set(trNow(app, "Decrypting and importing legacy v2 backup…", "正在解密并导入旧版 v2 备份…"))
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					res, err := app.ImportLegacyV2(ctx, pass, []byte(raw))
+					uiCtx.Post(func() {
+						vm.legacyBusy.Set(false)
+						if err != nil {
+							vm.legacyStatusTone.Set(theme.ToneDanger)
+							vm.legacyStatusText.Set(err.Error())
+							app.ShowToast(err.Error(), theme.ToneDanger)
+							return
+						}
+						vm.legacyPassphrase.Set("")
+						summary := fmt.Sprintf(
+							"Imported legacy v2: %d servers, %d identities, %d snippets, %d forwards, %d known hosts, %d activity entries",
+							len(res.Changes.Machines),
+							len(res.Changes.Identities),
+							len(res.Changes.Snippets),
+							len(res.Changes.PortForwards),
+							len(res.Changes.KnownHosts),
+							len(res.Changes.Activity),
+						)
+						vm.legacyStatusTone.Set(theme.ToneOK)
+						vm.legacyStatusText.Set(summary)
+						app.ShowToast(trNow(app, "Legacy v2 backup imported", "旧版 v2 备份已导入"), theme.ToneOK)
+					})
+				}()
 			})
 		})
 

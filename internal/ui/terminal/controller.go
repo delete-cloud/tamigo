@@ -72,6 +72,7 @@ type Tab struct {
 	Renderer      *ui.Signal[TerminalRenderer]
 
 	mu         sync.Mutex
+	dialSeq    uint64
 	cancelDial context.CancelFunc
 	sshCloser  io.Closer
 	ptyConn    PTYConn
@@ -241,6 +242,20 @@ func (c *Controller) defaultDialPTY(ctx context.Context, machineID uuid.UUID) (P
 
 // OpenTab creates a new terminal tab for machineID, activates it, and begins connecting.
 func (c *Controller) OpenTab(machineID uuid.UUID, snippetCode string) *Tab {
+	return c.OpenOrFocusTab(machineID, snippetCode, false)
+}
+
+// OpenOrFocusTab opens a terminal tab for machineID, or selects an already-open tab
+// for machineID when reuseExisting is true and snippetCode is empty.
+func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reuseExisting bool) *Tab {
+	if reuseExisting && snippetCode == "" && machineID != uuid.Nil {
+		for _, existing := range c.Tabs.Peek() {
+			if existing.MachineID == machineID {
+				c.SelectTab(existing.ID)
+				return existing
+			}
+		}
+	}
 	label := machineID.String()
 	initialDir := ""
 	if c.app != nil {
@@ -293,17 +308,48 @@ func (c *Controller) OpenTab(machineID uuid.UUID, snippetCode string) *Tab {
 }
 
 func (c *Controller) connectTab(tab *Tab) {
-	tab.closeActiveResources()
 	tab.mu.Lock()
 	if tab.closed {
 		tab.mu.Unlock()
 		return
 	}
+	tab.dialSeq++
+	mySeq := tab.dialSeq
+	prevCancel := tab.cancelDial
+	prevRend := tab.renderer
+	prevPTY := tab.ptyConn
+	prevSSH := tab.sshCloser
+	tab.renderer = nil
+	tab.ptyConn = nil
+	tab.sshCloser = nil
 	dialCtx, cancel := context.WithCancel(context.Background())
 	tab.cancelDial = cancel
 	tab.mu.Unlock()
 
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if prevRend != nil {
+		_ = prevRend.Close()
+	}
+	if prevPTY != nil {
+		_ = prevPTY.Close()
+	}
+	if prevSSH != nil {
+		_ = prevSSH.Close()
+	}
+
+	isCurrent := func() bool {
+		tab.mu.Lock()
+		ok := !tab.closed && tab.dialSeq == mySeq
+		tab.mu.Unlock()
+		return ok
+	}
+
 	c.post(func() {
+		if !isCurrent() {
+			return
+		}
 		tab.Renderer.Set(nil)
 		tab.HostKeyPrompt.Set(nil)
 		tab.Status.Set(StatusConnecting)
@@ -312,7 +358,7 @@ func (c *Controller) connectTab(tab *Tab) {
 
 	ptyConn, sshCloser, err := c.dialPTY(dialCtx, tab.MachineID)
 	if err != nil {
-		if dialCtx.Err() != nil {
+		if dialCtx.Err() != nil || !isCurrent() {
 			return
 		}
 		var hkErr *tssh.HostKeyError
@@ -327,6 +373,9 @@ func (c *Controller) connectTab(tab *Tab) {
 				Message:  hkErr.Error(),
 			}
 			c.post(func() {
+				if !isCurrent() {
+					return
+				}
 				tab.HostKeyPrompt.Set(prompt)
 				tab.Status.Set(StatusHostKeyPrompt)
 				if mismatch {
@@ -338,6 +387,9 @@ func (c *Controller) connectTab(tab *Tab) {
 			return
 		}
 		c.post(func() {
+			if !isCurrent() {
+				return
+			}
 			tab.Status.Set(StatusError)
 			tab.StatusMessage.Set(err.Error())
 		})
@@ -345,7 +397,7 @@ func (c *Controller) connectTab(tab *Tab) {
 	}
 
 	tab.mu.Lock()
-	if tab.closed {
+	if tab.closed || tab.dialSeq != mySeq {
 		tab.mu.Unlock()
 		_ = ptyConn.Close()
 		if sshCloser != nil {
@@ -365,17 +417,32 @@ func (c *Controller) connectTab(tab *Tab) {
 	rend, err := c.rendererFactory(ptyConn, RendererCallbacks{
 		SessionID: tab.ID,
 		Prefs:     prefs,
+		PostFn:    c.post,
 		OnDirChange: func(dir string) {
-			c.post(func() { tab.CurrentDir.Set(dir) })
+			if !isCurrent() {
+				return
+			}
+			c.post(func() {
+				if isCurrent() {
+					tab.CurrentDir.Set(dir)
+				}
+			})
 		},
 		OnTitle: func(title string) {
-			if title != "" {
-				c.post(func() { tab.Title.Set(title) })
+			if title != "" && isCurrent() {
+				c.post(func() {
+					if isCurrent() {
+						tab.Title.Set(title)
+					}
+				})
 			}
 		},
 		OnExit: func(code int) {
+			if !isCurrent() {
+				return
+			}
 			c.post(func() {
-				if tab.Status.Peek() != StatusError {
+				if isCurrent() && tab.Status.Peek() != StatusError {
 					tab.Status.Set(StatusDisconnected)
 					tab.StatusMessage.Set(fmt.Sprintf("Session ended (exit %d)", code))
 				}
@@ -383,19 +450,31 @@ func (c *Controller) connectTab(tab *Tab) {
 		},
 	})
 	if err != nil {
-		tab.closeActiveResources()
-		c.post(func() {
-			tab.Status.Set(StatusError)
-			tab.StatusMessage.Set(err.Error())
-		})
+		if isCurrent() {
+			tab.closeActiveResources()
+			c.post(func() {
+				if isCurrent() {
+					tab.Status.Set(StatusError)
+					tab.StatusMessage.Set(err.Error())
+				}
+			})
+		} else {
+			_ = ptyConn.Close()
+			if sshCloser != nil {
+				_ = sshCloser.Close()
+			}
+		}
 		return
 	}
 
 	tab.mu.Lock()
-	if tab.closed {
+	if tab.closed || tab.dialSeq != mySeq {
 		tab.mu.Unlock()
 		_ = rend.Close()
-		tab.closeActiveResources()
+		_ = ptyConn.Close()
+		if sshCloser != nil {
+			_ = sshCloser.Close()
+		}
 		return
 	}
 	tab.renderer = rend
@@ -404,6 +483,9 @@ func (c *Controller) connectTab(tab *Tab) {
 	tab.mu.Unlock()
 
 	c.post(func() {
+		if !isCurrent() {
+			return
+		}
 		tab.Renderer.Set(rend)
 		tab.Status.Set(StatusConnected)
 		tab.StatusMessage.Set("Connected")
@@ -470,13 +552,10 @@ func (c *Controller) TrustUnknownAndReconnect(tabID string) error {
 	if prompt.Mismatch {
 		return fmt.Errorf("terminal: refusing to auto-trust mismatched host key for %s:%d", prompt.Host, prompt.Port)
 	}
-	if c.app != nil && c.app.Vault() != nil {
-		name := domain.KnownHostName(prompt.Host, prompt.Port)
-		entry := domain.NewKnownHost(name, prompt.Offered.Line())
-		if err := c.app.Vault().UpsertKnownHost(entry); err != nil {
+	if c.app != nil {
+		if err := c.app.TrustHostKey(prompt.Host, prompt.Port, prompt.Offered.Line()); err != nil {
 			return err
 		}
-		c.app.KnownHosts.Set(c.app.Vault().KnownHosts())
 	}
 	tab.HostKeyPrompt.Set(nil)
 	go c.connectTab(tab)
@@ -583,12 +662,20 @@ func (c *Controller) AdjustFontSize(delta int) {
 		c.app.ShowToast(err.Error(), theme.ToneDanger)
 		return
 	}
+	c.ApplyFontSize(next)
+}
+
+// ApplyFontSize propagates size to all open terminal renderers supporting FontSizeSetter.
+func (c *Controller) ApplyFontSize(size int) {
+	if size < 8 || size > 48 {
+		return
+	}
 	for _, tab := range c.Tabs.Peek() {
 		tab.mu.Lock()
 		rend := tab.renderer
 		tab.mu.Unlock()
 		if fs, ok := rend.(FontSizeSetter); ok {
-			fs.SetFontSize(float32(next))
+			fs.SetFontSize(float32(size))
 		}
 	}
 }

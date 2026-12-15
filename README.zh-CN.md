@@ -37,36 +37,34 @@
 
 ### 1. 获取 Tamigo
 
-前往 [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) 下载正式版安装包（`tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-*-windows-amd64.zip`、`tamigo-*-linux-amd64.tar.gz`/`.deb`/`.rpm`、`tamigo-*-ios-unsigned.ipa`、`tamigo-*-android-arm64.apk`、`tamigo-*-android.aab`）或 [GitHub Actions 构建产物](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml)（`tamigo-macos-arm64`、`tamigo-macos-x64`、`tamigo-windows-amd64`、`tamigo-linux-amd64`、`tamigo-ios`、`tamigo-android-arm64`），也可按下方步骤从源码构建。
+前往 [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) 下载正式版安装包（`tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-*-windows-amd64.zip`、`tamigo-*-linux-amd64.tar.gz`、`tamigo_*_amd64.deb`、`tamigo-*-1.x86_64.rpm`、`tamigo-*-ios-unsigned.ipa`、`tamigo-*-android-arm64.apk`、`tamigo-*-android.aab`）或 [GitHub Actions 构建产物](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml)（`tamigo-macos-arm64`、`tamigo-macos-x64`、`tamigo-windows-amd64`、`tamigo-linux-amd64`、`tamigo-ios`、`tamigo-android-arm64`），也可按下方步骤从源码构建。
+
+> **macOS 提示：** 当前发布的 DMG 为 ad-hoc 自签名且未经过 Apple 公证；若首次打开被 Gatekeeper 拦截，将应用拖入 `/Applications` 后执行 `xattr -cr /Applications/Tamigo.app` 即可。
 
 <details><summary>从源码构建（macOS / Linux / Windows / iOS / Android）</summary>
 
-环境要求：**Go 1.27.3+**（通过 `go tool mygo` 自动调用 MyGo CLI）与 **Rust stable**。
+环境要求：**Go 1.27.3+**（通过 `go tool mygo` 自动调用 MyGo CLI）与 **Rust stable**。桌面端 `mygo build` 会自动通过 `mygo-plugin.json` 编译 `libtamio_opendal`。
 
 ```sh
 # macOS Apple Silicon（.app + .dmg）
-RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
 go tool mygo build -platform darwin/arm64
 
 # macOS Intel（.app + .dmg）
-RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
 go tool mygo build -platform darwin/amd64
 
-# Linux x86_64（.tar.gz + .deb + .rpm + PKGBUILD）
-RUST_TOOLCHAIN=stable GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
+# Linux x86_64（.tar.gz + .deb + .rpm + PKGBUILD；安装 zig 与 cargo-zigbuild 可兼容 glibc >= 2.28）
 go tool mygo build -platform linux/amd64
 
 # Windows x86_64（便携 .zip）
-RUST_TOOLCHAIN=stable GOOS_TARGET=windows GOARCH_TARGET=amd64 RUST_TARGET=x86_64-pc-windows-gnu ./scripts/build-opendal.sh
 go tool mygo build -platform windows/amd64 -skip-installer
 
 # iOS（未签名 .ipa + 模拟器 .app）
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-ios.sh
+./scripts/build-opendal-ios.sh
 go tool mygo build -platform ios
 go tool mygo build -platform ios/simulator
 
 # Android（16 KB 页对齐 arm64 .apk；去掉 /arm64 可构建全三 ABI 的 .aab）
-RUST_TOOLCHAIN=stable ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
+ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
 go tool mygo build -platform android/arm64
 
 # 独立 MCP stdio 中继程序
@@ -89,9 +87,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/tamigo-mcp ./cmd/tami
 
 | 平台 | 分发产物 | 终端引擎 | 本地密钥库 |
 | :--- | :--- | :--- | :--- |
-| **macOS** `13+`（`arm64` / `x64`） | `tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-mcp` | Ghostty（`plugins/terminal`） | macOS 钥匙串 |
-| **Windows**（`amd64`） | 便携 `.zip`（`Tamigo.exe`）、`tamigo-mcp.exe` | Ghostty（`plugins/terminal`） | Windows 凭据管理器 |
-| **Linux**（`amd64`，glibc `>= 2.28`） | `.tar.gz`、`.deb`、`.rpm`、`PKGBUILD`、`tamigo-mcp` | Ghostty（`plugins/terminal`） | Secret Service（`libsecret`） |
+| **macOS** `13+`（`arm64` / `x64`） | 自签名 `tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-mcp` | Ghostty（`plugins/terminal`） | macOS 钥匙串 |
+| **Windows**（`amd64`） | 便携 `.zip`（`Tamigo.exe`，静态链接 CRT）、`tamigo-mcp.exe` | Ghostty（`plugins/terminal`） | Windows 凭据管理器 |
+| **Linux**（`amd64`，glibc `>= 2.28`） | `.tar.gz`、`.deb`、`.rpm`、`tamigo-mcp`（本地构建另生成 `PKGBUILD`） | Ghostty（`plugins/terminal`） | Secret Service（`libsecret`） |
 | **iOS** `17+`（`arm64` + 模拟器） | 未签名 `tamigo-*-ios-unsigned.ipa`、模拟器 `.app` | 移动端原生终端视图 | iOS 钥匙串 + Face ID / Touch ID |
 | **Android** `API 26+`（`arm64-v8a` / `armeabi-v7a` / `x86_64`） | `tamigo-*-android-arm64.apk`、多 ABI `tamigo-*-android.aab`（16 KB 对齐） | 移动端原生终端视图 | Android Keystore |
 
@@ -165,7 +163,7 @@ command = "/path/to/tamigo-mcp"
 
 ```sh
 cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
-RUST_TOOLCHAIN=stable ./scripts/build-opendal.sh
+./scripts/build-opendal.sh
 go test -race -count=1 ./... && go vet ./... && go tool mygo vet
 ```
 

@@ -2,18 +2,23 @@ package files
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/sftp"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -52,6 +57,20 @@ type RemoteClient interface {
 // RemoteOpener opens a RemoteClient for a machine (defaults to app.OpenSFTPClient).
 type RemoteOpener func(ctx context.Context, machineID uuid.UUID) (RemoteClient, error)
 
+const remoteOpTimeout = 20 * time.Second
+
+// HostKeyPrompt captures strict TOFU host-key verification details for a remote SFTP pane.
+type HostKeyPrompt struct {
+	MachineID uuid.UUID
+	Path      string
+	Host      string
+	Port      int
+	Mismatch  bool
+	Saved     *domain.HostKey
+	Offered   domain.HostKey
+	Message   string
+}
+
 // PaneState holds reactive browser state for one pane (left or right).
 type PaneState struct {
 	ID         string
@@ -69,6 +88,7 @@ type PaneState struct {
 	ForwardStack  *ui.Signal[[]string]
 	Loading       *ui.Signal[bool]
 	Error         *ui.Signal[string]
+	HostKeyPrompt *ui.Signal[*HostKeyPrompt]
 	NewFolderOpen *ui.Signal[bool]
 	NewFolderName *ui.Signal[string]
 	RenameTarget  *ui.Signal[string]
@@ -78,6 +98,8 @@ type PaneState struct {
 	mu           sync.Mutex
 	remoteClient RemoteClient
 	remoteID     uuid.UUID
+	navGen       uint64
+	navCancel    context.CancelFunc
 }
 
 func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocalDir string) *PaneState {
@@ -96,6 +118,7 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 		ForwardStack:  ui.NewSignalFunc([]string{}, nil),
 		Loading:       ui.NewSignal(false),
 		Error:         ui.NewSignal(""),
+		HostKeyPrompt: ui.NewSignal[*HostKeyPrompt](nil),
 		NewFolderOpen: ui.NewSignal(false),
 		NewFolderName: ui.NewSignal(""),
 		RenameTarget:  ui.NewSignal(""),
@@ -104,15 +127,76 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 	}
 }
 
+func (p *PaneState) beginNav(timeout time.Duration) (uint64, context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	p.mu.Lock()
+	p.navGen++
+	gen := p.navGen
+	prev := p.navCancel
+	p.navCancel = cancel
+	p.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return gen, ctx, cancel
+}
+
+func (p *PaneState) isCurrentNav(gen uint64) bool {
+	p.mu.Lock()
+	ok := p.navGen == gen
+	p.mu.Unlock()
+	return ok
+}
+
+func (p *PaneState) evictRemoteClient(target RemoteClient) {
+	p.mu.Lock()
+	if p.remoteClient != nil && (target == nil || p.remoteClient == target) {
+		rc := p.remoteClient
+		p.remoteClient = nil
+		p.remoteID = uuid.Nil
+		p.mu.Unlock()
+		_ = rc.Close()
+		return
+	}
+	p.mu.Unlock()
+}
+
 func (p *PaneState) closeRemote() {
 	p.mu.Lock()
+	p.navGen++
+	cancel := p.navCancel
+	p.navCancel = nil
 	rc := p.remoteClient
 	p.remoteClient = nil
 	p.remoteID = uuid.Nil
 	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if rc != nil {
 		_ = rc.Close()
 	}
+}
+
+func defaultLocalRoot() string {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		if docs, err := mygo.App.Path(mygo.PathDocuments); err == nil && strings.TrimSpace(docs) != "" {
+			_ = os.MkdirAll(docs, 0o700)
+			return docs
+		}
+		if userData, err := mygo.App.Path(mygo.PathUserData); err == nil && strings.TrimSpace(userData) != "" {
+			_ = os.MkdirAll(userData, 0o700)
+			return userData
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	return "/"
+}
+
+func isFilesystemErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrExist)
 }
 
 // EditorState holds reactive state for the remote text file editor.
@@ -201,10 +285,7 @@ type Controller struct {
 
 // NewController creates a Files page controller bound to app.
 func NewController(app *state.AppState, opts ...Option) *Controller {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = "/"
-	}
+	home := defaultLocalRoot()
 	showHidden := false
 	if app != nil {
 		showHidden = app.Preferences.Peek().ShowHiddenFiles
@@ -328,7 +409,18 @@ func (c *Controller) SetPaneLocal(pane *PaneState, dir string) {
 	pane.ForwardStack.Set([]string{})
 	pane.ConfirmDelete.Set("")
 	pane.RenameTarget.Set("")
+	pane.HostKeyPrompt.Set(nil)
 	c.refreshLocalSync(pane, dir)
+}
+
+// SetShowHidden updates the ShowHidden signal and persists it to AppState Preferences.
+func (c *Controller) SetShowHidden(show bool) {
+	c.ShowHidden.Set(show)
+	if c.app != nil && c.app.Preferences.Peek().ShowHiddenFiles != show {
+		_ = c.app.UpdatePreferences(func(p *domain.Preferences) {
+			p.ShowHiddenFiles = show
+		})
+	}
 }
 
 // SetPaneRemote connects a pane to machineID and loads initialPath (or remote home dir).
@@ -349,6 +441,7 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 	pane.ForwardStack.Set([]string{})
 	pane.ConfirmDelete.Set("")
 	pane.RenameTarget.Set("")
+	pane.HostKeyPrompt.Set(nil)
 	pane.Error.Set("")
 	pane.Loading.Set(true)
 	c.ActivePaneID.Set(pane.ID)
@@ -358,7 +451,29 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 		c.app.SetActiveSessionMachine(&mid)
 	}
 
-	go c.loadRemoteDir(pane, machineID, initialPath)
+	gen, ctx, cancel := pane.beginNav(remoteOpTimeout)
+	go c.loadRemoteDir(pane, machineID, initialPath, gen, ctx, cancel)
+}
+
+// TrustHostKeyAndReconnect saves an unseen TOFU host key for pane (strictly refusing
+// mismatched host keys) and reconnects the pane.
+func (c *Controller) TrustHostKeyAndReconnect(pane *PaneState) error {
+	prompt := pane.HostKeyPrompt.Peek()
+	if prompt == nil {
+		return fmt.Errorf("files: no host key prompt pending for pane %s", pane.ID)
+	}
+	if prompt.Mismatch {
+		return fmt.Errorf("files: refusing to auto-trust mismatched host key for %s:%d", prompt.Host, prompt.Port)
+	}
+	if c.app != nil {
+		if err := c.app.TrustHostKey(prompt.Host, prompt.Port, prompt.Offered.Line()); err != nil {
+			return err
+		}
+	}
+	pane.HostKeyPrompt.Set(nil)
+	pane.Error.Set("")
+	c.SetPaneRemote(pane, prompt.MachineID, prompt.Path)
+	return nil
 }
 
 // DisconnectPane closes a remote pane's SFTP client and returns it to the host picker state.
@@ -372,6 +487,7 @@ func (c *Controller) DisconnectPane(pane *PaneState) {
 	pane.Filter.Set("")
 	pane.BackStack.Set([]string{})
 	pane.ForwardStack.Set([]string{})
+	pane.HostKeyPrompt.Set(nil)
 	pane.Error.Set("")
 	pane.Loading.Set(false)
 }
@@ -396,17 +512,52 @@ func (c *Controller) ensureRemoteClient(ctx context.Context, pane *PaneState, ma
 		return nil, err
 	}
 	pane.mu.Lock()
+	if ctx.Err() != nil {
+		pane.mu.Unlock()
+		_ = rc.Close()
+		return nil, ctx.Err()
+	}
 	pane.remoteClient = rc
 	pane.remoteID = machineID
 	pane.mu.Unlock()
 	return rc, nil
 }
 
-func (c *Controller) loadRemoteDir(pane *PaneState, machineID uuid.UUID, targetPath string) {
-	ctx := context.Background()
+func (c *Controller) loadRemoteDir(pane *PaneState, machineID uuid.UUID, targetPath string, gen uint64, ctx context.Context, cancel context.CancelFunc) {
+	defer cancel()
 	rc, err := c.ensureRemoteClient(ctx, pane, machineID)
 	if err != nil {
+		if !pane.isCurrentNav(gen) {
+			return
+		}
+		var hkErr *tssh.HostKeyError
+		if errors.As(err, &hkErr) {
+			mismatch := errors.Is(err, tssh.ErrHostKeyMismatch)
+			prompt := &HostKeyPrompt{
+				MachineID: machineID,
+				Path:      targetPath,
+				Host:      hkErr.Host,
+				Port:      hkErr.Port,
+				Mismatch:  mismatch,
+				Saved:     hkErr.Saved,
+				Offered:   hkErr.Offered,
+				Message:   hkErr.Error(),
+			}
+			c.post(func() {
+				if !pane.isCurrentNav(gen) {
+					return
+				}
+				pane.Loading.Set(false)
+				pane.HostKeyPrompt.Set(prompt)
+				pane.Error.Set("")
+				pane.Entries.Set([]sftp.FileEntry{})
+			})
+			return
+		}
 		c.post(func() {
+			if !pane.isCurrentNav(gen) {
+				return
+			}
 			pane.Loading.Set(false)
 			pane.Error.Set(err.Error())
 			pane.Entries.Set([]sftp.FileEntry{})
@@ -418,6 +569,9 @@ func (c *Controller) loadRemoteDir(pane *PaneState, machineID uuid.UUID, targetP
 	if resolved == "" {
 		wd, wdErr := rc.WorkingDir()
 		if wdErr != nil || wd == "" {
+			if wdErr != nil && !isFilesystemErr(wdErr) {
+				pane.evictRemoteClient(rc)
+			}
 			resolved = "/"
 		} else {
 			resolved = wd
@@ -425,15 +579,31 @@ func (c *Controller) loadRemoteDir(pane *PaneState, machineID uuid.UUID, targetP
 	}
 	entries, err := rc.ListDir(resolved)
 	if err != nil {
+		if !isFilesystemErr(err) {
+			pane.evictRemoteClient(rc)
+		}
+		if !pane.isCurrentNav(gen) {
+			return
+		}
 		c.post(func() {
+			if !pane.isCurrentNav(gen) {
+				return
+			}
 			pane.Loading.Set(false)
 			pane.Error.Set(err.Error())
 		})
 		return
 	}
+	if !pane.isCurrentNav(gen) {
+		return
+	}
 	c.post(func() {
+		if !pane.isCurrentNav(gen) {
+			return
+		}
 		pane.CurrentPath.Set(resolved)
 		pane.Entries.Set(entries)
+		pane.HostKeyPrompt.Set(nil)
 		pane.Error.Set("")
 		pane.Loading.Set(false)
 	})
@@ -498,7 +668,8 @@ func (c *Controller) openPath(pane *PaneState, targetPath string, recordHistory 
 		return
 	}
 	pane.Loading.Set(true)
-	go c.loadRemoteDir(pane, mid, targetPath)
+	gen, ctx, cancel := pane.beginNav(remoteOpTimeout)
+	go c.loadRemoteDir(pane, mid, targetPath, gen, ctx, cancel)
 }
 
 // Navigate opens targetPath in pane and records the previous path on the back stack.
@@ -583,7 +754,8 @@ func (c *Controller) RefreshPane(pane *PaneState) {
 		return
 	}
 	pane.Loading.Set(true)
-	go c.loadRemoteDir(pane, mid, pane.CurrentPath.Peek())
+	gen, ctx, cancel := pane.beginNav(remoteOpTimeout)
+	go c.loadRemoteDir(pane, mid, pane.CurrentPath.Peek(), gen, ctx, cancel)
 }
 
 // CreateFolder creates a new folder inside pane's CurrentPath.
@@ -604,19 +776,38 @@ func (c *Controller) CreateFolder(pane *PaneState, name string) {
 		c.RefreshPane(pane)
 		return
 	}
+	if pane.Loading.Peek() {
+		return
+	}
 	mid := pane.MachineID.Peek()
 	target := path.Join(pane.CurrentPath.Peek(), trimmed)
 	go func() {
-		rc, err := c.ensureRemoteClient(context.Background(), pane, mid)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
+		defer cancel()
+		rc, err := c.ensureRemoteClient(ctx, pane, mid)
 		if err != nil {
-			c.post(func() { pane.Error.Set(err.Error()) })
+			c.post(func() {
+				if pane.MachineID.Peek() == mid {
+					pane.Error.Set(err.Error())
+				}
+			})
 			return
 		}
 		if err := rc.Mkdir(target); err != nil {
-			c.post(func() { pane.Error.Set(err.Error()) })
+			if !isFilesystemErr(err) {
+				pane.evictRemoteClient(rc)
+			}
+			c.post(func() {
+				if pane.MachineID.Peek() == mid {
+					pane.Error.Set(err.Error())
+				}
+			})
 			return
 		}
 		c.post(func() {
+			if pane.MachineID.Peek() != mid {
+				return
+			}
 			pane.NewFolderOpen.Set(false)
 			pane.NewFolderName.Set("")
 			c.RefreshPane(pane)
@@ -642,19 +833,38 @@ func (c *Controller) RenameEntry(pane *PaneState, oldPath, newBaseName string) {
 		c.RefreshPane(pane)
 		return
 	}
+	if pane.Loading.Peek() {
+		return
+	}
 	mid := pane.MachineID.Peek()
 	newPath := path.Join(path.Dir(oldPath), trimmed)
 	go func() {
-		rc, err := c.ensureRemoteClient(context.Background(), pane, mid)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
+		defer cancel()
+		rc, err := c.ensureRemoteClient(ctx, pane, mid)
 		if err != nil {
-			c.post(func() { pane.Error.Set(err.Error()) })
+			c.post(func() {
+				if pane.MachineID.Peek() == mid {
+					pane.Error.Set(err.Error())
+				}
+			})
 			return
 		}
 		if err := rc.Rename(oldPath, newPath); err != nil {
-			c.post(func() { pane.Error.Set(err.Error()) })
+			if !isFilesystemErr(err) {
+				pane.evictRemoteClient(rc)
+			}
+			c.post(func() {
+				if pane.MachineID.Peek() == mid {
+					pane.Error.Set(err.Error())
+				}
+			})
 			return
 		}
 		c.post(func() {
+			if pane.MachineID.Peek() != mid {
+				return
+			}
 			pane.RenameTarget.Set("")
 			pane.RenameName.Set("")
 			c.RefreshPane(pane)
@@ -676,18 +886,37 @@ func (c *Controller) DeleteEntry(pane *PaneState, targetPath string) {
 		c.RefreshPane(pane)
 		return
 	}
+	if pane.Loading.Peek() {
+		return
+	}
 	mid := pane.MachineID.Peek()
 	go func() {
-		rc, err := c.ensureRemoteClient(context.Background(), pane, mid)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
+		defer cancel()
+		rc, err := c.ensureRemoteClient(ctx, pane, mid)
 		if err != nil {
-			c.post(func() { pane.Error.Set(err.Error()) })
+			c.post(func() {
+				if pane.MachineID.Peek() == mid {
+					pane.Error.Set(err.Error())
+				}
+			})
 			return
 		}
 		if err := rc.Remove(targetPath); err != nil {
-			c.post(func() { pane.Error.Set(err.Error()) })
+			if !isFilesystemErr(err) {
+				pane.evictRemoteClient(rc)
+			}
+			c.post(func() {
+				if pane.MachineID.Peek() == mid {
+					pane.Error.Set(err.Error())
+				}
+			})
 			return
 		}
 		c.post(func() {
+			if pane.MachineID.Peek() != mid {
+				return
+			}
 			pane.ConfirmDelete.Set("")
 			c.RefreshPane(pane)
 		})
@@ -776,7 +1005,9 @@ func (c *Controller) OpenRemoteEditor(pane *PaneState, remotePath string) {
 	c.Editor.OriginalContent.Set("")
 
 	go func() {
-		rc, err := c.ensureRemoteClient(context.Background(), pane, mid)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
+		defer cancel()
+		rc, err := c.ensureRemoteClient(ctx, pane, mid)
 		if err != nil {
 			c.post(func() {
 				c.Editor.Loading.Set(false)
@@ -786,6 +1017,9 @@ func (c *Controller) OpenRemoteEditor(pane *PaneState, remotePath string) {
 		}
 		data, err := rc.ReadTextFile(remotePath, sftp.DefaultMaxEditFileBytes)
 		if err != nil {
+			if !isFilesystemErr(err) {
+				pane.evictRemoteClient(rc)
+			}
 			c.post(func() {
 				c.Editor.Loading.Set(false)
 				c.Editor.Error.Set(err.Error())
@@ -794,6 +1028,9 @@ func (c *Controller) OpenRemoteEditor(pane *PaneState, remotePath string) {
 		}
 		text := string(data)
 		c.post(func() {
+			if !c.Editor.Open.Peek() || c.Editor.FilePath.Peek() != remotePath || c.Editor.MachineID.Peek() != mid {
+				return
+			}
 			c.Editor.Content.Set(text)
 			c.Editor.OriginalContent.Set(text)
 			c.Editor.Error.Set("")
@@ -816,7 +1053,9 @@ func (c *Controller) SaveEditor() {
 	c.Editor.Error.Set("")
 
 	go func() {
-		rc, err := c.ensureRemoteClient(context.Background(), pane, mid)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
+		defer cancel()
+		rc, err := c.ensureRemoteClient(ctx, pane, mid)
 		if err != nil {
 			c.post(func() {
 				c.Editor.Saving.Set(false)
@@ -825,6 +1064,9 @@ func (c *Controller) SaveEditor() {
 			return
 		}
 		if err := rc.WriteTextFile(filePath, []byte(content)); err != nil {
+			if !isFilesystemErr(err) {
+				pane.evictRemoteClient(rc)
+			}
 			c.post(func() {
 				c.Editor.Saving.Set(false)
 				c.Editor.Error.Set(err.Error())

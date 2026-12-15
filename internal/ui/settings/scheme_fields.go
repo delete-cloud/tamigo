@@ -3,6 +3,7 @@ package settings
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -264,13 +265,22 @@ func BuildProfileAndSecret(
 
 // MCPClientConfigJSON builds a copy-ready Claude Desktop / Cursor MCP JSON snippet
 // invoking the cross-platform tamigo-mcp stdio relay.
+// Uses TAMIGO_MCP_SOCKET on Unix (macOS/Linux) and TAMIGO_MCP_ENDPOINT on Windows.
 func MCPClientConfigJSON(endpoint string) string {
+	return mcpClientConfigJSONForOS(endpoint, runtime.GOOS)
+}
+
+func mcpClientConfigJSONForOS(endpoint, goos string) string {
 	serverCfg := map[string]any{
 		"command": "tamigo-mcp",
 	}
-	if strings.TrimSpace(endpoint) != "" {
+	if trimmed := strings.TrimSpace(endpoint); trimmed != "" {
+		envKey := "TAMIGO_MCP_SOCKET"
+		if goos == "windows" {
+			envKey = "TAMIGO_MCP_ENDPOINT"
+		}
 		serverCfg["env"] = map[string]string{
-			"TAMIGO_MCP_ENDPOINT": strings.TrimSpace(endpoint),
+			envKey: trimmed,
 		}
 	}
 	doc := map[string]any{

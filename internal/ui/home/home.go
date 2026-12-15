@@ -168,6 +168,30 @@ func Page(app *state.AppState) ui.Element {
 	groupKeyMemo := ui.NewMemo(func() string {
 		return strings.Join(MachineGroups(app.Machines.Get()), "\x00")
 	})
+	effectiveGroup := ui.NewMemo(func() string {
+		chosen := groupFilter.Get()
+		if chosen == "" {
+			return ""
+		}
+		for _, g := range MachineGroups(app.Machines.Get()) {
+			if g == chosen {
+				return chosen
+			}
+		}
+		return ""
+	})
+	ui.Watch(groupKeyMemo.Get, func(raw, _ string) {
+		chosen := groupFilter.Peek()
+		if chosen == "" {
+			return
+		}
+		for _, g := range strings.Split(raw, "\x00") {
+			if g == chosen {
+				return
+			}
+		}
+		groupFilter.Set("")
+	})
 
 	refreshAll := func() {
 		if refreshingAll.Peek() {
@@ -219,13 +243,18 @@ func Page(app *state.AppState) ui.Element {
 	}
 
 	groupSwitcher := func() {
-		ui.DynamicOn(groupKeyMemo.Get, func(raw string) {
+		groupLocKey := ui.NewMemo(func() string {
+			return string(app.Locale.Get()) + "\x01" + groupKeyMemo.Get()
+		})
+		ui.DynamicOn(groupLocKey.Get, func(raw string) {
+			parts := strings.SplitN(raw, "\x01", 2)
+			loc := i18n.Locale(parts[0])
 			var groups []string
-			if raw != "" {
-				groups = strings.Split(raw, "\x00")
+			if len(parts) == 2 && parts[1] != "" {
+				groups = strings.Split(parts[1], "\x00")
 			}
 			opts := make([]theme.Option[string], 0, len(groups)+1)
-			opts = append(opts, theme.Option[string]{Value: "", Label: "All"})
+			opts = append(opts, theme.Option[string]{Value: "", Label: app.TLoc(loc, i18n.KeyCommonAll)})
 			for _, g := range groups {
 				opts = append(opts, theme.Option[string]{Value: g, Label: g})
 			}
@@ -257,14 +286,14 @@ func Page(app *state.AppState) ui.Element {
 			}, 6)
 			ui.Text(func() string {
 				if !app.Preferences.Get().LiveMonitorEnabled {
-					return "Monitor Off"
+					return app.T(i18n.KeyHomeMonitorOff)
 				}
 				total := len(app.Machines.Get())
 				live := len(app.MetricsByMachine.Get())
 				if refreshingAll.Get() {
-					return "Refreshing…"
+					return app.T(i18n.KeyHomeRefreshing)
 				}
-				return fmt.Sprintf("Live %d/%d", live, total)
+				return app.Tf(i18n.KeyHomeLiveCount, live, total)
 			}).Style(
 				s.FontSize(theme.FontCaption),
 				s.FontWeight(s.Medium),
@@ -281,23 +310,37 @@ func Page(app *state.AppState) ui.Element {
 
 	return ui.Column().Style(homeRootStyle).Children(func() {
 		// 52pt draggable unified toolbar (hidden on compact mobile when stacked inspector is active).
+		toolbarKey := ui.NewMemo(func() struct {
+			compact bool
+			loc     i18n.Locale
+		} {
+			return struct {
+				compact bool
+				loc     i18n.Locale
+			}{compact: isCompact.Get(), loc: app.Locale.Get()}
+		})
 		ui.Show(showFleetChrome, func() {
-			ui.DynamicOn(isCompact.Get, func(compact bool) {
+			ui.DynamicOn(toolbarKey.Get, func(tk struct {
+				compact bool
+				loc     i18n.Locale
+			}) {
+				compact := tk.compact
+				loc := tk.loc
 				if !compact {
 					theme.Toolbar(theme.ToolbarSpec{
 						Leading: groupSwitcher,
 						Trailing: func() {
 							livePill()
-							theme.IconButton(theme.IconRefreshCW, "Refresh All", theme.ButtonGhost, theme.ButtonRegular, refreshAll)
+							theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyHomeRefreshAll), theme.ButtonGhost, theme.ButtonRegular, refreshAll)
 						},
 						Primary: &theme.ToolbarAction{
-							Title:   "New Server",
+							Title:   app.TLoc(loc, i18n.KeyHomeNewServer),
 							Icon:    theme.IconPlus,
 							Primary: true,
 							OnClick: func() { app.OpenServerEditor(nil) },
 						},
 						Search:       searchQuery,
-						SearchPrompt: "Search servers",
+						SearchPrompt: app.TLoc(loc, i18n.KeyHomeSearchServers),
 					})
 					return
 				}
@@ -311,10 +354,10 @@ func Page(app *state.AppState) ui.Element {
 				).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 						ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							theme.SearchField(searchQuery, "Search servers", 0)
+							theme.SearchField(searchQuery, app.TLoc(loc, i18n.KeyHomeSearchServers), 0)
 						})
-						theme.IconButton(theme.IconRefreshCW, "Refresh All", theme.ButtonGhost, theme.ButtonRegular, refreshAll)
-						theme.IconButton(theme.IconPlus, "New Server", theme.ButtonPrimary, theme.ButtonRegular, func() {
+						theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyHomeRefreshAll), theme.ButtonGhost, theme.ButtonRegular, refreshAll)
+						theme.IconButton(theme.IconPlus, app.TLoc(loc, i18n.KeyHomeNewServer), theme.ButtonPrimary, theme.ButtonRegular, func() {
 							app.OpenServerEditor(nil)
 						})
 					})
@@ -348,7 +391,7 @@ func Page(app *state.AppState) ui.Element {
 						s.PaddingBottom(theme.S6),
 					).Children(func() {
 						filtered := func() []domain.Machine {
-							return FilterMachines(app.Machines.Get(), groupFilter.Get(), searchQuery.Get())
+							return FilterMachines(app.Machines.Get(), effectiveGroup.Get(), searchQuery.Get())
 						}
 						hasAny := ui.NewMemo(func() bool { return len(filtered()) > 0 })
 
@@ -373,25 +416,27 @@ func Page(app *state.AppState) ui.Element {
 								})
 							})
 						}, func() {
-							ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
-								theme.EmptyStateIcon(
-									theme.IconServer,
-									"Save a server to reach it in one click",
-									func() string { return app.T(i18n.KeyHomeEmpty) },
-									"New Server",
-									func() { app.OpenServerEditor(nil) },
-								)
-							}, func() {
-								theme.EmptyStateIcon(
-									theme.IconSearch,
-									"No matching servers",
-									"Try clearing the search query or choosing a different group.",
-									"Reset Filters",
-									func() {
-										searchQuery.Set("")
-										groupFilter.Set("")
-									},
-								)
+							ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+								ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
+									theme.EmptyStateIcon(
+										theme.IconServer,
+										app.TLoc(loc, i18n.KeyHomeEmptyTitle),
+										app.TLoc(loc, i18n.KeyHomeEmpty),
+										app.TLoc(loc, i18n.KeyHomeNewServer),
+										func() { app.OpenServerEditor(nil) },
+									)
+								}, func() {
+									theme.EmptyStateIcon(
+										theme.IconSearch,
+										app.TLoc(loc, i18n.KeyHomeNoMatching),
+										app.TLoc(loc, i18n.KeyHomeNoMatchingDesc),
+										app.TLoc(loc, i18n.KeyCommonResetFilters),
+										func() {
+											searchQuery.Set("")
+											groupFilter.Set("")
+										},
+									)
+								})
 							})
 						})
 					})
@@ -464,19 +509,19 @@ func renderStatusCard(
 	}
 
 	buildCardMenu := func(menu *ui.Menu) {
-		menu.Item("Open Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+		menu.Item(app.TPeek(i18n.KeyHomeOpenTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 			app.OpenTerminalForMachine(mid)
 		})
-		menu.Item("Open Files").Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+		menu.Item(app.TPeek(i18n.KeyHomeOpenFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
 			app.OpenSFTPForMachine(mid)
 		})
-		menu.Item("Open Live Monitor").Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+		menu.Item(app.TPeek(i18n.KeyHomeOpenMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
 			app.OpenMonitorForMachine(mid)
 		})
 		menu.Separator()
-		menu.Item("Inspect").Icon(theme.MenuIcon(theme.IconGauge)).OnClick(selectCard)
-		menu.Item("Refresh Status").Icon(theme.MenuIcon(theme.IconRefreshCW)).OnClick(refreshOne)
-		menu.Item("Edit Server").Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+		menu.Item(app.TPeek(i18n.KeyHomeInspect)).Icon(theme.MenuIcon(theme.IconGauge)).OnClick(selectCard)
+		menu.Item(app.TPeek(i18n.KeyHomeRefreshStatus)).Icon(theme.MenuIcon(theme.IconRefreshCW)).OnClick(refreshOne)
+		menu.Item(app.TPeek(i18n.KeyHomeEditServer)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
 			idCopy := mid
 			app.OpenServerEditor(&idCopy)
 		})
@@ -501,7 +546,7 @@ func renderStatusCard(
 				if app.MetricsByMachine.Get()[mid] != nil {
 					return theme.ToneOK
 				}
-				if refreshingAll.Get() {
+				if app.MonitorPolling.Get()[mid] || refreshingAll.Get() {
 					return theme.ToneWarn
 				}
 				return theme.ToneNeutral
@@ -649,21 +694,30 @@ func renderStatusCard(
 				ui.Show(func() bool { return !app.Preferences.Get().LiveMonitorEnabled }, func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 						theme.Icon(theme.IconActivity, 14, s.Palette.TextMuted)
-						ui.Text("Live status is off in Settings.").Style(theme.FHelp, s.Grow(1))
+						ui.Text(func() string { return app.T(i18n.KeyHomeLiveOffHint) }).Style(theme.FHelp, s.Grow(1))
 					})
 				}, func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 						if !hasCreds {
 							theme.Icon(theme.IconKeyRound, 14, s.Palette.TextMuted)
-							ui.Text("Add a password or key to see live status.").Style(theme.FHelp, s.Grow(1))
-							theme.SmallButton("Edit Server", theme.ButtonSecondary, func() {
+							ui.Text(func() string { return app.T(i18n.KeyHomeNoCredsHint) }).Style(theme.FHelp, s.Grow(1))
+							theme.SmallButton(func() string { return app.T(i18n.KeyHomeEditServer) }, theme.ButtonSecondary, func() {
 								idCopy := mid
 								app.OpenServerEditor(&idCopy)
 							})
 							return
 						}
-						ui.Spinner()
-						ui.Text("Connecting…").Style(theme.FHelp, s.Grow(1))
+						isPolling := func() bool {
+							return app.MonitorPolling.Get()[mid] || refreshingAll.Get()
+						}
+						ui.Show(isPolling, func() {
+							ui.Spinner()
+							ui.Text(func() string { return app.T(i18n.KeyHomeConnecting) }).Style(theme.FHelp, s.Grow(1))
+						}, func() {
+							theme.Icon(theme.IconActivity, 14, s.Palette.TextMuted)
+							ui.Text(func() string { return app.T(i18n.KeyHomeNoLiveData) }).Style(theme.FHelp, s.Grow(1))
+							theme.SmallButton(func() string { return app.T(i18n.KeyCommonRefresh) }, theme.ButtonSecondary, refreshOne)
+						})
 					})
 				})
 			})

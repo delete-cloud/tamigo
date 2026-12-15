@@ -62,7 +62,7 @@ Read tools set `readOnlyHint: true` and do not require interactive approval.
 
 ### Action & Write Tools (15)
 
-All action and write tools require user approval in Tamigo's UI and accept an optional `task` parameter (e.g. `"Install nginx"`) so related steps are grouped into one readable activity entry across devices. Destructive `remove_*` tools set `destructiveHint: true`.
+The 14 operational and mutation tools require interactive user approval in Tamigo's UI; `log_activity` writes a scrubbed agent-reported activity entry directly (after validating target hosts) without prompting. All action and write tools accept an optional `task` parameter (e.g. `"Install nginx"`) so related steps are grouped into one readable activity entry across devices. Destructive `remove_*` tools set `destructiveHint: true`.
 
 | Category | Tool | Description |
 | :--- | :--- | :--- |
@@ -80,7 +80,7 @@ All action and write tools require user approval in Tamigo's UI and accept an op
 | **Port Forwards** | `start_port_forward` | Start a configured port forward. |
 | **Port Forwards** | `stop_port_forward` | Stop a running port forward. |
 | **Port Forwards** | `remove_port_forward` | Remove a configured port forward. |
-| **Activity** | `log_activity` | Record changes made outside Tamigo (your own `ssh`, `scp`, deploy tool) into shared server history. |
+| **Activity** | `log_activity` | Record changes made outside Tamigo (your own `ssh`, `scp`, deploy tool) into shared server history (no interactive approval prompt; inputs are scrubbed). |
 
 ---
 
@@ -95,7 +95,7 @@ Secrets (`password`, `private_key`, `passphrase`) can be passed into `add_host`,
 
 ### Device-Local Per-Action Approvals
 
-Every action/write tool checks `ApprovalManager` before executing:
+All 14 operational and mutation tools check `ApprovalManager` before executing (`log_activity` records scrubbed activity directly without a prompt):
 - **Scopes:** `once` (single call), `hour` (1-hour window for that MCP client), or `always` (persisted locally and revocable at any time in **Settings → MCP & Approvals**).
 - **Timeout:** Prompts time out after `5 minutes` (`DefaultApprovalTimeout`) if unanswered.
 - **Strictly device-local:** Approvals are **never** included in OpenDAL encrypted sync snapshots.
@@ -104,7 +104,7 @@ Every action/write tool checks `ApprovalManager` before executing:
 
 | Platform | Transport | Default Path / Env Override | Peer Authentication |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Unix domain socket (`0600`) | `~/Library/Application Support/sb.moe.tamigo/agent.sock` (`TAMIGO_MCP_SOCKET` / `TAMIGO_SOCKET`) | `LOCAL_PEERCRED` same-UID check |
-| **Linux** | Unix domain socket (`0600`) | `$XDG_RUNTIME_DIR/tamigo/agent.sock` or `$XDG_CONFIG_HOME/tamigo/agent.sock` (`TAMIGO_MCP_SOCKET` / `TAMIGO_SOCKET`) | `SO_PEERCRED` same-UID check |
-| **Windows** | `127.0.0.1` loopback TCP | `%LocalAppData%\Tamigo\agent.endpoint` (`0600`, `TAMIGO_MCP_ENDPOINT`) | Per-session random bearer token |
+| **macOS** | Unix domain socket (`0600`) | `~/Library/Application Support/sb.moe.tamigo/agent.sock` (`TAMIGO_MCP_SOCKET` / `TAMIGO_SOCKET`, legacy `TAMIO_*` fallback) | `LOCAL_PEERCRED` same-UID check |
+| **Linux** | Unix domain socket (`0600`) | `$XDG_RUNTIME_DIR/tamigo/agent.sock` or `$XDG_CONFIG_HOME/tamigo/agent.sock` (`TAMIGO_MCP_SOCKET` / `TAMIGO_SOCKET`, legacy `TAMIO_*` fallback) | `SO_PEERCRED` same-UID check |
+| **Windows** | `127.0.0.1` loopback TCP | `%LocalAppData%\Tamigo\agent.endpoint` (`0600`, `TAMIGO_MCP_ENDPOINT`, legacy `TAMIO_MCP_ENDPOINT` fallback) | Per-session random bearer token |
 | **iOS / Android** | Disabled | — | Returns `ErrUnsupportedPlatform` |

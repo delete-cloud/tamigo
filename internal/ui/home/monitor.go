@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -49,12 +50,33 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 	})
 
 	// Switch session tool whenever user selects Terminal or Files in the centered toolbar switcher.
-	ui.Effect(func() {
-		next := toolSel.Get()
+	ui.Watch(toolSel.Get, func(next, _ state.ServerTool) {
 		if next != state.ToolMonitor && machineID != uuid.Nil {
 			app.SwitchServerTool(machineID, next)
 		}
 	})
+
+	// Trigger an initial background full-scope refresh on mount when live monitoring is
+	// enabled, credentials exist, and no recent snapshot is cached yet.
+	if machineID != uuid.Nil && app.Preferences.Peek().LiveMonitorEnabled {
+		if m, ok := app.MachineByID(machineID); ok && MachineHasCredentials(m) {
+			cached := app.MetricsByMachine.Peek()[machineID]
+			interval := time.Duration(max(1, app.Preferences.Peek().MonitorIntervalSeconds)) * time.Second
+			if cached == nil || (!cached.CollectedAt.IsZero() && time.Since(cached.CollectedAt) > interval) {
+				uiCtx := ui.Current()
+				refreshing.Set(true)
+				mountCtx, cancelMount := context.WithTimeout(context.Background(), 20*time.Second)
+				ui.OnCleanup(cancelMount)
+				go func() {
+					defer cancelMount()
+					_, _ = app.RefreshMetrics(mountCtx, machineID, domain.MonitorScopeFull)
+					if uiCtx != nil {
+						uiCtx.Post(func() { refreshing.Set(false) })
+					}
+				}()
+			}
+		}
+	}
 
 	findMachine := func() (domain.Machine, bool) {
 		for _, m := range app.Machines.Get() {
@@ -102,20 +124,22 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 					if m, ok := findMachine(); ok {
 						return MachineDisplayTitle(m)
 					}
-					return "Server Monitor"
+					return app.T(i18n.KeyMonitorTitle)
 				}).Style(theme.FBodyStrong, s.SingleLine(true))
 			})
 		},
 		Center: func() {
-			theme.Tabs(toolSel, []theme.Option[state.ServerTool]{
-				{Value: state.ToolTerminal, Label: "Terminal", Icon: theme.IconSquareTerminal},
-				{Value: state.ToolFiles, Label: "Files", Icon: theme.IconFolder},
-				{Value: state.ToolMonitor, Label: "Monitor", Icon: theme.IconActivity},
+			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+				theme.Tabs(toolSel, []theme.Option[state.ServerTool]{
+					{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
+					{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
+					{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
+				})
 			})
 		},
 		Trailing: func() {
-			theme.IconButton(theme.IconRefreshCW, "Refresh Monitor", theme.ButtonGhost, theme.ButtonRegular, refreshNow)
-			theme.IconButton(theme.IconX, "Close Monitor", theme.ButtonGhost, theme.ButtonRegular, func() {
+			theme.IconButton(theme.IconRefreshCW, app.TPeek(i18n.KeyMonitorRefresh), theme.ButtonGhost, theme.ButtonRegular, refreshNow)
+			theme.IconButton(theme.IconX, app.TPeek(i18n.KeyMonitorClose), theme.ButtonGhost, theme.ButtonRegular, func() {
 				app.CloseMonitorForMachine(machineID)
 			})
 		},
@@ -128,7 +152,7 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 					if m, ok := findMachine(); ok {
 						return MachineDisplayTitle(m)
 					}
-					return "Server Monitor"
+					return app.T(i18n.KeyMonitorTitle)
 				}).Style(theme.FPageTitle)
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 					ui.DynamicOn(func() string {
@@ -156,31 +180,33 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 
 		// MonitorFacts strip: Hostname | OS | Uptime | Address.
 		theme.Card(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S4), s.Wrap(true)).Children(func() {
-				theme.Fact("Hostname", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.Hostname != "" {
-						return info.System.Hostname
-					}
-					return "—"
-				}, nil, s.Color{})
-				theme.Fact("OS", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.ReleaseName != "" {
-						return FormatOSBadge(info.System.ReleaseName)
-					}
-					return "—"
-				}, nil, s.Color{})
-				theme.Fact("Uptime", func() string {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return FormatDuration(info.System.UptimeSec)
-					}
-					return "—"
-				}, nil, s.Color{})
-				theme.Fact("Address", func() string {
-					if m, ok := findMachine(); ok {
-						return m.RemoteAddress
-					}
-					return "—"
-				}, nil, s.Color{})
+			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S4), s.Wrap(true)).Children(func() {
+					theme.Fact(app.TLoc(loc, i18n.KeyMonitorHostname), func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.Hostname != "" {
+							return info.System.Hostname
+						}
+						return "—"
+					}, nil, s.Color{})
+					theme.Fact(app.TLoc(loc, i18n.KeyMonitorOS), func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.ReleaseName != "" {
+							return FormatOSBadge(info.System.ReleaseName)
+						}
+						return "—"
+					}, nil, s.Color{})
+					theme.Fact(app.TLoc(loc, i18n.KeyMonitorUptime), func() string {
+						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+							return FormatDuration(info.System.UptimeSec)
+						}
+						return "—"
+					}, nil, s.Color{})
+					theme.Fact(app.TLoc(loc, i18n.KeyMonitorAddress), func() string {
+						if m, ok := findMachine(); ok {
+							return m.RemoteAddress
+						}
+						return "—"
+					}, nil, s.Color{})
+				})
 			})
 		}, s.Padding(theme.S3))
 	}
@@ -222,13 +248,15 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 				})
 			})
 		}, func() {
-			theme.EmptyStateIcon(
-				theme.IconActivity,
-				"Waiting for live telemetry",
-				"Refresh to collect live CPU, memory, disk, network, and GPU readings from this server.",
-				"Refresh Now",
-				refreshNow,
-			)
+			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+				theme.EmptyStateIcon(
+					theme.IconActivity,
+					app.TLoc(loc, i18n.KeyMonitorWaiting),
+					app.TLoc(loc, i18n.KeyMonitorWaitingDesc),
+					app.TLoc(loc, i18n.KeyMonitorRefreshNow),
+					refreshNow,
+				)
+			})
 		})
 	})
 }

@@ -313,6 +313,14 @@ func (e *editorController) save(connectAfter bool) {
 		m.SetStartupSnippet(nil)
 	}
 
+	// Validate base machine fields (address, port, etc.) BEFORE creating any
+	// side-effect private password or agent identity in the vault.
+	m.AssociatedIdentity = nil
+	if err := m.Validate(); err != nil {
+		e.editorErr.Set(err.Error())
+		return
+	}
+
 	// Resolve credentials binding cleanly (fail-fast on missing password for Password mode).
 	var newPrivateID *uuid.UUID
 	switch e.cred.Peek() {
@@ -487,9 +495,27 @@ func EditorHost(app *state.AppState) ui.Element {
 				s.Background(theme.CScrim),
 				s.Align(s.Center),
 				s.Justify(s.Center),
-				s.Padding(func() float32 {
+				s.PaddingTop(func() float32 {
 					if isCompact.Get() {
-						return 0
+						return ui.Current().SafeArea().Get().Top
+					}
+					return theme.S5
+				}),
+				s.PaddingBottom(func() float32 {
+					if isCompact.Get() {
+						return ui.Current().SafeArea().Get().Bottom
+					}
+					return theme.S5
+				}),
+				s.PaddingLeft(func() float32 {
+					if isCompact.Get() {
+						return ui.Current().SafeArea().Get().Left
+					}
+					return theme.S5
+				}),
+				s.PaddingRight(func() float32 {
+					if isCompact.Get() {
+						return ui.Current().SafeArea().Get().Right
 					}
 					return theme.S5
 				}),
@@ -548,6 +574,7 @@ func (e *editorController) dialogBody() {
 	}, slices.Equal)
 
 	// Header (52pt height, 18pt bold SheetTitle + circular close button)
+	loc := e.app.Locale.Peek()
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Height(theme.ToolbarBand),
@@ -558,11 +585,11 @@ func (e *editorController) dialogBody() {
 	).Children(func() {
 		ui.Text(func() string {
 			if e.editingID.Get() == uuid.Nil {
-				return "New Server"
+				return e.app.T(i18n.KeyServersNewServer)
 			}
-			return "Edit Server"
+			return e.app.T(i18n.KeyServersEditServer)
 		}).Style(theme.FSheetTitle)
-		theme.IconButton(theme.IconX, "Close", theme.ButtonGhost, theme.ButtonRegular, e.requestClose)
+		theme.IconButton(theme.IconX, e.app.TLoc(loc, i18n.KeyCommonClose), theme.ButtonGhost, theme.ButtonRegular, e.requestClose)
 	})
 
 	theme.Hairline(false)
@@ -578,12 +605,12 @@ func (e *editorController) dialogBody() {
 			s.Justify(s.SpaceBetween),
 			s.Gap(theme.S2),
 		).Children(func() {
-			ui.Text("Discard unsaved changes?").Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
+			ui.Text(func() string { return e.app.T(i18n.KeyServersDiscardPrompt) }).Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-				theme.SmallButton("Keep Editing", theme.ButtonSecondary, func() {
+				theme.SmallButton(func() string { return e.app.T(i18n.KeyServersKeepEditing) }, theme.ButtonSecondary, func() {
 					e.confirmDiscard.Set(false)
 				})
-				theme.SmallButton("Discard", theme.ButtonDanger, e.forceClose)
+				theme.SmallButton(func() string { return e.app.T(i18n.KeyServersDiscard) }, theme.ButtonDanger, e.forceClose)
 			})
 		})
 		theme.Hairline(false)
@@ -622,17 +649,17 @@ func (e *editorController) dialogBody() {
 			})
 
 			// General Section
-			editorSection("General", func() {
+			editorSection(e.app.TLoc(loc, i18n.KeyServersSecGeneral), func() {
 				theme.DividedStack(
 					func() {
-						editorRow("Label", func() {
+						editorRow(e.app.TLoc(loc, i18n.KeyServersLabel), func() {
 							theme.TextField(e.label, "prod-web-01", false).Label("Server label")
 						})
 					},
 					func() {
-						editorRow("Group", func() {
+						editorRow(e.app.TLoc(loc, i18n.KeyCommonGroup), func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-								theme.TextField(e.group, "None", false).Label("Server group").Style(s.Grow(1))
+								theme.TextField(e.group, e.app.TLoc(loc, i18n.KeyCommonNone), false).Label("Server group").Style(s.Grow(1))
 								ui.Show(func() bool { return len(existingGroups.Get()) > 0 }, func() {
 									ui.ButtonBase().Style(
 										s.Width(theme.ControlHeight),
@@ -657,7 +684,7 @@ func (e *editorController) dialogBody() {
 						})
 					},
 					func() {
-						editorRow("Tags", func() {
+						editorRow(e.app.TLoc(loc, i18n.KeyServersTags), func() {
 							theme.TextField(e.tags, "prod, tokyo", false).Label("Server tags")
 						})
 					},
@@ -665,15 +692,15 @@ func (e *editorController) dialogBody() {
 			})
 
 			// SSH Section
-			editorSection("SSH", func() {
+			editorSection(e.app.TLoc(loc, i18n.KeyServersSecSSH), func() {
 				theme.DividedStack(
 					func() {
-						editorRow("Username", func() {
+						editorRow(e.app.TLoc(loc, i18n.KeyServersUsername), func() {
 							theme.TextField(e.username, domain.DefaultSSHUsername, true).Label("SSH username")
 						})
 					},
 					func() {
-						editorRow("Port", func() {
+						editorRow(e.app.TLoc(loc, i18n.KeyServersPort), func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 								theme.TextField(e.port, "22", true).Label("SSH port").Style(s.Width(96), s.Shrink(0))
 								ui.Show(func() bool { return !isValidPortString(e.port.Get()) }, func() {
@@ -686,14 +713,14 @@ func (e *editorController) dialogBody() {
 			})
 
 			// Credentials Section
-			editorSection("Credentials", func() {
+			editorSection(e.app.TLoc(loc, i18n.KeyServersSecCredentials), func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-					editorRow("Sign in with", func() {
+					editorRow(e.app.TLoc(loc, i18n.KeyServersSignInWith), func() {
 						theme.Segmented(e.cred, []theme.Option[credMode]{
-							{Value: credIdentity, Label: "Identity"},
-							{Value: credPassword, Label: "Password"},
-							{Value: credAgent, Label: "Agent"},
-							{Value: credNone, Label: "None"},
+							{Value: credIdentity, Label: e.app.TLoc(loc, i18n.KeyServersCredIdentity)},
+							{Value: credPassword, Label: e.app.TLoc(loc, i18n.KeyServersCredPassword)},
+							{Value: credAgent, Label: e.app.TLoc(loc, i18n.KeyServersCredAgent)},
+							{Value: credNone, Label: e.app.TLoc(loc, i18n.KeyServersCredNone)},
 						}, true)
 					})
 
@@ -727,7 +754,7 @@ func (e *editorController) dialogBody() {
 								theme.HelpText("Authenticates via your local SSH agent. Private keys never enter Tamigo.", false)
 							})
 						default: // credIdentity
-							ui.DynamicOn(func() int { return len(e.app.Identities.Get()) }, func(_ int) {
+							ui.DynamicOn(e.identitiesDigest, func(_ string) {
 								opts := e.sharedIdentityOptions()
 								editorRow("Key / Identity", func() {
 									theme.Picker(e.identityID, opts).Style(s.Width(s.Fill))
@@ -739,8 +766,13 @@ func (e *editorController) dialogBody() {
 									ui.Show(func() bool { return e.selectedPublicKey() != "" }, func() {
 										theme.SmallButton("Copy Public Key", theme.ButtonSecondary, func() {
 											if pub := e.selectedPublicKeyPeek(); pub != "" {
-												ui.Current().WriteClipboard(pub)
-												e.app.ShowToast("Copied public key", theme.ToneOK)
+												ui.Current().WriteClipboardThen(pub, func(err error) {
+													if err != nil {
+														e.app.ShowToast("Copy failed: "+err.Error(), theme.ToneDanger)
+														return
+													}
+													e.app.ShowToast("Copied public key", theme.ToneOK)
+												})
 											}
 										})
 									})
@@ -768,43 +800,43 @@ func (e *editorController) dialogBody() {
 					}, func() {
 						theme.Icon(theme.IconChevronRight, 11, s.Palette.TextMuted)
 					})
-					theme.CapsLabel("Advanced", s.Color{})
+					theme.CapsLabel(e.app.TLoc(loc, i18n.KeyServersSecAdvanced), s.Color{})
 				})
 
 				ui.Show(e.showsAdvanced, func() {
 					theme.DividedStack(
 						func() {
-							editorRow("SFTP folder", func() {
+							editorRow(e.app.TLoc(loc, i18n.KeyServersSFTPFolder), func() {
 								theme.TextField(e.sftpStartDir, "Home folder", true).Label("SFTP Start Directory")
 							})
 						},
 						func() {
-							ui.DynamicOn(func() int { return len(e.app.Snippets.Get()) }, func(_ int) {
-								editorRow("Startup snippet", func() {
+							ui.DynamicOn(e.snippetsDigest, func(_ string) {
+								editorRow(e.app.TLoc(loc, i18n.KeyServersStartupSnippet), func() {
 									theme.Picker(e.snippetID, e.snippetOptions()).Style(s.Width(s.Fill))
 								})
 							})
 						},
 						func() {
-							editorRow("Proxy command", func() {
+							editorRow(e.app.TLoc(loc, i18n.KeyServersProxyCommand), func() {
 								theme.TextField(e.proxyCommand, "cloudflared access ssh --hostname %h", true).Label("ProxyCommand")
 							})
 						},
 						func() {
 							theme.SwitchRow(
-								"Shell integration",
-								"Files follows the terminal's folder via OSC 7; nothing is changed on the server.",
+								e.app.TLoc(loc, i18n.KeyServersShellIntegration),
+								e.app.TLoc(loc, i18n.KeyServersShellIntegDesc),
 								e.shellIntegration,
 							)
 						},
 						func() {
-							editorRow("Comment", func() {
+							editorRow(e.app.TLoc(loc, i18n.KeyCommonComment), func() {
 								theme.TextField(e.comment, "Optional notes", false).Label("Server comment")
 							})
 						},
 						func() {
 							ui.Show(func() bool { return e.lastBanner.Get() != "" }, func() {
-								editorRow("Last banner", func() {
+								editorRow(e.app.TLoc(loc, i18n.KeyServersLastBanner), func() {
 									theme.Box(func() {
 										ui.Text(e.lastBanner).Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
 									})
@@ -834,9 +866,9 @@ func (e *editorController) dialogBody() {
 				return strings.TrimSpace(e.address.Get()) != "" && isValidPortString(e.port.Get())
 			}, func() {
 				theme.Icon(theme.IconCheck, 13, theme.CSuccess)
-				ui.Text("Ready").Style(theme.FHelp, s.TextColor(theme.CSuccess))
+				ui.Text(func() string { return e.app.T(i18n.KeyCommonReady) }).Style(theme.FHelp, s.TextColor(theme.CSuccess))
 			}, func() {
-				ui.Text("Enter address to save").Style(theme.FHelp)
+				ui.Text(func() string { return e.app.T(i18n.KeyServersEnterAddrToSave) }).Style(theme.FHelp)
 			})
 		})
 
@@ -844,17 +876,46 @@ func (e *editorController) dialogBody() {
 			theme.Button(func() string { return e.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
 				e.save(false)
 			})
-			theme.Button("Connect", theme.ButtonPrimary, func() {
+			theme.Button(func() string { return e.app.T(i18n.KeyCommonConnect) }, theme.ButtonPrimary, func() {
 				e.save(true)
 			})
 		})
 	})
 }
 
+func (e *editorController) identitiesDigest() string {
+	var b strings.Builder
+	for _, id := range e.app.Identities.Get() {
+		if id.IsPrivate {
+			continue
+		}
+		b.WriteString(id.ID.String())
+		b.WriteByte(':')
+		b.WriteString(id.DisplayName)
+		b.WriteByte(':')
+		b.WriteString(id.KeyAlgorithm)
+		b.WriteByte(':')
+		b.WriteString(string(id.AuthKind))
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+func (e *editorController) snippetsDigest() string {
+	var b strings.Builder
+	for _, sn := range e.app.Snippets.Get() {
+		b.WriteString(sn.ID.String())
+		b.WriteByte(':')
+		b.WriteString(sn.Name)
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
 func (e *editorController) sharedIdentityOptions() []theme.Option[string] {
 	all := e.app.Identities.Peek()
 	opts := make([]theme.Option[string], 0, len(all)+1)
-	opts = append(opts, theme.Option[string]{Value: "", Label: "None / Automatic"})
+	opts = append(opts, theme.Option[string]{Value: "", Label: "Select an identity…"})
 	for _, id := range all {
 		if id.IsPrivate {
 			continue

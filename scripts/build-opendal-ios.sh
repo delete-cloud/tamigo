@@ -9,19 +9,42 @@ CRATE_DIR="$ROOT_DIR/internal/opendalnative/desktopffi/rust"
 SWIFT_DIR="$ROOT_DIR/internal/opendalnative/mobilebridge/swift"
 OUT_XCF="${OUT_XCF:-$SWIFT_DIR/TamioOpenDAL.xcframework}"
 PROFILE="${PROFILE:-release}"
-RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
+EXPLICIT_TOOLCHAIN="${RUST_TOOLCHAIN:-}"
+RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-stable}"
 IOS_MIN_VERSION="${IOS_MIN_VERSION:-17.0}"
 
-if [ -x "/opt/homebrew/opt/rustup/bin/rustup" ]; then
-  export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-  export RUSTC="$(/opt/homebrew/opt/rustup/bin/rustup which --toolchain "${RUST_TOOLCHAIN}" rustc)"
-  CARGO_CMD="/opt/homebrew/opt/rustup/bin/rustup run ${RUST_TOOLCHAIN} cargo"
-elif command -v rustup >/dev/null 2>&1; then
-  export RUSTC="$(rustup which --toolchain "${RUST_TOOLCHAIN}" rustc)"
-  CARGO_CMD="rustup run ${RUST_TOOLCHAIN} cargo"
-else
-  CARGO_CMD="cargo"
-fi
+select_cargo() {
+  local rustup_bin=""
+  if [ -x "/opt/homebrew/opt/rustup/bin/rustup" ]; then
+    export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+    rustup_bin="/opt/homebrew/opt/rustup/bin/rustup"
+  elif command -v rustup >/dev/null 2>&1; then
+    rustup_bin="$(command -v rustup)"
+  fi
+
+  if [ -n "$rustup_bin" ]; then
+    if "$rustup_bin" which --toolchain "$RUST_TOOLCHAIN" rustc >/dev/null 2>&1; then
+      export RUSTC="$("$rustup_bin" which --toolchain "$RUST_TOOLCHAIN" rustc)"
+      CARGO_CMD="$rustup_bin run $RUST_TOOLCHAIN cargo"
+      return
+    fi
+    if [ -n "$EXPLICIT_TOOLCHAIN" ]; then
+      echo "Requested RUST_TOOLCHAIN='${EXPLICIT_TOOLCHAIN}' is not installed in rustup" >&2
+      exit 1
+    fi
+  fi
+
+  if command -v cargo >/dev/null 2>&1; then
+    CARGO_CMD="cargo"
+    return
+  fi
+
+  echo "cargo is required (install Rust via https://rustup.rs)" >&2
+  exit 1
+}
+
+select_cargo
+
 PROFILE_FLAG=()
 if [ "$PROFILE" = "release" ]; then
   PROFILE_FLAG=(--release)

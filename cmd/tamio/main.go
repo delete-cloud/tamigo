@@ -1,11 +1,10 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
-	"time"
+	"strings"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
@@ -24,7 +23,15 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const appVersion = "0.1.1"
+const defaultAppVersion = "0.1.1"
+
+func resolveAppVersion() string {
+	v := strings.TrimSpace(mygo.App.Version())
+	if v == "" || v == "(devel)" {
+		return defaultAppVersion
+	}
+	return v
+}
 
 func buildPages() app.Pages {
 	return app.Pages{
@@ -50,13 +57,16 @@ func bootstrapAppState(dataDir string, ks store.KeyStore, startMCP bool) (*state
 	st, err := state.NewAppState(state.Options{
 		Vault:         v,
 		Catalog:       i18n.Default(),
-		ServerVersion: appVersion,
+		ServerVersion: resolveAppVersion(),
 	})
 	if err != nil {
 		_ = v.Close()
 		return nil, fmt.Errorf("tamigo: initialize app state: %w", err)
 	}
-	if startMCP {
+	if app.BuildLockSupport() && st.BiometricLockEnabled() {
+		st.SetLocked(true)
+	}
+	if startMCP && st.MCPEnabled() {
 		if err := st.StartMCPServer(); err != nil && !errors.Is(err, mcp.ErrUnsupportedPlatform) {
 			log.Printf("tamigo: MCP server did not auto-start: %v", err)
 		}
@@ -116,23 +126,20 @@ func main() {
 			log.Fatalf("tamigo: bootstrap failed: %v", err)
 		}
 		appState = st
+		st.StartLiveMonitor()
+		st.TriggerAutoSyncNow()
 
 		mygo.App.OnDidResignActive(func() {
+			if app.BuildLockSupport() && st.BiometricLockEnabled() {
+				st.SetLocked(true)
+			}
 			if err := st.Vault().Flush(); err != nil && !errors.Is(err, store.ErrReadOnly) {
 				log.Printf("tamigo: flush on resign active: %v", err)
 			}
 		})
 
 		mygo.App.OnDidBecomeActive(func() {
-			prof := st.ActiveBackupProfile()
-			if prof == nil || !prof.AutoSync || !st.HasSyncPassphrase() {
-				return
-			}
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-				defer cancel()
-				_, _ = st.TriggerSync(ctx)
-			}()
+			st.TriggerAutoSyncNow()
 		})
 
 		mygo.App.OnQuit(func() {

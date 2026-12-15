@@ -475,8 +475,8 @@ func TestStrictTOFUHostKeyVerification(t *testing.T) {
 	_ = c1.Close()
 
 	algos, err := checker.PreferredAlgorithms(srv.host, srv.port)
-	if err != nil || len(algos) != 1 || algos[0] != "ssh-ed25519" {
-		t.Fatalf("PreferredAlgorithms = (%v, %v), want [ssh-ed25519]", algos, err)
+	if err != nil || len(algos) == 0 || algos[0] != "ssh-ed25519" {
+		t.Fatalf("PreferredAlgorithms = (%v, %v), want ssh-ed25519 first", algos, err)
 	}
 
 	// Second connect with same key succeeds.

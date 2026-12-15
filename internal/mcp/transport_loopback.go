@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -148,11 +149,26 @@ func (t *LoopbackTransport) Close() error {
 
 func (t *LoopbackTransport) acceptLoop() {
 	defer t.wg.Done()
+	defer func() {
+		t.mu.Lock()
+		t.running = false
+		t.mu.Unlock()
+	}()
+	var backoff time.Duration
 	for {
 		conn, err := t.listener.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) || t.ctx.Err() != nil || !t.IsRunning() {
+				return
+			}
+			var ok bool
+			backoff, ok = waitAcceptBackoff(t.ctx, backoff)
+			if !ok {
+				return
+			}
+			continue
 		}
+		backoff = 0
 		t.mu.Lock()
 		if !t.running {
 			t.mu.Unlock()
@@ -225,7 +241,8 @@ func readUnbufferedLine(r io.Reader, limit int) (string, error) {
 	}
 }
 
-// ReadLoopbackEndpoint reads and validates a 0600 loopback endpoint file.
+// ReadLoopbackEndpoint reads and validates a loopback endpoint file, enforcing
+// that the address resolves to a literal loopback IP with a valid TCP port.
 func ReadLoopbackEndpoint(path string) (LoopbackEndpoint, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -235,9 +252,28 @@ func ReadLoopbackEndpoint(path string) (LoopbackEndpoint, error) {
 	if err := json.Unmarshal(data, &ep); err != nil {
 		return LoopbackEndpoint{}, fmt.Errorf("parse loopback endpoint %s: %w", path, err)
 	}
-	if strings.TrimSpace(ep.Address) == "" || strings.TrimSpace(ep.Token) == "" {
+	addr := strings.TrimSpace(ep.Address)
+	tok := strings.TrimSpace(ep.Token)
+	if addr == "" || tok == "" {
 		return LoopbackEndpoint{}, fmt.Errorf("loopback endpoint %s missing address or token", path)
 	}
+	if strings.ContainsAny(tok, "\r\n") {
+		return LoopbackEndpoint{}, fmt.Errorf("loopback endpoint %s contains invalid token", path)
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return LoopbackEndpoint{}, fmt.Errorf("invalid loopback endpoint address %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return LoopbackEndpoint{}, fmt.Errorf("invalid loopback endpoint port %q", portStr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return LoopbackEndpoint{}, fmt.Errorf("loopback endpoint address %q must be a loopback IP", addr)
+	}
+	ep.Address = addr
+	ep.Token = tok
 	return ep, nil
 }
 
@@ -287,9 +323,11 @@ func writeEndpointFile(path string, ep LoopbackEndpoint) error {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	// Apply owner-only permissions (0600 on Unix, protected owner-only NTFS DACL on Windows)
+	// BEFORE writing the bearer token so the secret is never exposed on disk.
+	if err := restrictEndpointFile(tmpPath); err != nil {
 		cleanup()
-		return fmt.Errorf("chmod temp endpoint file: %w", err)
+		return fmt.Errorf("restrict temp endpoint file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		cleanup()
@@ -307,9 +345,9 @@ func writeEndpointFile(path string, ep LoopbackEndpoint) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename endpoint file: %w", err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := restrictEndpointFile(path); err != nil {
 		_ = os.Remove(path)
-		return fmt.Errorf("chmod endpoint file: %w", err)
+		return fmt.Errorf("restrict endpoint file: %w", err)
 	}
 	return nil
 }

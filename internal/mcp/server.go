@@ -3,7 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -15,13 +15,16 @@ import (
 // Server implements Tamigo's MCP JSON-RPC 2.0 protocol, tool dispatch, per-action approvals,
 // task-grouped activity logging, and strict write-only secret guarantees.
 type Server struct {
-	backend       Backend
-	approvals     *ApprovalManager
-	activity      *ActivityLog
-	serverVersion string
-	deviceName    string
-	now           func() time.Time
-	definitions   []ToolDefinition
+	backend            Backend
+	approvals          *ApprovalManager
+	activity           *ActivityLog
+	serverVersion      string
+	deviceName         string
+	now                func() time.Time
+	definitions        []ToolDefinition
+	toolSem            chan struct{}
+	maxConnConcurrency int
+	maxRunOutputBytes  int
 }
 
 // NewServer constructs a configured MCP Server from Backend.
@@ -34,6 +37,7 @@ func NewServer(backend Backend) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	approvals.SetRequireClientTokenForAlways(backend.RequireClientTokenForAlways)
 	activity, err := NewActivityLog(backend.Activities, backend.OnActivityRecorded, now)
 	if err != nil {
 		return nil, err
@@ -50,14 +54,29 @@ func NewServer(backend Backend) (*Server, error) {
 			deviceName = "tamigo"
 		}
 	}
+	maxGlobalTools := backend.MaxConcurrentTools
+	if maxGlobalTools <= 0 {
+		maxGlobalTools = DefaultMaxGlobalConcurrentTools
+	}
+	maxConn := backend.MaxConnConcurrentRequests
+	if maxConn <= 0 {
+		maxConn = DefaultMaxConnConcurrentRequests
+	}
+	maxRunOut := backend.MaxRunOutputBytes
+	if maxRunOut <= 0 {
+		maxRunOut = DefaultMaxRunOutputBytes
+	}
 	return &Server{
-		backend:       backend,
-		approvals:     approvals,
-		activity:      activity,
-		serverVersion: version,
-		deviceName:    deviceName,
-		now:           now,
-		definitions:   ToolDefinitions(),
+		backend:            backend,
+		approvals:          approvals,
+		activity:           activity,
+		serverVersion:      version,
+		deviceName:         deviceName,
+		now:                now,
+		definitions:        ToolDefinitions(),
+		toolSem:            make(chan struct{}, maxGlobalTools),
+		maxConnConcurrency: maxConn,
+		maxRunOutputBytes:  maxRunOut,
 	}, nil
 }
 
@@ -114,10 +133,25 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 
 	switch req.Method {
 	case "initialize":
+		var clientName, clientToken string
 		if clientInfo, ok := params["clientInfo"].(map[string]any); ok {
 			if name, ok := argString(clientInfo, "name"); ok {
-				session.SetClientName(name)
+				clientName = name
 			}
+			if tok, ok := argString(clientInfo, "token"); ok && strings.TrimSpace(tok) != "" {
+				clientToken = tok
+			}
+		}
+		if clientToken == "" {
+			if meta, ok := params["_meta"].(map[string]any); ok {
+				if tok, ok := argString(meta, "clientToken"); ok && strings.TrimSpace(tok) != "" {
+					clientToken = tok
+				}
+			}
+		}
+		if !session.TryInitialize(clientName, clientToken) {
+			rpcErr = &rpcError{Code: rpcCodeInvalidRequest, Message: "Session is already initialized"}
+			break
 		}
 		requestedVersion := ProtocolVersion
 		if v, ok := argString(params, "protocolVersion"); ok && strings.TrimSpace(v) != "" {
@@ -146,6 +180,10 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 		result = map[string]any{"tools": s.definitions}
 
 	case "tools/call":
+		if !session.IsInitialized() {
+			rpcErr = &rpcError{Code: rpcCodeInvalidRequest, Message: "Session must be initialized before calling tools"}
+			break
+		}
 		toolName, _ := argString(params, "name")
 		var toolArgs map[string]any
 		if rawArgs, ok := params["arguments"].(map[string]any); ok {
@@ -153,7 +191,7 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 		} else {
 			toolArgs = map[string]any{}
 		}
-		result = s.callTool(ctx, toolName, toolArgs, session.ClientName())
+		result = s.callTool(ctx, toolName, toolArgs, session)
 
 	case "resources/list":
 		result = map[string]any{
@@ -170,12 +208,11 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 	case "resources/read":
 		uri, _ := argString(params, "uri")
 		if uri != HostsResourceURI && uri != LegacyHostsResourceURI {
-			rpcErr = &rpcError{Code: rpcCodeUnknownResource, Message: fmt.Sprintf("Unknown resource %s", uri)}
+			rpcErr = &rpcError{Code: rpcCodeUnknownResource, Message: "Unknown resource"}
 		} else {
 			hosts, err := s.listAgentHosts(ctx, nil)
 			if err != nil {
-				secrets := s.collectKnownSecrets(ctx, nil)
-				rpcErr = &rpcError{Code: rpcCodeInternalError, Message: RedactText(err.Error(), secrets)}
+				rpcErr = &rpcError{Code: rpcCodeInternalError, Message: RedactText(err.Error(), nil)}
 			} else {
 				encoded, err := encodePrettyJSON(hosts)
 				if err != nil {
@@ -195,7 +232,7 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 		}
 
 	default:
-		rpcErr = &rpcError{Code: rpcCodeMethodNotFound, Message: fmt.Sprintf("Method not found: %s", req.Method)}
+		rpcErr = &rpcError{Code: rpcCodeMethodNotFound, Message: "Method not found"}
 	}
 
 	if isNotification {
@@ -211,18 +248,37 @@ func (s *Server) HandleLine(ctx context.Context, line string, session *Session) 
 	return reply, true
 }
 
-func (s *Server) callTool(ctx context.Context, name string, args map[string]any, client string) toolCallResult {
+func (s *Server) callTool(ctx context.Context, name string, args map[string]any, session *Session) toolCallResult {
+	if s.toolSem != nil {
+		select {
+		case s.toolSem <- struct{}{}:
+			defer func() { <-s.toolSem }()
+		case <-ctx.Done():
+			return toolCallResult{
+				Content: []toolCallContent{{Type: "text", Text: "Request cancelled."}},
+				IsError: true,
+			}
+		}
+	}
+
 	task, _ := argString(args, "task")
 	state := &callState{
-		client: client,
-		task:   strings.TrimSpace(task),
+		session: session,
+		client:  session.ClientName(),
+		task:    strings.TrimSpace(task),
 	}
 
 	output, err := s.dispatchTool(ctx, name, args, state)
 	if err != nil {
-		secrets := s.collectKnownSecrets(ctx, state.inputSecrets)
-		msg := RedactText(formatToolErrorMessage(err), secrets)
-		s.recordPendingActivity(ctx, state, msg, nil, secrets)
+		msg := formatToolErrorMessage(err)
+		scopedSecrets := state.scopedSecrets()
+		if !isConstructedMCPError(err) {
+			// Scrub only downstream errors (SSH/command runner, storage, etc.) using
+			// strictly scoped secrets (input secrets + targeted hosts' own identities),
+			// never vault-wide secrets.
+			msg = RedactText(msg, scopedSecrets)
+		}
+		s.recordPendingActivity(ctx, state, msg, nil, scopedSecrets)
 		return toolCallResult{
 			Content: []toolCallContent{{Type: "text", Text: msg}},
 			IsError: true,
@@ -236,9 +292,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any,
 		var encErr error
 		encoded, encErr = encodePrettyJSON(output)
 		if encErr != nil {
-			secrets := s.collectKnownSecrets(ctx, state.inputSecrets)
-			msg := RedactText("Failed to encode tool output", secrets)
-			s.recordPendingActivity(ctx, state, msg, nil, secrets)
+			const msg = "Failed to encode tool output"
+			s.recordPendingActivity(ctx, state, msg, nil, state.scopedSecrets())
 			return toolCallResult{
 				Content: []toolCallContent{{Type: "text", Text: msg}},
 				IsError: true,
@@ -246,14 +301,25 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any,
 		}
 	}
 
-	secrets := s.collectKnownSecrets(ctx, state.inputSecrets)
-	encoded = RedactText(encoded, secrets)
-	s.recordPendingActivity(ctx, state, "ok", output, secrets)
+	// Structurally secret-free MCP responses (and pre-redacted RunResult outputs/errors)
+	// are NEVER passed through vault-wide RedactText, preventing both secret extraction
+	// oracles and JSON structural corruption from short passwords.
+	s.recordPendingActivity(ctx, state, "ok", output, state.scopedSecrets())
 
 	return toolCallResult{
 		Content: []toolCallContent{{Type: "text", Text: encoded}},
 		IsError: false,
 	}
+}
+
+func isConstructedMCPError(err error) bool {
+	var toolErr *ToolError
+	return errors.As(err, &toolErr) ||
+		errors.Is(err, ErrApprovalRequired) ||
+		errors.Is(err, ErrApprovalDenied) ||
+		errors.Is(err, ErrApprovalTimeout) ||
+		errors.Is(err, ErrBackendUnavailable) ||
+		errors.Is(err, ErrInvalidArguments)
 }
 
 func (s *Server) requireApproval(ctx context.Context, state *callState, req domain.MCPApprovalRequest) error {
@@ -273,7 +339,7 @@ func (s *Server) requireApproval(ctx context.Context, state *callState, req doma
 	cp.HostNames = append([]string(nil), req.HostNames...)
 	state.pendingActivity = &cp
 
-	return s.approvals.Require(ctx, req)
+	return s.approvals.RequireForSession(ctx, state.session, req)
 }
 
 func (s *Server) recordPendingActivity(ctx context.Context, state *callState, outcome string, output any, secrets []string) {
@@ -325,18 +391,34 @@ func (s *Server) recordPendingActivity(ctx context.Context, state *callState, ou
 	}
 }
 
-func (s *Server) collectKnownSecrets(ctx context.Context, extra []string) []string {
+// collectTargetSecrets collects ONLY write-only input secrets plus the associated
+// identity secrets of the explicitly targeted machines. Unrelated vault identities
+// are never included so redaction cannot act as a vault-wide password extraction oracle.
+func (s *Server) collectTargetSecrets(ctx context.Context, machines []domain.Machine, inputPasswords, inputKeys []string) []string {
 	var passwords, keys []string
-	passwords = append(passwords, extra...)
-	if s.backend.Identities != nil {
-		if list, err := s.backend.Identities.ListIdentities(ctx); err == nil {
-			for _, id := range list {
-				if id.Password != "" {
-					passwords = append(passwords, id.Password)
-				}
-				if id.PrivateKey != "" {
-					keys = append(keys, id.PrivateKey)
-				}
+	passwords = append(passwords, inputPasswords...)
+	keys = append(keys, inputKeys...)
+
+	if s.backend.Identities != nil && len(machines) > 0 {
+		seen := make(map[uuid.UUID]struct{}, len(machines))
+		for _, m := range machines {
+			idUUID, hasID, err := m.AssociatedIdentityID()
+			if err != nil || !hasID {
+				continue
+			}
+			if _, dup := seen[idUUID]; dup {
+				continue
+			}
+			seen[idUUID] = struct{}{}
+			id, found, err := s.backend.Identities.GetIdentity(ctx, idUUID)
+			if err != nil || !found {
+				continue
+			}
+			if id.Password != "" {
+				passwords = append(passwords, id.Password)
+			}
+			if id.PrivateKey != "" {
+				keys = append(keys, id.PrivateKey)
 			}
 		}
 	}

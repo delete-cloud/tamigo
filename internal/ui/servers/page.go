@@ -163,84 +163,86 @@ func Page(app *state.AppState) ui.Element {
 		return theme.IsCompact(winSize.Get().Width)
 	})
 
-	tb := theme.ToolbarSpec{
-		Leading: func() {
-			ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && !isCompact.Get() }, func() {
-				ctrl.groupTabs(groupsMemo, effectiveGroup)
-			})
-		},
-		Trailing: func() {
-			ui.Show(func() bool { return !isCompact.Get() }, func() {
-				theme.ButtonWith("Import…", theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
-					Tooltip("Import from SSH Config").
-					Label("Import SSH Config")
-				ctrl.redactionMenuButton()
-				theme.IconButton(theme.IconLayers, "Open Terminals…", theme.ButtonGhost, theme.ButtonRegular, func() {
-					ctrl.openQuickTerminal()
-				})
-			}, func() {
-				theme.IconButton(theme.IconImport, "Import SSH Config", theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
-					Label("Import SSH Config")
-			})
-		},
-		Primary: &theme.ToolbarAction{
-			Title:   "New Server",
-			Icon:    theme.IconPlus,
-			Primary: true,
-			OnClick: func() { OpenEditor(app, nil) },
-		},
-		Search:       ctrl.query,
-		SearchPrompt: "Search servers",
-	}
-
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		theme.PageScaffold("", tb, true, func() {
-			theme.PageTitle(func() string { return app.T(i18n.KeyNavServers) }, "")
+		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+			tb := theme.ToolbarSpec{
+				Leading: func() {
+					ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && !isCompact.Get() }, func() {
+						ctrl.groupTabs(groupsMemo, effectiveGroup)
+					})
+				},
+				Trailing: func() {
+					ui.Show(func() bool { return !isCompact.Get() }, func() {
+						theme.ButtonWith(app.TLoc(loc, i18n.KeyServersImportSSHConfig), theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
+							Tooltip(app.TLoc(loc, i18n.KeyServersImportTitle)).
+							Label(app.TLoc(loc, i18n.KeyServersImportSSHConfig))
+						ctrl.redactionMenuButton()
+						theme.IconButton(theme.IconLayers, app.TLoc(loc, i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonRegular, func() {
+							ctrl.openQuickTerminal()
+						})
+					}, func() {
+						theme.IconButton(theme.IconImport, app.TLoc(loc, i18n.KeyServersImportSSHConfig), theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
+							Label(app.TLoc(loc, i18n.KeyServersImportSSHConfig))
+					})
+				},
+				Primary: &theme.ToolbarAction{
+					Title:   app.TLoc(loc, i18n.KeyServersNewServer),
+					Icon:    theme.IconPlus,
+					Primary: true,
+					OnClick: func() { OpenEditor(app, nil) },
+				},
+				Search:       ctrl.query,
+				SearchPrompt: app.TLoc(loc, i18n.KeyHomeSearchServers),
+			}
 
-			// Compact mode shows group filter pills below the page title.
-			ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
-				ctrl.groupTabs(groupsMemo, effectiveGroup)
-			})
+			theme.PageScaffold("", tb, true, func() {
+				theme.PageTitle(app.TLoc(loc, i18n.KeyNavServers), "")
 
-			ui.Show(func() bool { return ctrl.redaction.Get() != domain.RedactedNone }, func() {
-				ui.Row().Style(s.Width(s.Fill)).Children(func() {
-					ui.Row().Style(redactionBannerStyle).Children(func() {
-						theme.Icon(theme.IconEyeOff, 13, s.Palette.TextMuted)
-						ui.Text(func() string {
-							if ctrl.redaction.Get() == domain.RedactedAll {
-								return "Names and addresses hidden"
-							}
-							return "Addresses hidden"
-						}).Style(theme.FBody, s.TextColor(s.Palette.TextMuted))
-						theme.SmallButton("Show", theme.ButtonSecondary, func() {
-							ctrl.redaction.Set(domain.RedactedNone)
+				// Compact mode shows group filter pills below the page title.
+				ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
+					ctrl.groupTabs(groupsMemo, effectiveGroup)
+				})
+
+				ui.Show(func() bool { return ctrl.redaction.Get() != domain.RedactedNone }, func() {
+					ui.Row().Style(s.Width(s.Fill)).Children(func() {
+						ui.Row().Style(redactionBannerStyle).Children(func() {
+							theme.Icon(theme.IconEyeOff, 13, s.Palette.TextMuted)
+							ui.Text(func() string {
+								if ctrl.redaction.Get() == domain.RedactedAll {
+									return "Names and addresses hidden"
+								}
+								return "Addresses hidden"
+							}).Style(theme.FBody, s.TextColor(s.Palette.TextMuted))
+							theme.SmallButton("Show", theme.ButtonSecondary, func() {
+								ctrl.redaction.Set(domain.RedactedNone)
+							})
 						})
 					})
 				})
-			})
-		}, func() {
-			ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
-				theme.EmptyStateIcon(
-					theme.IconServer,
-					"No servers yet",
-					func() string { return app.T(i18n.KeyHomeEmpty) },
-					"New Server",
-					func() { OpenEditor(app, nil) },
-				)
 			}, func() {
-				ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+				ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
-						theme.IconSearch,
-						"No matches",
-						"Try another search query or switch the group filter.",
-						"",
-						nil,
+						theme.IconServer,
+						app.TLoc(loc, i18n.KeyServersEmptyTitle),
+						app.TLoc(loc, i18n.KeyHomeEmpty),
+						app.TLoc(loc, i18n.KeyServersNewServer),
+						func() { OpenEditor(app, nil) },
 					)
 				}, func() {
-					ui.Show(isCompact, func() {
-						ctrl.compactList(filteredMemo)
+					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+						theme.EmptyStateIcon(
+							theme.IconSearch,
+							app.TLoc(loc, i18n.KeyCommonNoMatches),
+							app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
+							"",
+							nil,
+						)
 					}, func() {
-						ctrl.desktopTable(filteredMemo, winSize)
+						ui.Show(isCompact, func() {
+							ctrl.compactList(filteredMemo)
+						}, func() {
+							ctrl.desktopTable(filteredMemo, winSize)
+						})
 					})
 				})
 			})

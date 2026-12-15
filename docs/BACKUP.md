@@ -13,13 +13,13 @@ This replaces the 1 MB Apple-only iCloud Key-Value Store limitation with a multi
 | **Tier 1 (Ready)** | `s3` | AWS S3, Cloudflare R2, Backblaze B2 S3, MinIO, Wasabi, DigitalOcean Spaces, RustFS | `bucket`, `region`/`endpoint`, `accessKeyId` + `secretAccessKey` (or `allow_anonymous=true`) |
 | **Tier 1 (Ready)** | `webdav` | Nextcloud, ownCloud, 坚果云 (Jianguoyun), Synology DSM, OpenList / Alist | `endpoint`, optional `username` + `password` |
 | **Tier 1 (Ready)** | `fs` | Local folder, NAS/SMB mount, Syncthing folder, iCloud Drive folder | `root` directory path |
-| **Tier 1 (Ready)** | `sftp` | Any SSH/SFTP server (pure-Rust `russh`, no `/usr/bin/ssh` required) | `endpoint` (or `host` + `port`), `username`, `privateKey` or `password` |
+| **Tier 1 (Ready)** | `sftp` | Any SSH/SFTP server (pure-Rust `russh`, no `/usr/bin/ssh` required) | `endpoint` (or `host` + `port`), `username`, and either `privateKey` (PEM materialized to a `0600` temp key file or key path) or `password` (mutually exclusive) |
 | **Tier 1 (Ready)** | `oss` | Alibaba Cloud OSS | `bucket`, `endpoint`, `accessKeyId` + `secretAccessKey` |
 | **Tier 1 (Ready)** | `cos` | Tencent Cloud COS | `bucket`, `endpoint`, `accessKeyId` (`SecretId`) + `secretAccessKey` (`SecretKey`) |
-| **Tier 1 (Ready)** | `b2` | Backblaze B2 Native API | `bucket`, `accessKeyId` (`application_key_id`) + `secretAccessKey` (`application_key`) |
-| **Tier 2 (OAuth2)** | `gdrive` | Google Drive | OAuth2 `refreshToken` (optional `clientId` + `clientSecret`) |
+| **Tier 1 (Ready)** | `b2` | Backblaze B2 Native API | `bucket`, `options["bucket_id"]` (`bucket_id`), `accessKeyId` (`application_key_id`), and `secretAccessKey` (`application_key`) |
+| **Tier 2 (OAuth2)** | `gdrive` | Google Drive | OAuth2 `clientId`, `clientSecret`, and `refreshToken` (all three required when authenticating via `refresh_token`) |
 | **Tier 2 (OAuth2)** | `dropbox` | Dropbox | OAuth2 `clientId`, `clientSecret`, and `refreshToken` |
-| **Tier 2 (OAuth2)** | `onedrive` | OneDrive Personal | OAuth2 `refreshToken` (optional `clientId` + `clientSecret`) |
+| **Tier 2 (OAuth2)** | `onedrive` | OneDrive Personal | OAuth2 `clientId` and `refreshToken` (optional `clientSecret` for confidential clients) |
 
 All backend secrets (`secret_access_key`, `access_key_secret`, `secret_key`, `application_key`, `password`, `private_key`, `passphrase`, `refresh_token`, `access_token`, etc.) are stored exclusively in OS secure storage / encrypted `vault.enc` and are scrubbed from logs and UI diagnostics.
 

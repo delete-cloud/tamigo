@@ -43,7 +43,10 @@ func ParseProcStat(raw string) (summary *ProcStatSample, cores map[string]ProcSt
 			if idx >= len(fields) {
 				return 0
 			}
-			v, _ := strconv.ParseFloat(fields[idx], 64)
+			v, err := strconv.ParseFloat(fields[idx], 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return 0
+			}
 			return v
 		}
 		sample := ProcStatSample{
@@ -70,20 +73,44 @@ func ParseProcStat(raw string) (summary *ProcStatSample, cores map[string]ProcSt
 
 // CalculateCPUPercent computes utilization percentages between two /proc/stat samples.
 func CalculateCPUPercent(prev, curr ProcStatSample) domain.CorePercentInfo {
-	prevAll := prev.User + prev.Nice + prev.System + prev.Idle + prev.IOWait + prev.IRQ + prev.SoftIRQ + prev.Steal + prev.Guest
-	currAll := curr.User + curr.Nice + curr.System + curr.Idle + curr.IOWait + curr.IRQ + curr.SoftIRQ + curr.Steal + curr.Guest
-	total := currAll - prevAll
+	clampDelta := func(a, b float64) float64 {
+		d := b - a
+		if d < 0 || math.IsNaN(d) || math.IsInf(d, 0) {
+			return 0
+		}
+		return d
+	}
+	dUser := clampDelta(prev.User, curr.User)
+	dNice := clampDelta(prev.Nice, curr.Nice)
+	dSystem := clampDelta(prev.System, curr.System)
+	dIdle := clampDelta(prev.Idle, curr.Idle)
+	dIOWait := clampDelta(prev.IOWait, curr.IOWait)
+	dIRQ := clampDelta(prev.IRQ, curr.IRQ)
+	dSoftIRQ := clampDelta(prev.SoftIRQ, curr.SoftIRQ)
+	dSteal := clampDelta(prev.Steal, curr.Steal)
+	dGuest := clampDelta(prev.Guest, curr.Guest)
+
+	total := dUser + dNice + dSystem + dIdle + dIOWait + dIRQ + dSoftIRQ + dSteal + dGuest
 	if total <= 0 {
 		return domain.CorePercentInfo{}
 	}
-	prevUsed := prev.User + prev.Nice + prev.System + prev.IOWait
-	currUsed := curr.User + curr.Nice + curr.System + curr.IOWait
+	dUsed := dUser + dNice + dSystem + dIOWait
+	pct := func(v float64) float32 {
+		p := v / total * 100
+		if p < 0 {
+			return 0
+		}
+		if p > 100 {
+			return 100
+		}
+		return float32(p)
+	}
 	return domain.CorePercentInfo{
-		SumSystem: float32((curr.System - prev.System) / total * 100),
-		SumUser:   float32((curr.User - prev.User) / total * 100),
-		SumIOWait: float32((curr.IOWait - prev.IOWait) / total * 100),
-		SumNice:   float32((curr.Nice - prev.Nice) / total * 100),
-		SumUsed:   float32((currUsed - prevUsed) / total * 100),
+		SumSystem: pct(dSystem),
+		SumUser:   pct(dUser),
+		SumIOWait: pct(dIOWait),
+		SumNice:   pct(dNice),
+		SumUsed:   pct(dUsed),
 	}
 }
 
@@ -138,7 +165,7 @@ func ParseMeminfo(raw string) map[string]float64 {
 			continue
 		}
 		val, err := strconv.ParseFloat(fields[1], 64)
-		if err != nil {
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
 			continue
 		}
 		info[strings.ToUpper(fields[0])] = val
@@ -391,6 +418,18 @@ func isWholeDisk(name string, all map[string]diskCounters) bool {
 			continue
 		}
 		rest := name[len(other):]
+		endsWithDigit := len(other) > 0 && other[len(other)-1] >= '0' && other[len(other)-1] <= '9'
+		if endsWithDigit {
+			// Devices ending in a digit (nvme0n1, mmcblk0, md0) name partitions with 'p<digits>'.
+			// Without 'p', dm-10 / nvme0n10 / md10 are distinct whole devices, not partitions of dm-1 / nvme0n1 / md1.
+			if strings.HasPrefix(rest, "p") {
+				digits := rest[1:]
+				if digits != "" && isAllDigits(digits) {
+					return false
+				}
+			}
+			continue
+		}
 		digits := rest
 		if strings.HasPrefix(rest, "p") {
 			digits = rest[1:]
@@ -530,11 +569,11 @@ func ParseDfPk(raw string) domain.FileSystemInfo {
 			continue
 		}
 		pct, errP := strconv.ParseFloat(strings.TrimSuffix(fields[4], "%"), 32)
-		if errP != nil {
+		if errP != nil || math.IsNaN(pct) || math.IsInf(pct, 0) {
 			continue
 		}
 		mount := strings.Join(fields[5:], " ")
-		if !strings.HasPrefix(mount, "/") || free <= 0 {
+		if !strings.HasPrefix(mount, "/") || size <= 0 {
 			continue
 		}
 		dev := fields[0]
@@ -615,7 +654,7 @@ func parseLeadingFloat32(s string) float32 {
 		return 0
 	}
 	v, err := strconv.ParseFloat(strings.TrimSuffix(fields[0], "%"), 32)
-	if err != nil {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0
 	}
 	return float32(v)

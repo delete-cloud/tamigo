@@ -13,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/delete-cloud/tamio-mygo/internal/backup"
 )
@@ -29,6 +29,7 @@ const (
 	codeAuthFailed        int32 = 6
 	codeIO                int32 = 7
 	codeInternal          int32 = 8
+	codeUnsupportedOp     int32 = 9
 )
 
 // ErrUnavailable indicates the native OpenDAL library cannot be loaded on this
@@ -83,11 +84,7 @@ func Open(scheme string, opts map[string]string) (backup.ObjectStore, error) {
 		return nil, fmt.Errorf("opendalnative: native open returned handle 0 for scheme %q", parsed)
 	}
 
-	return &nativeStore{
-		be:     be,
-		handle: handle,
-		scheme: parsed,
-	}, nil
+	return newNativeStore(be, handle, parsed), nil
 }
 
 func mapStatusError(op string, code int32, msg string) error {
@@ -115,6 +112,8 @@ func mapStatusError(op string, code int32, msg string) error {
 		return fmt.Errorf("opendalnative: %s io error: %s", op, detail)
 	case codeInternal:
 		return fmt.Errorf("opendalnative: %s internal error: %s", op, detail)
+	case codeUnsupportedOp:
+		return fmt.Errorf("opendalnative: %s %w: %s", op, errors.ErrUnsupported, detail)
 	default:
 		return fmt.Errorf("opendalnative: %s unknown error (%d): %s", op, code, detail)
 	}
@@ -136,11 +135,19 @@ func normalizePrefix(raw string) (string, error) {
 }
 
 type nativeStore struct {
-	mu     sync.RWMutex
 	be     nativeBackend
-	handle uint64
+	handle atomic.Uint64
 	scheme backup.Scheme
-	closed bool
+	closed atomic.Bool
+}
+
+func newNativeStore(be nativeBackend, handle uint64, scheme backup.Scheme) *nativeStore {
+	s := &nativeStore{
+		be:     be,
+		scheme: scheme,
+	}
+	s.handle.Store(handle)
+	return s
 }
 
 func (s *nativeStore) acquire(ctx context.Context) (uint64, error) {
@@ -149,16 +156,14 @@ func (s *nativeStore) acquire(ctx context.Context) (uint64, error) {
 			return 0, err
 		}
 	}
-	s.mu.RLock()
-	if s.closed {
-		s.mu.RUnlock()
+	if s.closed.Load() {
 		return 0, backup.ErrClosed
 	}
-	return s.handle, nil
-}
-
-func (s *nativeStore) release() {
-	s.mu.RUnlock()
+	h := s.handle.Load()
+	if h == 0 || s.closed.Load() {
+		return 0, backup.ErrClosed
+	}
+	return h, nil
 }
 
 func (s *nativeStore) Check(ctx context.Context) error {
@@ -166,7 +171,6 @@ func (s *nativeStore) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer s.release()
 	return s.be.check(h)
 }
 
@@ -179,7 +183,6 @@ func (s *nativeStore) Read(ctx context.Context, objectPath string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	defer s.release()
 	return s.be.read(h, norm)
 }
 
@@ -192,7 +195,6 @@ func (s *nativeStore) Write(ctx context.Context, objectPath string, data []byte)
 	if err != nil {
 		return err
 	}
-	defer s.release()
 	return s.be.write(h, norm, data)
 }
 
@@ -205,7 +207,6 @@ func (s *nativeStore) Delete(ctx context.Context, objectPath string) error {
 	if err != nil {
 		return err
 	}
-	defer s.release()
 	return s.be.deleteObj(h, norm)
 }
 
@@ -218,7 +219,6 @@ func (s *nativeStore) List(ctx context.Context, prefix string) ([]backup.ObjectM
 	if err != nil {
 		return nil, err
 	}
-	defer s.release()
 
 	raw, err := s.be.list(h, norm)
 	if err != nil {
@@ -243,7 +243,6 @@ func (s *nativeStore) Stat(ctx context.Context, objectPath string) (backup.Objec
 	if err != nil {
 		return backup.ObjectMeta{}, err
 	}
-	defer s.release()
 
 	raw, err := s.be.stat(h, norm)
 	if err != nil {
@@ -256,15 +255,14 @@ func (s *nativeStore) Stat(ctx context.Context, objectPath string) (backup.Objec
 	return meta, nil
 }
 
+// Close marks the store closed and releases the Rust handle immediately without
+// blocking on stalled in-flight FFI calls (the Rust side holds per-call Arc<Operator>).
 func (s *nativeStore) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	s.closed = true
-	h := s.handle
-	s.handle = 0
-	s.be.closeHandle(h)
+	if h := s.handle.Swap(0); h != 0 {
+		s.be.closeHandle(h)
+	}
 	return nil
 }

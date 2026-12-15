@@ -11,9 +11,19 @@
   "macos": {
     "minimumSystemVersion": "13.0"
   },
+  "linux": {
+    "webview": false,
+    "command": "tamigo",
+    "comment": "Native cross-platform SSH workspace with live monitoring, SFTP, OpenDAL sync, and MCP",
+    "categories": ["Development", "Network", "System", "Utility"]
+  },
   "ios": {
     "minimumSystemVersion": "17.0",
-    "distribution": "unsigned"
+    "distribution": "unsigned",
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "Tamigo connects to SSH, SFTP, and self-hosted backup servers on your local network.",
+      "NSFaceIDUsageDescription": "Tamigo uses Face ID to unlock your encrypted SSH vault."
+    }
   },
   "android": {
     "minSdk": 26

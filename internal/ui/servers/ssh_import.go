@@ -2,6 +2,7 @@ package servers
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
@@ -30,9 +31,27 @@ func (c *controller) importDialog() {
 			s.Background(theme.CScrim),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Padding(func() float32 {
+			s.PaddingTop(func() float32 {
 				if isCompact.Get() {
-					return 0
+					return ui.Current().SafeArea().Get().Top
+				}
+				return theme.S5
+			}),
+			s.PaddingBottom(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Bottom
+				}
+				return theme.S5
+			}),
+			s.PaddingLeft(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Left
+				}
+				return theme.S5
+			}),
+			s.PaddingRight(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Right
 				}
 				return theme.S5
 			}),
@@ -43,6 +62,12 @@ func (c *controller) importDialog() {
 					return s.Fill
 				}
 				return s.Px(640)
+			}),
+			s.Height(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Auto
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
@@ -56,11 +81,22 @@ func (c *controller) importDialog() {
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
+		loc := c.app.Locale.Peek()
 		theme.Sheet(
-			"Import from SSH Config",
-			"Discover OpenSSH hosts and choose which entries to import into Tamigo.",
+			c.app.TLoc(loc, i18n.KeyServersImportTitle),
+			c.app.TLoc(loc, i18n.KeyServersImportLead),
 			func() {
-				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(480)).Children(func() {
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.MaxHeight(func() s.Length {
+						if isCompact.Get() {
+							return s.Fill
+						}
+						return s.Px(480)
+					}),
+				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 						ui.Show(func() bool { return c.importErr.Get() != "" }, func() {
 							ui.Row().Style(errorBannerStyle).Children(func() {
@@ -85,12 +121,12 @@ func (c *controller) importDialog() {
 
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
 							if canLoadLocalSSHConfig() {
-								theme.ButtonWith("Load ~/.ssh/config", theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, c.loadLocalSSHConfig)
+								theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersImportLoadFile), theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, c.loadLocalSSHConfig)
 							}
-							theme.ButtonWith("Preview Hosts", theme.IconSearch, theme.ButtonSecondary, theme.ButtonSmall, c.parseImportPreview)
+							theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersImportPreview), theme.IconSearch, theme.ButtonSecondary, theme.ButtonSmall, c.parseImportPreview)
 						})
 
-						theme.HelpText("The original config file is never modified. One-time import, not background sync.", false)
+						theme.HelpText(c.app.TLoc(loc, i18n.KeyServersImportNote), false)
 
 						ui.Show(func() bool { return len(c.importCandidates.Get()) > 0 }, func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2), s.PaddingTop(theme.S2)).Children(func() {
@@ -154,12 +190,12 @@ func (c *controller) importDialog() {
 			},
 			func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-					theme.HelpText("No changes until confirmed", false)
+					theme.HelpText(c.app.TLoc(loc, i18n.KeyServersImportFooterNote), false)
 					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 						theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
 							c.importOpen.Set(false)
 						})
-						theme.Button("Import Selected", theme.ButtonPrimary, c.commitImport)
+						theme.Button(func() string { return c.app.T(i18n.KeyServersImportSelected) }, theme.ButtonPrimary, c.commitImport)
 					})
 				})
 			},
@@ -228,6 +264,9 @@ func (c *controller) commitImport() {
 		c.importErr.Set("Select at least one host to import")
 		return
 	}
+
+	linkedAuth := c.linkImportedAuth(selected)
+
 	n, err := c.app.ImportMachines(selected)
 	if err != nil {
 		c.importErr.Set("Import failed: " + err.Error())
@@ -237,5 +276,126 @@ func (c *controller) commitImport() {
 	c.importCandidates.Set([]importCandidate{})
 	c.importText.Set("")
 	c.importOpen.Set(false)
-	c.app.ShowToast(fmt.Sprintf("Imported %d server(s)", n), theme.ToneOK)
+	if linkedAuth > 0 {
+		c.app.ShowToast(fmt.Sprintf("Imported %d server(s) (%d linked to SSH keys/agents)", n, linkedAuth), theme.ToneOK)
+	} else {
+		c.app.ShowToast(fmt.Sprintf("Imported %d server(s)", n), theme.ToneOK)
+	}
+}
+
+// linkImportedAuth resolves openssh.identity_agent and desktop openssh.identity_file
+// directives into deduplicated vault Identities so imported hosts can dial cleanly.
+func (c *controller) linkImportedAuth(machines []domain.Machine) int {
+	if c.app == nil {
+		return 0
+	}
+	agentBySock := make(map[string]uuid.UUID)
+	keyByPub := make(map[string]uuid.UUID)
+	keyByPath := make(map[string]uuid.UUID)
+
+	for _, existing := range c.app.Identities.Peek() {
+		if existing.UsesAgent {
+			sock := ""
+			if existing.AgentSocket != nil {
+				sock = strings.TrimSpace(*existing.AgentSocket)
+			}
+			agentBySock[sock] = existing.ID
+		}
+		if pub := strings.TrimSpace(existing.PublicKey); pub != "" {
+			keyByPub[pub] = existing.ID
+		}
+	}
+
+	linked := 0
+	for i := range machines {
+		m := &machines[i]
+		if m.AssociatedIdentity != nil && *m.AssociatedIdentity != "" {
+			continue
+		}
+		if m.SignsInWithoutCredentials() {
+			continue
+		}
+
+		// 1. Prefer IdentityAgent if explicitly configured (and not "none").
+		if rawAgent := strings.TrimSpace(m.Attachment["openssh.identity_agent"]); rawAgent != "" && !strings.EqualFold(rawAgent, "none") {
+			sock := rawAgent
+			if strings.EqualFold(sock, "SSH_AUTH_SOCK") {
+				sock = ""
+			}
+			id, ok := agentBySock[sock]
+			if !ok {
+				ident := domain.Identity{
+					ID:       uuid.New(),
+					Username: m.Username(),
+				}
+				sockCopy := sock
+				ident.SetAgentSocket(&sockCopy)
+				switch sock {
+				case "":
+					ident.SetName("System SSH Agent")
+				case domain.OnePasswordAgentSocket:
+					ident.SetName("1Password SSH Agent")
+				default:
+					ident.SetName("SSH Agent · " + filepath.Base(sock))
+				}
+				if err := c.app.SaveIdentity(ident); err == nil {
+					id = ident.ID
+					agentBySock[sock] = id
+					ok = true
+				}
+			}
+			if ok {
+				sID := id.String()
+				m.AssociatedIdentity = &sID
+				linked++
+				continue
+			}
+		}
+
+		// 2. On desktop, import readable IdentityFile private keys into deduplicated Identities.
+		if rawKeyFile := strings.TrimSpace(m.Attachment["openssh.identity_file"]); rawKeyFile != "" && canLoadLocalSSHConfig() {
+			if id, ok := keyByPath[rawKeyFile]; ok {
+				sID := id.String()
+				m.AssociatedIdentity = &sID
+				linked++
+				continue
+			}
+			pemText, err := readLocalSSHKeyFile(rawKeyFile)
+			if err != nil || strings.TrimSpace(pemText) == "" {
+				continue
+			}
+			pubKey := ""
+			if derived, dErr := tssh.PublicKeyFromPrivate(pemText, ""); dErr == nil {
+				pubKey = strings.TrimSpace(derived)
+			} else if pubRaw, pErr := readLocalSSHKeyFile(rawKeyFile + ".pub"); pErr == nil {
+				pubKey = strings.TrimSpace(pubRaw)
+			}
+			if pubKey != "" {
+				if existingID, ok := keyByPub[pubKey]; ok {
+					keyByPath[rawKeyFile] = existingID
+					sID := existingID.String()
+					m.AssociatedIdentity = &sID
+					linked++
+					continue
+				}
+			}
+			ident := domain.Identity{
+				ID:         uuid.New(),
+				Username:   m.Username(),
+				PrivateKey: pemText,
+				PublicKey:  pubKey,
+			}
+			ident.SetName(filepath.Base(rawKeyFile))
+			if err := c.app.SaveIdentity(ident); err == nil {
+				keyByPath[rawKeyFile] = ident.ID
+				if pubKey != "" {
+					keyByPub[pubKey] = ident.ID
+				}
+				sID := ident.ID.String()
+				m.AssociatedIdentity = &sID
+				linked++
+			}
+		}
+	}
+	return linked
 }

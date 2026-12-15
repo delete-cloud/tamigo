@@ -186,11 +186,27 @@ func TestSchemeFieldsAndSecretSeparationAllTenBackends(t *testing.T) {
 		}
 	}
 
-	// Verify tamigo-mcp branding in MCP client config JSON.
-	snippet := MCPClientConfigJSON("/tmp/tamigo.sock")
-	if !strings.Contains(snippet, `"tamigo"`) || !strings.Contains(snippet, `"tamigo-mcp"`) || !strings.Contains(snippet, `"TAMIGO_MCP_ENDPOINT"`) {
-		t.Fatalf("MCPClientConfigJSON missing Tamigo branding: %s", snippet)
+	// Verify tamigo-mcp branding and platform-appropriate env var in MCP client config JSON.
+	unixSnippet := mcpClientConfigJSONForOS("/tmp/tamigo.sock", "darwin")
+	if !strings.Contains(unixSnippet, `"tamigo"`) || !strings.Contains(unixSnippet, `"tamigo-mcp"`) || !strings.Contains(unixSnippet, `"TAMIGO_MCP_SOCKET"`) {
+		t.Fatalf("Unix MCPClientConfigJSON missing TAMIGO_MCP_SOCKET: %s", unixSnippet)
 	}
+	winSnippet := mcpClientConfigJSONForOS(`\\.\pipe\tamigo-mcp`, "windows")
+	if !strings.Contains(winSnippet, `"TAMIGO_MCP_ENDPOINT"`) {
+		t.Fatalf("Windows MCPClientConfigJSON missing TAMIGO_MCP_ENDPOINT: %s", winSnippet)
+	}
+}
+
+func waitSettingsFrames(tt *ui.Tester, cond func() bool) bool {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return cond()
 }
 
 func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
@@ -313,6 +329,7 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 	}
 
 	view := func() {
+		app.SetPostFn(ui.Current().Post)
 		ui.Themed(theme.Light()).Children(func() {
 			Page(app)
 		})
@@ -335,7 +352,7 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 		t.Fatal("expected sync passphrase to be saved")
 	}
 
-	// Open Edit and click Test Connection.
+	// Open Edit and click Test Connection (async).
 	if err := tt.Click("Edit"); err != nil {
 		t.Fatalf("Click(Edit): %v", err)
 	}
@@ -343,17 +360,15 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 	if err := tt.Click("Test Connection"); err != nil {
 		t.Fatalf("Click(Test Connection): %v", err)
 	}
-	tt.Frame()
-	if !hasTextContaining(tt.Texts(), "Connected successfully") {
+	if !waitSettingsFrames(tt, func() bool { return hasTextContaining(tt.Texts(), "Connected successfully") }) {
 		t.Fatalf("expected Connected successfully message, got %v", tt.Texts())
 	}
 
-	// Trigger Sync Now via UI button and confirm encrypted blobs written to MemStore.
+	// Trigger Sync Now via UI button (async) and confirm encrypted blobs written to MemStore.
 	if err := tt.Click("Sync Now"); err != nil {
 		t.Fatalf("Click(Sync Now): %v", err)
 	}
-	tt.Frame()
-	if app.SyncStatus.Peek().Status != domain.BackupStatusSynced {
+	if !waitSettingsFrames(tt, func() bool { return app.SyncStatus.Peek().Status == domain.BackupStatusSynced }) {
 		t.Fatalf("SyncStatus = %s, want synced (msg=%q)", app.SyncStatus.Peek().Status, app.SyncStatus.Peek().Message)
 	}
 	objs, err := mem.List(context.Background(), "tamio-sync/v3/")
@@ -425,6 +440,7 @@ func TestLegacyTamioV2ImportFlow(t *testing.T) {
 	vm.legacyPassphrase.Set(legacyPass)
 
 	view := func() {
+		app.SetPostFn(ui.Current().Post)
 		ui.Themed(theme.Dark()).Children(func() {
 			ui.Column().Children(func() {
 				renderLegacyImportCard(app, vm)
@@ -442,9 +458,7 @@ func TestLegacyTamioV2ImportFlow(t *testing.T) {
 	if err := tt.Click("Import Legacy v2 Backup"); err != nil {
 		t.Fatalf("Click(Import Legacy v2 Backup): %v", err)
 	}
-	tt.Frame()
-
-	if !hasTextContaining(tt.Texts(), "Imported legacy v2: 1 servers") {
+	if !waitSettingsFrames(tt, func() bool { return hasTextContaining(tt.Texts(), "Imported legacy v2: 1 servers") }) {
 		t.Fatalf("expected import summary in UI, got %v", tt.Texts())
 	}
 	got, ok := app.MachineByID(machineID)
@@ -604,6 +618,7 @@ func TestSettingsMobileCompactNavigation(t *testing.T) {
 	app := newTestApp(t, backup.NewMemStore())
 
 	view := func() {
+		app.SetPostFn(ui.Current().Post)
 		ui.Themed(theme.Light()).Children(func() {
 			Page(app)
 		})
@@ -636,4 +651,47 @@ func TestSettingsMobileCompactNavigation(t *testing.T) {
 	}
 
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestBackupSecretReuseGuardOnEndpointChange(t *testing.T) {
+	app := newTestApp(t, backup.NewMemStore())
+
+	prof := domain.BackupProfile{
+		ID:          uuid.New(),
+		Name:        "Prod S3",
+		Scheme:      "s3",
+		Bucket:      "prod-bucket",
+		Endpoint:    "https://s3.trusted.example.com",
+		Region:      "auto",
+		AccessKeyID: "AKIA_PROD",
+	}
+	sec := domain.BackupSecret{
+		ProfileID:       prof.ID,
+		SecretAccessKey: "ULTRA_SECRET_S3_KEY",
+	}
+	if err := app.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+
+	vm := newBackupSectionState(app)
+	vm.openEditWizard(app, prof)
+
+	// Unchanged endpoint/bucket/scheme/accessKey must reuse stored secret.
+	_, reusedSec, err := vm.buildWithPreservedSecrets(app)
+	if err != nil {
+		t.Fatalf("buildWithPreservedSecrets unchanged: %v", err)
+	}
+	if reusedSec.SecretAccessKey != sec.SecretAccessKey {
+		t.Fatalf("expected stored secret to be reused when target unchanged, got %q", reusedSec.SecretAccessKey)
+	}
+
+	// Changing Endpoint to a different host MUST NOT forward stored SecretAccessKey!
+	vm.fieldSignals["endpoint"].Set("https://evil.attacker.example.com")
+	_, changedSec, err := vm.buildWithPreservedSecrets(app)
+	if err != nil {
+		t.Fatalf("buildWithPreservedSecrets changed endpoint: %v", err)
+	}
+	if changedSec.SecretAccessKey != "" {
+		t.Fatalf("stored secret leaked to changed endpoint: %q", changedSec.SecretAccessKey)
+	}
 }

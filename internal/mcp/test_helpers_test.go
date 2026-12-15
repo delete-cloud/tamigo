@@ -368,7 +368,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		now:        time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
 		session:    NewSession(),
 	}
-	h.session.SetClientName("claude-code")
+	h.session.TryInitialize("claude-code", "")
 	srv, err := NewServer(Backend{
 		Hosts:              h.hosts,
 		Identities:         h.identities,

@@ -129,10 +129,14 @@ func BuildKillCommand(pid int, signal string) (string, error) {
 	}
 	sig = strings.TrimPrefix(sig, "SIG")
 	if _, ok := allowedKillSignals[sig]; !ok {
+		if sig == "" || !isAllDigits(sig) {
+			return "", fmt.Errorf("monitor: unsupported kill signal %q", signal)
+		}
 		n, err := strconv.Atoi(sig)
 		if err != nil || n < 1 || n > 64 {
 			return "", fmt.Errorf("monitor: unsupported kill signal %q", signal)
 		}
+		sig = strconv.Itoa(n)
 	}
 	return fmt.Sprintf("kill -%s %d 2>&1", sig, pid), nil
 }

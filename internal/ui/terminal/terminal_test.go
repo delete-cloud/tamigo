@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -576,4 +577,115 @@ func TestSharedAndCloseShared(t *testing.T) {
 		t.Fatal("Shared(app) after CloseShared must allocate a fresh Controller")
 	}
 	CloseShared(app)
+}
+
+func TestMobileTermHTMLBridgeContract(t *testing.T) {
+	raw, err := os.ReadFile("mobile_term.html")
+	if err != nil {
+		t.Fatalf("ReadFile(mobile_term.html): %v", err)
+	}
+	html := string(raw)
+	if !strings.Contains(html, `window.mygo.call.apply(window.mygo`) || !strings.Contains(html, `"TamioMobileTerm." + method`) {
+		t.Fatal("mobile_term.html must invoke MyGo bridge via window.mygo.call(\"TamioMobileTerm.\" + method, ...)")
+	}
+	if strings.Contains(html, "window.mygo.TamioMobileTerm") {
+		t.Fatal("mobile_term.html must not use invalid window.mygo.TamioMobileTerm property access")
+	}
+	for _, want := range []string{`bridgeCall("Ready"`, `1049`, `/*__TAMIO_INIT__*/`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("mobile_term.html missing expected contract token %q", want)
+		}
+	}
+}
+
+func TestConcurrentReconnectClosesSupersededSessionAndReuseTab(t *testing.T) {
+	app, m1, _ := newTestAppState(t)
+
+	var (
+		mu      sync.Mutex
+		dialNum int
+		ptys    []*mockPTY
+	)
+	firstDialBlock := make(chan struct{})
+	firstDialStarted := make(chan struct{})
+
+	ctrl := NewController(app,
+		WithDialPTY(func(_ context.Context, _ uuid.UUID) (PTYConn, io.Closer, error) {
+			mu.Lock()
+			dialNum++
+			n := dialNum
+			p := &mockPTY{}
+			ptys = append(ptys, p)
+			mu.Unlock()
+			if n == 1 {
+				close(firstDialStarted)
+				<-firstDialBlock
+			}
+			return p, nil, nil
+		}),
+		WithRendererFactory(func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
+			return &mockRenderer{conn: conn, cb: cb, label: cb.SessionID}, nil
+		}),
+	)
+
+	tt := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			PageWithController(app, ctrl)
+		})
+	}, 1024, 720)
+	defer tt.Close()
+	tt.Frame()
+
+	tab1 := ctrl.OpenOrFocusTab(m1.ID, "", false)
+	<-firstDialStarted
+	// Opening with reuseExisting=true must focus existing tab rather than spawning a second tab.
+	tabAgain := ctrl.OpenOrFocusTab(m1.ID, "", true)
+	if tabAgain != tab1 || len(ctrl.Tabs.Peek()) != 1 {
+		t.Fatalf("OpenOrFocusTab(reuseExisting=true) opened duplicate tab: tabs=%d", len(ctrl.Tabs.Peek()))
+	}
+
+	// Trigger a second reconnect while dial #1 is still in flight.
+	ctrl.ReconnectTab(tab1.ID)
+	if !waitFrames(tt, func() bool {
+		mu.Lock()
+		n := len(ptys)
+		mu.Unlock()
+		return n >= 2 && ctrl.ActiveTab() != nil && ctrl.ActiveTab().Status.Peek() == StatusConnected
+	}) {
+		t.Fatal("expected second reconnect to reach StatusConnected")
+	}
+
+	// Now unblock stale dial #1: it must be closed immediately instead of leaking or overwriting dial #2.
+	close(firstDialBlock)
+	if !waitFrames(tt, func() bool {
+		mu.Lock()
+		p0 := ptys[0]
+		mu.Unlock()
+		p0.mu.Lock()
+		closed := p0.closed
+		p0.mu.Unlock()
+		return closed
+	}) {
+		t.Fatal("superseded dial #1 PTY was leaked instead of closed")
+	}
+
+	mu.Lock()
+	p0, p1 := ptys[0], ptys[1]
+	mu.Unlock()
+	p0.mu.Lock()
+	p0Closed := p0.closed
+	p0.mu.Unlock()
+	p1.mu.Lock()
+	p1Closed := p1.closed
+	p1.mu.Unlock()
+	if !p0Closed {
+		t.Fatal("superseded dial #1 PTY was leaked instead of closed")
+	}
+	if p1Closed {
+		t.Fatal("active dial #2 PTY should remain open")
+	}
+	ctrl.CloseAll()
 }

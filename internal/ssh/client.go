@@ -22,7 +22,35 @@ const (
 	DefaultTimeout = 15 * time.Second
 	// DefaultClientVersion is advertised during SSH protocol handshake.
 	DefaultClientVersion = "SSH-2.0-Tamio"
+	// DefaultMaxCommandOutputBytes caps stdout/stderr captured per RunCommand call (16 MiB).
+	DefaultMaxCommandOutputBytes = 16 * 1024 * 1024
 )
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // DialOptions configures an outbound SSH connection.
 type DialOptions struct {
@@ -302,9 +330,10 @@ func (c *Client) RunCommand(ctx context.Context, cmd string) (stdout, stderr str
 	}
 	defer session.Close()
 
-	var outBuf, errBuf bytes.Buffer
-	session.Stdout = &outBuf
-	session.Stderr = &errBuf
+	outBuf := &cappedBuffer{max: DefaultMaxCommandOutputBytes}
+	errBuf := &cappedBuffer{max: DefaultMaxCommandOutputBytes}
+	session.Stdout = outBuf
+	session.Stderr = errBuf
 
 	if err := session.Start(cmd); err != nil {
 		return "", "", -1, fmt.Errorf("ssh: start command: %w", err)
@@ -326,9 +355,14 @@ func (c *Client) RunCommand(ctx context.Context, cmd string) (stdout, stderr str
 		}
 		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("ssh: wait command: %w", waitErr)
 	case <-ctx.Done():
-		_ = session.Signal(ssh.SIGKILL)
-		_ = session.Close()
-		<-done
+		go func() {
+			_ = session.Signal(ssh.SIGKILL)
+			_ = session.Close()
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+		}
 		return outBuf.String(), errBuf.String(), -1, ctx.Err()
 	}
 }
@@ -348,6 +382,7 @@ type PTYSession struct {
 	session *ssh.Session
 	stdin   io.WriteCloser
 	stdout  io.Reader
+	pr      *io.PipeReader
 
 	closeOnce sync.Once
 	waitOnce  sync.Once
@@ -445,6 +480,7 @@ func (c *Client) OpenPTY(ctx context.Context, opts PTYOptions) (*PTYSession, err
 		session: session,
 		stdin:   stdin,
 		stdout:  pr,
+		pr:      pr,
 		done:    make(chan struct{}),
 	}
 
@@ -496,11 +532,14 @@ func (p *PTYSession) Wait() error {
 	return p.waitErr
 }
 
-// Close closes stdin and terminates the underlying SSH session.
+// Close closes stdin, output pipe, and terminates the underlying SSH session.
 func (p *PTYSession) Close() error {
 	var err error
 	p.closeOnce.Do(func() {
 		_ = p.stdin.Close()
+		if p.pr != nil {
+			_ = p.pr.Close()
+		}
 		err = p.session.Close()
 		if errors.Is(err, io.EOF) {
 			err = nil

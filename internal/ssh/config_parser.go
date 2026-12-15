@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
 	"path"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -37,6 +40,37 @@ type sshConfigDirective struct {
 	line      int
 }
 
+const maxSSHConfigIncludeDepth = 5
+
+// ParseSSHConfigFile parses an OpenSSH client config file (such as ~/.ssh/config),
+// safely expanding Include directives (relative to the config file's directory or ~/)
+// with cycle detection and bounded recursion depth.
+func ParseSSHConfigFile(configPath string) ([]domain.Machine, error) {
+	resolved, err := expandHomePath(strings.TrimSpace(configPath))
+	if err != nil {
+		return nil, err
+	}
+	if resolved == "" {
+		return nil, fmt.Errorf("ssh: config file path must not be empty")
+	}
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("ssh: resolve config path %q: %w", configPath, err)
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("ssh: open config %q: %w", absPath, err)
+	}
+	defer f.Close()
+
+	visited := map[string]bool{canonicalLocalPath(absPath): true}
+	blocks, concreteOrder, err := scanSSHConfigWithIncludes(f, filepath.Dir(absPath), visited, 0)
+	if err != nil {
+		return nil, err
+	}
+	return buildMachinesFromBlocks(blocks, concreteOrder)
+}
+
 // ParseSSHConfig parses an OpenSSH client configuration stream (such as ~/.ssh/config)
 // and returns concrete imported hosts as validated domain.Machine entries.
 //
@@ -48,21 +82,26 @@ func ParseSSHConfig(r io.Reader) ([]domain.Machine, error) {
 		return nil, fmt.Errorf("ssh: config reader must not be nil")
 	}
 
-	blocks, concreteOrder, err := scanSSHConfig(r)
+	blocks, concreteOrder, err := scanSSHConfigWithIncludes(r, "", nil, 0)
 	if err != nil {
 		return nil, err
 	}
+	return buildMachinesFromBlocks(blocks, concreteOrder)
+}
 
+func buildMachinesFromBlocks(blocks []sshConfigBlock, concreteOrder []string) ([]domain.Machine, error) {
 	machines := make([]domain.Machine, 0, len(concreteOrder))
 	for _, alias := range concreteOrder {
 		var (
-			hostName      string
-			portStr       string
-			user          string
-			proxyCmd      string
-			identityAgent string
-			identityFiles []string
-			seenFiles     = make(map[string]struct{})
+			hostName         string
+			portStr          string
+			user             string
+			proxyCmd         string
+			proxyCmdSet      bool
+			identityAgent    string
+			identityAgentSet bool
+			identityFiles    []string
+			seenFiles        = make(map[string]struct{})
 		)
 
 		for _, blk := range blocks {
@@ -88,15 +127,19 @@ func ParseSSHConfig(r io.Reader) ([]domain.Machine, error) {
 						user = d.arguments[0]
 					}
 				case "proxycommand":
-					if proxyCmd == "" {
+					if !proxyCmdSet {
 						v := strings.TrimSpace(d.rawValue)
-						if v != "" && !strings.EqualFold(v, "none") {
-							proxyCmd = v
+						if v != "" {
+							proxyCmdSet = true
+							if !strings.EqualFold(v, "none") {
+								proxyCmd = v
+							}
 						}
 					}
 				case "identityagent":
-					if identityAgent == "" && len(d.arguments) > 0 {
+					if !identityAgentSet && len(d.arguments) > 0 {
 						v := d.arguments[0]
+						identityAgentSet = true
 						if !strings.EqualFold(v, "none") {
 							identityAgent = v
 						}
@@ -153,7 +196,7 @@ func ParseSSHConfig(r io.Reader) ([]domain.Machine, error) {
 	return machines, nil
 }
 
-func scanSSHConfig(r io.Reader) ([]sshConfigBlock, []string, error) {
+func scanSSHConfigWithIncludes(r io.Reader, baseDir string, visited map[string]bool, depth int) ([]sshConfigBlock, []string, error) {
 	scanner := bufio.NewScanner(r)
 	// Allow lines up to 32 KiB matching OpenSSHConfigScanner.
 	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
@@ -163,6 +206,14 @@ func scanSSHConfig(r io.Reader) ([]sshConfigBlock, []string, error) {
 	current := 0
 	var concreteOrder []string
 	seenAliases := make(map[string]struct{})
+
+	addAlias := func(alias string) {
+		key := strings.ToLower(alias)
+		if _, exists := seenAliases[key]; !exists {
+			seenAliases[key] = struct{}{}
+			concreteOrder = append(concreteOrder, alias)
+		}
+	}
 
 	lineNo := 0
 	for scanner.Scan() {
@@ -186,6 +237,58 @@ func scanSSHConfig(r io.Reader) ([]sshConfigBlock, []string, error) {
 		}
 
 		switch keyword {
+		case "include":
+			patterns, err := parseConfigArguments(remainder, lineNo)
+			if err != nil {
+				return nil, nil, err
+			}
+			if baseDir == "" || depth >= maxSSHConfigIncludeDepth || blocks[current].isMatch {
+				continue
+			}
+			for _, pat := range patterns {
+				expanded, err := expandHomePath(pat)
+				if err != nil || expanded == "" {
+					continue
+				}
+				if !filepath.IsAbs(expanded) {
+					expanded = filepath.Join(baseDir, expanded)
+				}
+				matches, err := filepath.Glob(expanded)
+				if err != nil || len(matches) == 0 {
+					continue
+				}
+				sort.Strings(matches)
+				for _, matchPath := range matches {
+					info, statErr := os.Stat(matchPath)
+					if statErr != nil || !info.Mode().IsRegular() {
+						continue
+					}
+					canon := canonicalLocalPath(matchPath)
+					if visited[canon] {
+						continue
+					}
+					visited[canon] = true
+					f, openErr := os.Open(matchPath)
+					if openErr != nil {
+						continue
+					}
+					incBlocks, incAliases, incErr := scanSSHConfigWithIncludes(f, filepath.Dir(matchPath), visited, depth+1)
+					_ = f.Close()
+					if incErr != nil {
+						return nil, nil, incErr
+					}
+					blocks = append(blocks, incBlocks...)
+					for _, a := range incAliases {
+						addAlias(a)
+					}
+				}
+			}
+			// Resume outer Host scope for directives that follow Include.
+			if len(blocks) > 0 && current < len(blocks)-1 {
+				outerPatterns := blocks[current].patterns
+				blocks = append(blocks, sshConfigBlock{patterns: outerPatterns})
+				current = len(blocks) - 1
+			}
 		case "host":
 			patterns, err := parseConfigArguments(remainder, lineNo)
 			if err != nil {
@@ -203,11 +306,7 @@ func scanSSHConfig(r io.Reader) ([]sshConfigBlock, []string, error) {
 				if !isValidHostAlias(p) {
 					continue
 				}
-				key := strings.ToLower(p)
-				if _, exists := seenAliases[key]; !exists {
-					seenAliases[key] = struct{}{}
-					concreteOrder = append(concreteOrder, p)
-				}
+				addAlias(p)
 			}
 		case "match":
 			tokens, err := parseConfigArguments(remainder, lineNo)
@@ -221,7 +320,7 @@ func scanSSHConfig(r io.Reader) ([]sshConfigBlock, []string, error) {
 			current = len(blocks) - 1
 		case "proxycommand":
 			// ProxyCommand takes the entire remainder of the line (unquoted if wrapped in quotes).
-			raw := stripInlineCommentPreserveQuoted(strings.TrimSpace(remainder))
+			raw := unquoteOuter(stripInlineCommentPreserveQuoted(strings.TrimSpace(remainder)))
 			blocks[current].entries = append(blocks[current].entries, sshConfigDirective{
 				keyword:  keyword,
 				rawValue: raw,
@@ -244,6 +343,37 @@ func scanSSHConfig(r io.Reader) ([]sshConfigBlock, []string, error) {
 		return nil, nil, fmt.Errorf("ssh: read config: %w", err)
 	}
 	return blocks, concreteOrder, nil
+}
+
+func expandHomePath(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("ssh: resolve home directory: %w", err)
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
+}
+
+func canonicalLocalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+func unquoteOuter(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
 }
 
 func parseConfigDirective(line string, lineNo int) (keyword, remainder string, err error) {
@@ -280,15 +410,17 @@ func parseConfigArguments(text string, lineNo int) ([]string, error) {
 	for i := 0; i < len(text); i++ {
 		ch := text[i]
 		if ch == '\\' {
-			if i+1 >= len(text) {
-				return nil, fmt.Errorf("ssh: config line %d: trailing backslash", lineNo)
+			if i+1 < len(text) {
+				next := text[i+1]
+				if (quote == 0 && (next == '"' || next == '\'' || next == ' ')) || (quote != 0 && next == quote) {
+					cur.WriteByte(next)
+					i++
+					started = true
+					continue
+				}
 			}
-			next := text[i+1]
-			if next != '\\' && next != '"' && next != '\'' && !(quote == 0 && next == ' ') {
-				return nil, fmt.Errorf("ssh: config line %d: unsupported escape \\%c", lineNo, next)
-			}
-			cur.WriteByte(next)
-			i++
+			// Preserve literal backslashes (e.g., Windows paths like C:\Users\alice\.ssh\id_ed25519).
+			cur.WriteByte(ch)
 			started = true
 			continue
 		}

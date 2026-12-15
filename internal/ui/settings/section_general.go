@@ -2,6 +2,7 @@ package settings
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -10,7 +11,6 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -129,18 +129,40 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				func(p *domain.Preferences, v int) { p.MonitorIntervalSeconds = v })
 		},
 		func() {
+			if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+				bioSig := ui.NewSignal(app.BiometricLock.Peek())
+				ui.Watch(app.BiometricLock.Get, func(want, _ bool) {
+					if bioSig.Peek() != want {
+						bioSig.Set(want)
+					}
+				})
+				theme.FormRow(
+					trLoc(loc, "App & Biometric Lock", "应用与生物识别锁定"),
+					trLoc(loc, "Require Face ID / Touch ID / BiometricPrompt on launch and when returning to the app.", "启动和切回前台时要求 Face ID / Touch ID / 生物识别验证。"),
+					func() {
+						ui.Row().Style(rowCenterGapStyle).Children(func() {
+							ui.Switch(bioSig, "").Label("Biometric Lock").OnChange(func() {
+								next := bioSig.Peek()
+								if err := app.SetBiometricLockEnabled(next); err != nil {
+									bioSig.Set(!next)
+									app.ShowToast(err.Error(), theme.ToneDanger)
+								}
+							})
+							ui.Show(app.BiometricLock.Get, func() {
+								theme.SmallButton(trLoc(loc, "Lock Now", "立即锁定"), theme.ButtonSecondary, func() {
+									app.SetLocked(true)
+								})
+							})
+						})
+					},
+				)
+				return
+			}
 			theme.FormRow(
 				trLoc(loc, "App & Biometric Lock", "应用与生物识别锁定"),
-				trLoc(loc, "Require Face ID / Touch ID / BiometricPrompt to unlock vault.", "需要 Face ID / Touch ID / 生物识别解锁保险库。"),
+				trLoc(loc, "Biometric app lock is available on iOS and Android devices.", "生物识别应用锁定仅在 iOS 和 Android 移动设备上可用。"),
 				func() {
-					theme.ButtonWith(func() string {
-						if app.Locked.Get() {
-							return trLoc(loc, "Unlock App", "解锁应用")
-						}
-						return trLoc(loc, "Lock Now", "立即锁定")
-					}, theme.IconLock, theme.ButtonSecondary, theme.ButtonRegular, func() {
-						app.SetLocked(!app.Locked.Peek())
-					})
+					theme.Tag(trLoc(loc, "Mobile Only", "仅移动端可用"), theme.IconSmartphone, theme.TagNeutral)
 				},
 			)
 		},
@@ -234,7 +256,7 @@ func renderSSHSection(app *state.AppState, loc i18n.Locale) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 		theme.SectionTitle(trLoc(loc, "Known Hosts (TOFU)", "已知主机 (TOFU)"), func() {
 			ui.Text(func() string {
-				return fmt.Sprintf("%d saved", len(app.KnownHosts.Get()))
+				return app.Tf(i18n.KeyCommonSavedCount, len(app.KnownHosts.Get()))
 			}).Style(theme.FHelp, theme.FTabular)
 		})
 
@@ -299,9 +321,12 @@ func renderKnownHostRow(app *state.AppState, host domain.KnownHost, loc i18n.Loc
 
 func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n.Locale) {
 	// Group 1: Local MCP Server (tamigo-mcp)
+	mcpKey := ui.NewMemo(func() string {
+		return fmt.Sprintf("%t:%d", app.MCPRunning.Get(), refreshTick.Get())
+	})
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 		theme.SectionTitle(tLoc(app, loc, i18n.KeyMCPTitle), func() {
-			ui.DynamicOn(refreshTick.Get, func(_ int) {
+			ui.DynamicOn(mcpKey.Get, func(_ string) {
 				st := app.MCPStatus()
 				if !st.Supported {
 					theme.Tag(trLoc(loc, "Desktop Only", "仅桌面端支持"), theme.IconSmartphone, theme.TagNeutral)
@@ -316,7 +341,7 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 		})
 
 		theme.Card(func() {
-			ui.DynamicOn(refreshTick.Get, func(_ int) {
+			ui.DynamicOn(mcpKey.Get, func(_ string) {
 				st := app.MCPStatus()
 				if !st.Supported {
 					theme.FormRow(
@@ -331,7 +356,7 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 				}
 				ep := st.Endpoint
 				if ep == "" {
-					ep = "(not started)"
+					ep = trLoc(loc, "(not started)", "（未启动）")
 				}
 				cfgJSON := MCPClientConfigJSON(st.Endpoint)
 
@@ -347,11 +372,15 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 								ui.Row().Style(rowCenterGapStyle).Children(func() {
 									if st.Running {
 										theme.ButtonWith(trLoc(loc, "Stop MCP Server", "停止 MCP 服务"), theme.IconCircleStop, theme.ButtonDanger, theme.ButtonRegular, func() {
-											_ = app.StopMCPServer()
+											_ = app.SetMCPEnabled(false)
+											if err := app.StopMCPServer(); err != nil {
+												app.ShowToast(err.Error(), theme.ToneDanger)
+											}
 											refreshTick.Set(refreshTick.Peek() + 1)
 										})
 									} else {
 										theme.ButtonWith(trLoc(loc, "Start MCP Server", "启动 MCP 服务"), theme.IconPlay, theme.ButtonPrimary, theme.ButtonRegular, func() {
+											_ = app.SetMCPEnabled(true)
 											if err := app.StartMCPServer(); err != nil {
 												app.ShowToast(err.Error(), theme.ToneDanger)
 											}
@@ -368,8 +397,15 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 							ep,
 							func() {
 								theme.ButtonWith(trLoc(loc, "Copy Client Config JSON", "复制客户端配置 JSON"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-									mygo.Clipboard.WriteText(cfgJSON)
-									app.ShowToast(trNow(app, "MCP config copied", "MCP 配置已复制"), theme.ToneOK)
+									if uiCtx := ui.Current(); uiCtx != nil {
+										uiCtx.WriteClipboardThen(cfgJSON, func(err error) {
+											if err != nil {
+												app.ShowToast(trNow(app, "Copy failed: ", "复制失败：")+err.Error(), theme.ToneDanger)
+												return
+											}
+											app.ShowToast(trNow(app, "MCP config copied", "MCP 配置已复制"), theme.ToneOK)
+										})
+									}
 								})
 							},
 						)
@@ -391,9 +427,22 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 	})
 
 	// Group 2: Agent Approvals
+	approvalsKey := ui.NewMemo(func() string {
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("%d|", refreshTick.Get()))
+		for _, a := range app.MCPApprovalsSig.Get() {
+			b.WriteString(a.ID.String())
+			b.WriteByte(':')
+			b.WriteString(a.Client)
+			b.WriteByte(':')
+			b.WriteString(string(a.Scope))
+			b.WriteByte(';')
+		}
+		return b.String()
+	})
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 		theme.SectionTitle(trLoc(loc, "Agent Approvals", "智能体审批规则"), nil)
-		ui.DynamicOn(refreshTick.Get, func(_ int) {
+		ui.DynamicOn(approvalsKey.Get, func(_ string) {
 			approvals := app.MCPApprovals()
 			if len(approvals) == 0 {
 				theme.EmptyStateIcon(

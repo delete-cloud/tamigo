@@ -195,8 +195,24 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 
 	lockErr := ui.NewSignal("")
 	unlocking := ui.NewSignal(false)
+	lockDialogOpen := ui.NewSignal(app.Locked.Peek())
 	mMode := ui.NewSignal(mobileModeRoute)
 	mBackOrigin := ui.NewSignal(mobileModeRoute)
+
+	ui.Watch(app.Locked.Get, func(locked, _ bool) {
+		lockDialogOpen.Set(locked)
+	})
+	ui.Watch(lockDialogOpen.Get, func(open, _ bool) {
+		// Refuse Escape / backdrop dismissal while the app remains locked.
+		if !open && app.Locked.Peek() {
+			lockDialogOpen.Set(true)
+		}
+	})
+	ui.Watch(app.ActiveRoute.Get, func(_, _ state.Route) {
+		if mMode.Peek() != mobileModeRoute {
+			mMode.Set(mobileModeRoute)
+		}
+	})
 
 	uiCtx := ui.Current()
 	isCompact := ui.NewMemo(func() bool {
@@ -240,36 +256,31 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 		}),
 	).Children(func() {
 		ui.ZStack().Style(shellRootStyle).Children(func() {
-			// Gate all app content behind Biometric / App Lock overlay when locked.
-			ui.Show(func() bool { return !app.Locked.Get() }, func() {
-				ui.Show(isCompact.Get, func() {
-					renderMobileShell(app, pages, mMode, mBackOrigin)
-				}, func() {
-					renderDesktopShell(app, pages, glassActive)
-				})
+			// Keep main shell + open editors/terminals mounted behind the modal lock cover
+			// so locking/unlocking never destroys unsaved form input or active SSH sessions.
+			ui.Show(isCompact.Get, func() {
+				renderMobileShell(app, pages, mMode, mBackOrigin)
+			}, func() {
+				renderDesktopShell(app, pages, glassActive)
 			})
 
 			// Global Server Editor modal overlay (mounted over the full window).
 			if pages.EditorHost != nil {
-				ui.Show(func() bool { return !app.Locked.Get() }, func() {
-					pages.EditorHost(app)
-				})
+				pages.EditorHost(app)
 			}
 
-			// Global dismissible Toast capsule.
+			// Global dismissible Toast capsule (suppressed while locked).
 			ui.Show(func() bool { return !app.Locked.Get() && app.Toast.Get() != nil }, func() {
 				renderToastBanner(app)
 			})
 
-			// Global MCP Approval sheet.
+			// Global MCP Approval sheet (suppressed while locked).
 			ui.Show(func() bool { return !app.Locked.Get() && app.PendingApproval.Get() != nil }, func() {
 				renderMCPApprovalModal(app)
 			})
 
-			// Opaque Biometric / App Lock overlay.
-			ui.Show(app.Locked.Get, func() {
-				renderLockOverlay(app, authFn, lockErr, unlocking)
-			})
+			// Opaque modal Biometric / App Lock cover (inertRoots blocks all background input/a11y).
+			renderLockOverlay(app, lockDialogOpen, authFn, lockErr, unlocking)
 		})
 	})
 }
@@ -536,25 +547,29 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 		}),
 		s.When(func() bool { return !isOwnerSelected() }, s.Hover(s.Background(theme.CFill6))),
 	).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
-		m.Item("Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+		m.Item(app.TPeek(i18n.KeyNavTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 			app.SwitchServerTool(owner.machineID, state.ToolTerminal)
 		})
-		m.Item("Files").Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+		m.Item(app.TPeek(i18n.KeyNavFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
 			app.SwitchServerTool(owner.machineID, state.ToolFiles)
 		})
-		m.Item("Monitor").Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+		m.Item(app.TPeek(i18n.KeyNavMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
 			app.SwitchServerTool(owner.machineID, state.ToolMonitor)
 		})
 		m.Separator()
-		m.Item("Close All Sessions").Danger().OnClick(func() {
+		m.Item(app.TPeek(i18n.KeyShellCloseAllSessions)).Danger().OnClick(func() {
 			for _, tab := range owner.terminals {
 				termCtrl.CloseTab(tab.ID)
 			}
 			if owner.hasMon {
 				app.CloseMonitorForMachine(owner.machineID)
 			}
-			if filesCtrl != nil && filesCtrl.Right != nil && filesCtrl.Right.MachineID.Peek() == owner.machineID {
-				filesCtrl.Right.MachineID.Set(uuid.Nil)
+			if filesCtrl != nil {
+				for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
+					if pane != nil && pane.Kind.Peek() == files.PaneRemote && pane.MachineID.Peek() == owner.machineID {
+						filesCtrl.DisconnectPane(pane)
+					}
+				}
 			}
 			if cur := app.ActiveSessionMachineID.Peek(); cur != nil && *cur == owner.machineID {
 				app.SetActiveSessionMachine(nil)
@@ -615,11 +630,11 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 				termCtrl.SelectTab(tab.ID)
 				app.Navigate(state.RouteTerminal)
 			}).ContextMenu(func(m *ui.Menu) {
-				m.Item("Reconnect").Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
+				m.Item(app.TPeek(i18n.KeyCommonReconnect)).Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
 					termCtrl.ReconnectTab(tab.ID)
 				})
 				m.Separator()
-				m.Item("Close Terminal").Danger().OnClick(func() {
+				m.Item(app.TPeek(i18n.KeyShellCloseTerminal)).Danger().OnClick(func() {
 					termCtrl.CloseTab(tab.ID)
 				})
 			}).Children(func() {
@@ -679,13 +694,12 @@ func renderSidebarStatusFooter(app *state.AppState) {
 		})
 		theme.Tag(func() string {
 			if app.PendingApproval.Get() != nil {
-				return "Approval"
+				return app.T(i18n.KeyShellMCPTagApproval)
 			}
-			st := app.MCPStatus()
-			if st.Running {
-				return "MCP"
+			if app.MCPRunning.Get() {
+				return app.T(i18n.KeyShellMCPTagOn)
 			}
-			return "MCP Off"
+			return app.T(i18n.KeyShellMCPTagOff)
 		}, theme.IconSparkles, theme.TagAccent)
 	})
 }
@@ -786,16 +800,9 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 	filesCtrl := files.Shared(app)
 
 	ui.Column().Style(shellRootStyle, s.Background(theme.CWindow)).Children(func() {
-		// Safe-area top inset spacer.
-		ui.Box().Style(
-			s.Width(s.Fill),
-			s.Shrink(0),
-			s.Height(func() float32 {
-				return ui.Current().SafeArea().Get().Top
-			}),
-		)
-
 		// Compact back bar when viewing a pushed sub-page from More or Sessions.
+		// Note: MyGo's engine already applies SafeArea() (including mobile keyboard
+		// inset) to the root view, so we must not duplicate SafeArea top/bottom here.
 		showBackBar := ui.NewMemo(func() bool {
 			if mMode.Get() != mobileModeRoute {
 				return false
@@ -851,13 +858,7 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 		// Tamio iOS 5-tab bottom bar: Home · Servers · Sessions · Snippets · More.
 		ui.Row().Style(
 			mobileBottomBarStyle,
-			s.PaddingBottom(func() float32 {
-				bottom := ui.Current().SafeArea().Get().Bottom
-				if bottom > 6 {
-					return bottom
-				}
-				return 6
-			}),
+			s.PaddingBottom(6),
 		).Children(func() {
 			renderMobileTab := func(icon theme.IconName, labelFn func() string, activeFn func() bool, onTap func()) {
 				ui.ButtonBase().Style(mobileTabBtnStyle).OnClick(onTap).Children(func() {
@@ -962,8 +963,8 @@ func renderMobileSessionsHub(app *state.AppState, termCtrl *terminal.Controller,
 			ui.Show(func() bool { return ownersKey.Get() == "" }, func() {
 				theme.EmptyStateIcon(
 					theme.IconSquareTerminal,
-					"No active sessions",
-					"Connect to a server from Home or Servers, or open Terminal / Files below.",
+					func() string { return app.T(i18n.KeyShellNoActiveSessions) },
+					func() string { return app.T(i18n.KeyShellNoActiveDesc) },
 					"",
 					nil,
 				)
@@ -1124,8 +1125,24 @@ func mobileRouteTitle(app *state.AppState, route state.Route) string {
 	}
 }
 
+type activePageKey struct {
+	route     state.Route
+	monitorID uuid.UUID
+}
+
 func renderActivePage(app *state.AppState, pages Pages) {
-	ui.DynamicOn(app.ActiveRoute.Get, func(route state.Route) {
+	pageKey := ui.NewMemo(func() activePageKey {
+		r := app.ActiveRoute.Get()
+		var monID uuid.UUID
+		if r == state.RouteMonitor {
+			if cur := app.ActiveSessionMachineID.Get(); cur != nil {
+				monID = *cur
+			}
+		}
+		return activePageKey{route: r, monitorID: monID}
+	})
+	ui.DynamicOn(pageKey.Get, func(key activePageKey) {
+		route := key.route
 		var builder func(*state.AppState) ui.Element
 		switch route {
 		case state.RouteHome:
@@ -1153,11 +1170,7 @@ func renderActivePage(app *state.AppState, pages Pages) {
 			builder = pages.Files
 		case state.RouteMonitor:
 			if pages.Monitor != nil {
-				id := uuid.Nil
-				if cur := app.ActiveSessionMachineID.Peek(); cur != nil {
-					id = *cur
-				}
-				pages.Monitor(app, id)
+				pages.Monitor(app, key.monitorID)
 				return
 			}
 		case state.RouteVault:
@@ -1171,8 +1184,8 @@ func renderActivePage(app *state.AppState, pages Pages) {
 		if builder == nil {
 			theme.EmptyStateIcon(
 				theme.IconCircleHelp,
-				"Page unavailable",
-				fmt.Sprintf("No view registered for route %q.", route),
+				func() string { return app.T(i18n.KeyCommonPageUnavailable) },
+				func() string { return app.Tf(i18n.KeyCommonPageUnavailableDesc, route) },
 				"",
 				nil,
 			)
@@ -1197,7 +1210,7 @@ func renderToastBanner(app *state.AppState) {
 				}
 				return ""
 			}).Style(theme.FBody, s.Grow(1), s.MinWidth(0))
-			theme.SmallButton("Dismiss", theme.ButtonGhost, func() {
+			theme.SmallButton(func() string { return app.T(i18n.KeyCommonDismiss) }, theme.ButtonGhost, func() {
 				app.DismissToast()
 			})
 		})
@@ -1205,139 +1218,129 @@ func renderToastBanner(app *state.AppState) {
 }
 
 func renderMCPApprovalModal(app *state.AppState) {
+	reqKey := ui.NewMemo(func() uuid.UUID {
+		if req := app.PendingApproval.Get(); req != nil {
+			return req.ID
+		}
+		return uuid.Nil
+	})
 	ui.Box().Style(modalBackdropStyle).Children(func() {
-		ui.Box().Style(s.Width(s.Fill), s.MaxWidth(520)).Children(func() {
-			theme.Sheet(
-				"MCP Approval Required",
-				"",
-				func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-							theme.SymbolTile(theme.IconShield, 28, true)
-							ui.Text(func() string {
-								if req := app.PendingApproval.Get(); req != nil {
-									return app.Tf(i18n.KeyMCPApprovalPrompt, req.Client, req.Tool)
-								}
-								return ""
-							}).Style(theme.FBodyStrong, s.Grow(1), s.MinWidth(0))
-							theme.Tag(func() string {
-								if req := app.PendingApproval.Get(); req != nil {
-									return req.Tool
-								}
-								return ""
-							}, theme.IconSparkles, theme.TagWarning)
-						})
-
-						ui.Text(func() string {
-							if req := app.PendingApproval.Get(); req != nil {
-								return req.Summary
-							}
-							return ""
-						}).Style(theme.SubtitleStyle)
-
-						ui.Show(func() bool {
-							req := app.PendingApproval.Get()
-							return req != nil && len(req.HostNames) > 0
-						}, func() {
-							theme.KeyValueRow("Targets", func() string {
-								if req := app.PendingApproval.Get(); req != nil {
-									return strings.Join(req.HostNames, ", ")
-								}
-								return ""
-							})
-						})
-
-						ui.Show(func() bool {
-							req := app.PendingApproval.Get()
-							return req != nil && strings.TrimSpace(req.Detail) != ""
-						}, func() {
-							theme.Box(func() {
+		ui.DynamicOn(reqKey.Get, func(boundReqID uuid.UUID) {
+			req := app.PendingApproval.Peek()
+			if req == nil || req.ID != boundReqID {
+				return
+			}
+			reqSnapshot := *req
+			ui.Box().Style(s.Width(s.Fill), s.MaxWidth(520)).Children(func() {
+				theme.Sheet(
+					app.TPeek(i18n.KeyMCPApprovalRequired),
+					"",
+					func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+								theme.SymbolTile(theme.IconShield, 28, true)
 								ui.Text(func() string {
-									if req := app.PendingApproval.Get(); req != nil {
-										return req.Detail
-									}
-									return ""
-								}).Style(theme.FCode)
+									return app.Tf(i18n.KeyMCPApprovalPrompt, reqSnapshot.Client, reqSnapshot.Tool)
+								}).Style(theme.FBodyStrong, s.Grow(1), s.MinWidth(0))
+								theme.Tag(reqSnapshot.Tool, theme.IconSparkles, theme.TagWarning)
 							})
+
+							ui.Text(reqSnapshot.Summary).Style(theme.SubtitleStyle)
+
+							if len(reqSnapshot.HostNames) > 0 {
+								theme.KeyValueRow(func() string { return app.T(i18n.KeyMCPTargets) }, strings.Join(reqSnapshot.HostNames, ", "))
+							}
+
+							if strings.TrimSpace(reqSnapshot.Detail) != "" {
+								theme.Box(func() {
+									ui.Text(reqSnapshot.Detail).Style(theme.FCode)
+								})
+							}
 						})
-					})
-				},
-				func() {
-					resolve := func(approved bool, scope domain.ApprovalScope) {
-						req := app.PendingApproval.Peek()
-						if req == nil {
-							return
+					},
+					func() {
+						resolve := func(approved bool, scope domain.ApprovalScope) {
+							if err := app.ResolveMCPApproval(domain.MCPApprovalDecision{
+								RequestID: boundReqID,
+								Approved:  approved,
+								Scope:     scope,
+							}); err != nil {
+								app.ShowToast("Approval failed: "+err.Error(), theme.ToneDanger)
+							}
 						}
-						if err := app.ResolveMCPApproval(domain.MCPApprovalDecision{
-							RequestID: req.ID,
-							Approved:  approved,
-							Scope:     scope,
-						}); err != nil {
-							app.ShowToast("Approval failed: "+err.Error(), theme.ToneDanger)
-						}
-					}
-					theme.Button("Deny", theme.ButtonDanger, func() {
-						resolve(false, "")
-					})
-					theme.Button("Always Allow", theme.ButtonGhost, func() {
-						resolve(true, domain.ApprovalAlways)
-					})
-					theme.Button("Approve 1 Hour", theme.ButtonSecondary, func() {
-						resolve(true, domain.ApprovalHour)
-					})
-					theme.Button("Approve Once", theme.ButtonPrimary, func() {
-						resolve(true, domain.ApprovalOnce)
-					})
-				},
-			)
+						theme.Button(func() string { return app.T(i18n.KeyMCPDeny) }, theme.ButtonDanger, func() {
+							resolve(false, "")
+						})
+						theme.Button(func() string { return app.T(i18n.KeyMCPAlwaysAllow) }, theme.ButtonGhost, func() {
+							resolve(true, domain.ApprovalAlways)
+						})
+						theme.Button(func() string { return app.T(i18n.KeyMCPApproveHour) }, theme.ButtonSecondary, func() {
+							resolve(true, domain.ApprovalHour)
+						})
+						theme.Button(func() string { return app.T(i18n.KeyMCPApproveOnce) }, theme.ButtonPrimary, func() {
+							resolve(true, domain.ApprovalOnce)
+						})
+					},
+				)
+			})
 		})
 	})
 }
 
-func renderLockOverlay(app *state.AppState, authFn LockAuthFunc, lockErr *ui.Signal[string], unlocking *ui.Signal[bool]) {
-	ui.Box().Style(lockCoverStyle).Children(func() {
-		ui.Box().Style(s.Width(s.Fill), s.MaxWidth(400)).Children(func() {
-			theme.Card(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3), s.PaddingY(theme.S3)).Children(func() {
-					theme.SymbolTile(theme.IconLock, 44, true)
-					ui.Text("Tamigo Locked").Style(theme.FSheetTitle)
-					subtitle := "Unlock to access your SSH servers and encrypted vault."
+func renderLockOverlay(app *state.AppState, open *ui.Signal[bool], authFn LockAuthFunc, lockErr *ui.Signal[string], unlocking *ui.Signal[bool]) {
+	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		backdrop.Style(
+			s.Background(theme.CWindow),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(theme.S5),
+		)
+		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0))
+		theme.Card(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3), s.PaddingY(theme.S3)).Children(func() {
+				theme.SymbolTile(theme.IconLock, 44, true)
+				ui.Text(func() string { return app.T(i18n.KeyShellLockTitle) }).Style(theme.FSheetTitle)
+				ui.Text(func() string {
 					if BuildLockSupport() {
-						subtitle = "Authenticate with Face ID, Touch ID, or device biometrics to unlock Tamigo."
+						return app.T(i18n.KeyShellLockSubMobile)
 					}
-					ui.Text(subtitle).Style(theme.SubtitleStyle, s.TextAlign(s.Center))
+					return app.T(i18n.KeyShellLockSubDesktop)
+				}).Style(theme.SubtitleStyle, s.TextAlign(s.Center))
 
-					ui.Show(func() bool { return lockErr.Get() != "" }, func() {
-						theme.Tag(lockErr.Get, theme.IconTriangleAlert, theme.TagDanger)
-					})
+				ui.Show(func() bool { return lockErr.Get() != "" }, func() {
+					theme.Tag(lockErr.Get, theme.IconTriangleAlert, theme.TagDanger)
+				})
 
-					theme.ButtonWith(func() string {
-						if unlocking.Get() {
-							return "Unlocking…"
-						}
-						return "Unlock"
-					}, theme.IconFingerprint, theme.ButtonPrimary, theme.ButtonRegular, func() {
-						if unlocking.Peek() {
-							return
-						}
-						uiCtx := ui.Current()
-						unlocking.Set(true)
-						lockErr.Set("")
-						go func() {
-							ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-							defer cancel()
-							err := authFn(ctx, "Unlock Tamigo encrypted SSH vault")
-							uiCtx.Post(func() {
-								unlocking.Set(false)
-								if err != nil && !errors.Is(err, errors.ErrUnsupported) {
-									lockErr.Set("Authentication failed: " + err.Error())
-									return
+				theme.ButtonWith(func() string {
+					if unlocking.Get() {
+						return app.T(i18n.KeyShellLockUnlocking)
+					}
+					return app.T(i18n.KeyShellLockUnlock)
+				}, theme.IconFingerprint, theme.ButtonPrimary, theme.ButtonRegular, func() {
+					if unlocking.Peek() {
+						return
+					}
+					uiCtx := ui.Current()
+					unlocking.Set(true)
+					lockErr.Set("")
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+						defer cancel()
+						err := authFn(ctx, "Unlock Tamigo encrypted SSH vault")
+						uiCtx.Post(func() {
+							unlocking.Set(false)
+							if err != nil {
+								if errors.Is(err, errors.ErrUnsupported) {
+									lockErr.Set(app.TPeek(i18n.KeyShellLockUnsupported))
+								} else {
+									lockErr.Set(app.TfPeek(i18n.KeyShellLockFailed, err.Error()))
 								}
-								lockErr.Set("")
-								app.SetLocked(false)
-							})
-						}()
-					})
+								return
+							}
+							lockErr.Set("")
+							app.SetLocked(false)
+						})
+					}()
 				})
 			})
 		})
@@ -1352,7 +1355,7 @@ func syncStatusTone(status domain.BackupSyncStatus) theme.Tone {
 		return theme.ToneAccent
 	case domain.BackupStatusLocked:
 		return theme.ToneWarn
-	case domain.BackupStatusFailed:
+	case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
 		return theme.ToneDanger
 	default:
 		return theme.ToneNeutral
@@ -1371,6 +1374,8 @@ func syncStatusLabel(app *state.AppState, status domain.BackupSyncStatus) string
 		return app.T(i18n.KeyBackupStatusLocked)
 	case domain.BackupStatusFailed:
 		return app.T(i18n.KeyBackupStatusFailed)
+	case domain.BackupStatusUnreadable:
+		return app.T(i18n.KeyBackupStatusUnreadable)
 	default:
 		return app.T(i18n.KeyBackupStatusOff)
 	}

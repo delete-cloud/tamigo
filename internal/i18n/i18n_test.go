@@ -23,6 +23,17 @@ func TestCatalogParityAndTypedKeys(t *testing.T) {
 	if !slices.Equal(enKeys, zhKeys) {
 		t.Fatalf("locale key mismatch:\nen=%v\nzh-CN=%v", enKeys, zhKeys)
 	}
+	if len(enKeys) < 150 {
+		t.Fatalf("expected expanded i18n catalog (>=150 keys), got %d", len(enKeys))
+	}
+	for _, loc := range SupportedLocales() {
+		for _, k := range enKeys {
+			v, err := cat.Lookup(loc, k)
+			if err != nil || v == "" {
+				t.Errorf("Lookup(%q, %q) = (%q, %v)", loc, k, v, err)
+			}
+		}
+	}
 
 	allTypedKeys := []Key{
 		KeyAppName, KeyAppTagline,

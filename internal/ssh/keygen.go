@@ -14,13 +14,29 @@ import (
 // OpenSSH private key PEM ("-----BEGIN OPENSSH PRIVATE KEY-----") and an
 // OpenSSH authorized_keys public key line.
 func GenerateEd25519Key(comment string) (privatePEM, publicAuthorized string, err error) {
+	return GenerateEd25519KeyWithPassphrase(comment, "")
+}
+
+// GenerateEd25519KeyWithPassphrase generates a new Ed25519 SSH key pair formatted
+// as an OpenSSH private key PEM (encrypted when passphrase is non-empty) and an
+// OpenSSH authorized_keys public key line.
+func GenerateEd25519KeyWithPassphrase(comment, passphrase string) (privatePEM, publicAuthorized string, err error) {
+	if strings.ContainsAny(comment, "\r\n\x00") {
+		return "", "", fmt.Errorf("ssh: key comment must not contain control or newline characters")
+	}
+
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", "", fmt.Errorf("ssh: generate ed25519 key: %w", err)
 	}
 
 	comment = strings.TrimSpace(comment)
-	block, err := ssh.MarshalPrivateKey(priv, comment)
+	var block *pem.Block
+	if passphrase != "" {
+		block, err = ssh.MarshalPrivateKeyWithPassphrase(priv, comment, []byte(passphrase))
+	} else {
+		block, err = ssh.MarshalPrivateKey(priv, comment)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("ssh: marshal openssh private key: %w", err)
 	}
