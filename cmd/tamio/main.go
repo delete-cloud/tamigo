@@ -24,7 +24,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const appVersion = "0.1.0"
+const appVersion = "0.1.1"
 
 func buildPages() app.Pages {
 	return app.Pages{
