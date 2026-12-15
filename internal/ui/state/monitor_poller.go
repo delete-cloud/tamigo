@@ -120,7 +120,7 @@ func (s *AppState) pollAllMachinesOnce(ctx context.Context) {
 
 			pollCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			_, _ = s.refreshMetricsBackground(pollCtx, machineID, domain.MonitorScopeSummary)
+			_, _ = s.RefreshMetricsBackground(pollCtx, machineID, domain.MonitorScopeSummary)
 		}(m.ID)
 	}
 	wg.Wait()

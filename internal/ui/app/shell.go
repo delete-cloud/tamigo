@@ -37,13 +37,16 @@ type Pages struct {
 type LockAuthFunc func(ctx context.Context, reason string) error
 
 // LockAvailableFunc reports whether native biometric authentication is available at runtime.
-type LockAvailableFunc func(ctx context.Context) bool
+// Confirmed unavailability returns (false, nil) or (false, errors.ErrUnsupported);
+// any other non-nil error is a transient probe error.
+type LockAvailableFunc func(ctx context.Context) (bool, error)
 
 // ApplyBiometricLockIfAvailable engages the lock overlay on startup/resume ONLY when
 // biometric lock is enabled AND native biometrics are currently available on the device.
-// If BiometricLock was persisted as enabled but biometrics are no longer available
+// If BiometricLock was persisted as enabled but biometrics are confirmed unavailable
 // (e.g. Android API 26/27 or user removed screen lock), it safely disables BiometricLock
 // and shows a clear recovery notice instead of permanently locking out the user.
+// On transient probe errors, the lock remains engaged (fail closed).
 func ApplyBiometricLockIfAvailable(ctx context.Context, st *state.AppState) bool {
 	return ApplyBiometricLockWithCheck(ctx, st, BuildLockSupport(), BiometricsAvailable)
 }
@@ -56,12 +59,19 @@ func ApplyBiometricLockWithCheck(ctx context.Context, st *state.AppState, buildS
 	if !buildSupported {
 		return false
 	}
-	if availFn == nil || !availFn(ctx) {
+	if availFn == nil {
+		st.SetLocked(true)
+		return true
+	}
+	available, err := availFn(ctx)
+	if (err == nil && !available) || errors.Is(err, errors.ErrUnsupported) {
 		_ = st.SetBiometricLockEnabled(false)
 		st.SetLocked(false)
 		st.ShowToast(st.TPeek(i18n.KeyShellLockRecoveryNotice), theme.ToneWarn)
 		return false
 	}
+	// Either available == true OR a transient probe error occurred (err != nil && !ErrUnsupported):
+	// fail closed by keeping the app lock engaged so transient errors never bypass lock.
 	st.SetLocked(true)
 	return true
 }

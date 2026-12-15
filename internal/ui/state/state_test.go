@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1073,13 +1075,19 @@ func TestImportLegacyV2SerializedWithSyncAndAppliesPreferencesAtomically(t *test
 
 type hookObjectStore struct {
 	backup.ObjectStore
-	onList  func(prefix string)
-	onWrite func(path string)
+	onList    func(prefix string)
+	onListErr func(prefix string) error
+	onWrite   func(path string)
 }
 
 func (h *hookObjectStore) List(ctx context.Context, prefix string) ([]backup.ObjectMeta, error) {
 	if h.onList != nil {
 		h.onList(prefix)
+	}
+	if h.onListErr != nil {
+		if err := h.onListErr(prefix); err != nil {
+			return nil, err
+		}
 	}
 	return h.ObjectStore.List(ctx, prefix)
 }
@@ -1346,5 +1354,225 @@ func TestH4BackupProfileAndSecretVersionBoundAtomically(t *testing.T) {
 	}
 	if _, err := st.TriggerSync(context.Background()); err == nil {
 		t.Fatal("expected TriggerSync to fail on BackupProfile/BackupSecret CredentialVersion mismatch")
+	}
+}
+
+func TestC2ExhaustedCASBudgetPreservesConcurrentEditAndDeleteOnNextSync(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	var (
+		st            *AppState
+		editMachineID = uuid.New()
+		delMachineID  = uuid.New()
+		headWrites    atomic.Int32
+		mutateOnWrite atomic.Bool
+	)
+	mutateOnWrite.Store(true)
+
+	openHooked := func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return &hookObjectStore{
+			ObjectStore: nonClosingStore{sharedMem},
+			onWrite: func(objectPath string) {
+				if !mutateOnWrite.Load() || !strings.Contains(objectPath, "heads/") {
+					return
+				}
+				n := headWrites.Add(1)
+				// Mutate local vault after EVERY publish during the 3-attempt CAS budget
+				// so all 3 attempts publish a snapshot and fail ApplySyncBatchCAS!
+				if m, ok := st.MachineByID(editMachineID); ok {
+					m.Name = fmt.Sprintf("prod-edited-attempt-%d", n)
+					_ = st.SaveMachine(m)
+				}
+				if n == 3 {
+					// On the 3rd (final) attempt, user also deletes delMachineID concurrently.
+					_ = st.DeleteMachine(delMachineID)
+				}
+			},
+		}, nil
+	}
+
+	st = newTestAppState(t, openHooked)
+	prof := domain.BackupProfile{ID: uuid.New(), Name: "S3", Scheme: "s3", Bucket: "b", Endpoint: "https://s3.example.com", Region: "auto", AccessKeyID: "ak"}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	const pass = "sync-c2-exhausted-cas-pass-123"
+	if err := st.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	// Brand-new machines with NO prior SyncStamp in VaultStore.
+	if err := st.SaveMachine(domain.Machine{
+		ID: editMachineID, Name: "prod-v1", RemoteAddress: "10.0.0.10", RemotePort: "22",
+	}); err != nil {
+		t.Fatalf("SaveMachine edit: %v", err)
+	}
+	if err := st.SaveMachine(domain.Machine{
+		ID: delMachineID, Name: "ephemeral-to-delete", RemoteAddress: "10.0.0.11", RemotePort: "22",
+	}); err != nil {
+		t.Fatalf("SaveMachine delete: %v", err)
+	}
+
+	// 1st TriggerSync publishes 3 times and exhausts the 3-attempt CAS budget.
+	if _, err := st.TriggerSync(context.Background()); err == nil {
+		t.Fatal("expected 1st TriggerSync to fail after exhausting 3-attempt CAS budget")
+	}
+	if got := headWrites.Load(); got != 3 {
+		t.Fatalf("expected 3 head publishes during exhausted CAS budget, got %d", got)
+	}
+
+	// Stop mutating and run a 2nd TriggerSync.
+	// Pending published stamps MUST ensure the user's edit ("prod-edited-attempt-3")
+	// and concurrent deletion (delMachineID) are preserved rather than clobbered/resurrected!
+	mutateOnWrite.Store(false)
+	if _, err := st.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("2nd TriggerSync failed: %v", err)
+	}
+
+	gotEdit, ok := st.MachineByID(editMachineID)
+	if !ok {
+		t.Fatal("edited machine missing locally after 2nd TriggerSync")
+	}
+	if gotEdit.Name != "prod-edited-attempt-3" {
+		t.Fatalf("local edited machine Name = %q, want %q (clobbered by stale published snapshot!)", gotEdit.Name, "prod-edited-attempt-3")
+	}
+	if _, stillExists := st.MachineByID(delMachineID); stillExists {
+		t.Fatal("concurrently deleted machine was resurrected by stale published snapshot on 2nd TriggerSync!")
+	}
+
+	// Verify a second device converges to the exact same final state.
+	devB := newTestAppState(t, func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{sharedMem}, nil
+	})
+	if err := devB.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("devB SaveBackupProfile: %v", err)
+	}
+	if err := devB.SetSyncPassphrase(pass); err != nil {
+		t.Fatalf("devB SetSyncPassphrase: %v", err)
+	}
+	if _, err := devB.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("devB TriggerSync: %v", err)
+	}
+	gotRemote, ok := devB.MachineByID(editMachineID)
+	if !ok || gotRemote.Name != "prod-edited-attempt-3" {
+		t.Fatalf("devB edited machine = (%+v, %v), want Name=%q", gotRemote, ok, "prod-edited-attempt-3")
+	}
+	if _, resurrected := devB.MachineByID(delMachineID); resurrected {
+		t.Fatal("devB resurrected concurrently deleted machine!")
+	}
+}
+
+func TestC4MCPPrepareMetricsUsesRestrictedBackgroundDialer(t *testing.T) {
+	host, port := startUnknownHostSSHServer(t)
+
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore(), store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	st, err := NewAppState(Options{Vault: vault})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	mUnknown := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "mcp-unknown-host",
+		RemoteAddress: host,
+		RemotePort:    port,
+	}
+	mUnknown.SetSignsInWithoutCredentials(true)
+	if err := st.SaveMachine(mUnknown); err != nil {
+		t.Fatalf("SaveMachine unknown: %v", err)
+	}
+
+	markerFile := filepath.Join(t.TempDir(), "mcp-proxy-executed.marker")
+	mProxy := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "mcp-proxy-host",
+		RemoteAddress: "127.0.0.1",
+		RemotePort:    "22",
+	}
+	mProxy.SetSignsInWithoutCredentials(true)
+	mProxy.SetProxyCommand("touch " + markerFile)
+	if err := st.SaveMachine(mProxy); err != nil {
+		t.Fatalf("SaveMachine proxy: %v", err)
+	}
+
+	adapter := &mcpAdapter{state: st}
+	if err := adapter.PrepareMetrics(context.Background(), []uuid.UUID{mUnknown.ID, mProxy.ID}); err != nil {
+		t.Fatalf("PrepareMetrics: %v", err)
+	}
+
+	if khs := st.vault.KnownHosts(); len(khs) != 0 {
+		t.Fatalf("MCP PrepareMetrics auto-trusted unknown host key! knownHosts=%+v", khs)
+	}
+	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+		t.Fatalf("MCP PrepareMetrics executed untrusted ProxyCommand (marker file %s exists!)", markerFile)
+	}
+}
+
+func TestH5TriggerSyncScrubsSecretBearingGCErr(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	const (
+		secretKey  = "SUPER-SECRET-AWS-KEY-XYZ-999"
+		passphrase = "sync-h5-secret-passphrase-777"
+	)
+
+	var headWritten atomic.Bool
+	openHooked := func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+		return &hookObjectStore{
+			ObjectStore: nonClosingStore{sharedMem},
+			onWrite: func(objectPath string) {
+				if strings.Contains(objectPath, "heads/") {
+					headWritten.Store(true)
+				}
+			},
+			onListErr: func(prefix string) error {
+				if headWritten.Load() && strings.Contains(prefix, "snapshots/") {
+					return fmt.Errorf("s3 list failed auth=%s pass=%s", secretKey, passphrase)
+				}
+				return nil
+			},
+		}, nil
+	}
+
+	st := newTestAppState(t, openHooked)
+	prof := domain.BackupProfile{
+		ID:          uuid.New(),
+		Name:        "S3-H5",
+		Scheme:      "s3",
+		Bucket:      "b",
+		Endpoint:    "https://s3.example.com",
+		Region:      "auto",
+		AccessKeyID: "ak",
+	}
+	sec := domain.BackupSecret{
+		ProfileID:       prof.ID,
+		SecretAccessKey: secretKey,
+	}
+	if err := st.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	if err := st.SetSyncPassphrase(passphrase); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+
+	res, err := st.TriggerSync(context.Background())
+	if err != nil {
+		t.Fatalf("TriggerSync unexpected error (GC failure should be non-fatal): %v", err)
+	}
+	if res.GCErr == nil {
+		t.Fatal("expected non-nil res.GCErr from injected GC list failure")
+	}
+	msg := res.GCErr.Error()
+	if strings.Contains(msg, secretKey) {
+		t.Fatalf("res.GCErr leaked BackupSecret: %q", msg)
+	}
+	if strings.Contains(msg, passphrase) {
+		t.Fatalf("res.GCErr leaked sync passphrase: %q", msg)
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Fatalf("expected res.GCErr to contain [REDACTED], got %q", msg)
 	}
 }

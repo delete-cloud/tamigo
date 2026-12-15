@@ -1104,24 +1104,41 @@ func TestBootstrapRaceAWriteThenReadFollowedByBWriteAttemptDoesNotOverwriteA(t *
 	}
 }
 
-func TestBootstrapUnsupportedWriteIfNotExistsAdoptsExistingAndBootstrapsEmpty(t *testing.T) {
+func TestBootstrapUnsupportedWriteIfNotExistsFailsClosedWhenAbsentAndAdoptsExisting(t *testing.T) {
 	store := backup.NewMemStore()
 	now := time.Date(2026, 12, 15, 11, 30, 0, 0, time.UTC)
 	pass := "unsupported-if-not-exists-pass"
 
-	// Force WriteIfNotExists to return errors.ErrUnsupported (like OAuth2/B2 backends).
-	store.FaultHook = func(_ context.Context, op, _ string) error {
+	// 1. When repo.json is absent and WriteIfNotExists returns errors.ErrUnsupported,
+	// SyncOnce MUST fail closed (never fall back to racy unconditional Write).
+	var fallbackWriteAttempted atomic.Bool
+	store.FaultHook = func(_ context.Context, op, objectPath string) error {
 		if op == "write_if_not_exists" {
 			return errors.ErrUnsupported
+		}
+		if op == "write" && objectPath == RepoMetadataPath {
+			fallbackWriteAttempted.Store(true)
 		}
 		return nil
 	}
 
 	devA := newDevice(t, "dev-a", store, &now)
 	devA.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "srv-a", RemoteAddress: "10.0.0.1", RemotePort: "22"}}
+	_, err := devA.engine.SyncOnce(context.Background(), pass, devA.local, devA.state, domain.DefaultSyncKindToggles())
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected SyncOnce to fail closed wrapping errors.ErrUnsupported when repo.json absent, got %v", err)
+	}
+	if fallbackWriteAttempted.Load() {
+		t.Fatal("SyncOnce fell back to unconditional Write for repo.json instead of failing closed")
+	}
+	if _, rerr := store.Read(context.Background(), RepoMetadataPath); !errors.Is(rerr, backup.ErrNotFound) {
+		t.Fatalf("expected repo.json to remain absent after fail-closed error, got err=%v", rerr)
+	}
+
+	// 2. Bootstrap repo.json normally on a store that supports WriteIfNotExists.
+	store.FaultHook = nil
 	devA.sync(t, pass)
 
-	// Read repo.json created by A.
 	rawA, err := store.Read(context.Background(), RepoMetadataPath)
 	if err != nil {
 		t.Fatalf("read repo.json: %v", err)
@@ -1131,8 +1148,8 @@ func TestBootstrapUnsupportedWriteIfNotExistsAdoptsExistingAndBootstrapsEmpty(t 
 		t.Fatalf("unmarshal metaA: %v", err)
 	}
 
-	// Simulate devB reading ErrNotFound first, then hitting ErrUnsupported on WriteIfNotExists
-	// after A already wrote repo.json: B MUST re-read and adopt A's salt, NEVER overwrite A!
+	// 3. Simulate devB reading ErrNotFound first, then hitting ErrUnsupported on WriteIfNotExists
+	// after A already wrote repo.json: B MUST re-read and adopt A's existing repo.json, NEVER overwrite A!
 	var injectedFirstNotFound atomic.Bool
 	store.FaultHook = func(_ context.Context, op, objectPath string) error {
 		if op == "read" && objectPath == RepoMetadataPath && injectedFirstNotFound.CompareAndSwap(false, true) {
@@ -1156,7 +1173,7 @@ func TestBootstrapUnsupportedWriteIfNotExistsAdoptsExistingAndBootstrapsEmpty(t 
 		t.Fatalf("unmarshal metaAfterB: %v", err)
 	}
 	if string(metaAfterB.KDF.Salt) != string(metaA.KDF.Salt) {
-		t.Fatalf("fallback overwrote existing repo.json salt! A=%x afterB=%x", metaA.KDF.Salt, metaAfterB.KDF.Salt)
+		t.Fatalf("overwrote existing repo.json salt! A=%x afterB=%x", metaA.KDF.Salt, metaAfterB.KDF.Salt)
 	}
 	if len(devB.local.Machines) != 2 {
 		t.Fatalf("expected devB to converge to 2 machines, got %d", len(devB.local.Machines))

@@ -2,14 +2,23 @@ package home_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"image"
 	"image/png"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/home"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
@@ -17,6 +26,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
+	"golang.org/x/crypto/ssh"
 )
 
 func newTestAppState(t *testing.T) *state.AppState {
@@ -545,4 +555,165 @@ func TestMonitorPageDashboardAndToolSwitcher(t *testing.T) {
 	}
 
 	assertNoReactiveBugs(t, tt)
+}
+
+func startUnknownHostSSHServerForHome(t *testing.T) (string, string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	sc := &ssh.ServerConfig{NoClientAuth: true}
+	sc.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, sc)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					_ = ch.Reject(ssh.Prohibited, "test")
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	h, p, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	return h, p
+}
+
+func TestC4MonitorPageMountRefreshUsesRestrictedBackgroundDialer(t *testing.T) {
+	host, port := startUnknownHostSSHServerForHome(t)
+
+	vs, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	var dialAttempted atomic.Bool
+	dialDone := make(chan struct{}, 2)
+	app, err := state.NewAppState(state.Options{
+		Vault: vs,
+		Dial: func(ctx context.Context, opts tssh.DialOptions) (*tssh.Client, error) {
+			dialAttempted.Store(true)
+			defer func() {
+				select {
+				case dialDone <- struct{}{}:
+				default:
+				}
+			}()
+			return tssh.Dial(ctx, opts)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	if err := app.UpdatePreferences(func(p *domain.Preferences) {
+		p.LiveMonitorEnabled = true
+	}); err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+
+	mUnknown := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "mount-unknown-host",
+		RemoteAddress: host,
+		RemotePort:    port,
+	}
+	mUnknown.SetSignsInWithoutCredentials(true)
+	if err := app.SaveMachine(mUnknown); err != nil {
+		t.Fatalf("SaveMachine unknown: %v", err)
+	}
+
+	markerFile := filepath.Join(t.TempDir(), "mount-proxy-executed.marker")
+	mProxy := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "mount-proxy-host",
+		RemoteAddress: "127.0.0.1",
+		RemotePort:    "22",
+	}
+	mProxy.SetSignsInWithoutCredentials(true)
+	mProxy.SetProxyCommand("touch " + markerFile)
+	if err := app.SaveMachine(mProxy); err != nil {
+		t.Fatalf("SaveMachine proxy: %v", err)
+	}
+
+	// 1. Mounting MonitorPage for unknown-host machine must NOT auto-trust its host key!
+	ttUnknown := ui.NewTester(func() {
+		app.SetPostFn(ui.Current().Post)
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			home.MonitorPage(app, mUnknown.ID)
+		})
+	}, 1280, 800)
+	ttUnknown.Frame()
+	select {
+	case <-dialDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for MonitorPage mount refresh dial on mUnknown")
+	}
+	ttUnknown.Frame()
+	ttUnknown.Close()
+
+	if !dialAttempted.Load() {
+		t.Fatal("expected MonitorPage mount refresh to attempt dial")
+	}
+	if khs := vs.KnownHosts(); len(khs) != 0 {
+		t.Fatalf("MonitorPage mount refresh auto-trusted unknown host key! knownHosts=%+v", khs)
+	}
+
+	// 2. Mounting MonitorPage for ProxyCommand machine must refuse BEFORE invoking ProxyCommand!
+	ttProxy := ui.NewTester(func() {
+		app.SetPostFn(ui.Current().Post)
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			home.MonitorPage(app, mProxy.ID)
+		})
+	}, 1280, 800)
+	ttProxy.Frame()
+	// Drain UI posts until the background mount refresh finishes.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ttProxy.Frame()
+		if !app.MonitorPolling.Peek()[mProxy.ID] {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	ttProxy.Frame()
+	ttProxy.Close()
+
+	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+		t.Fatalf("MonitorPage mount refresh executed untrusted ProxyCommand (marker file %s exists!)", markerFile)
+	}
 }

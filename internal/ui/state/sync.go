@@ -183,6 +183,7 @@ func (s *AppState) DeleteBackupProfile(id uuid.UUID) error {
 
 	s.syncMu.Lock()
 	delete(s.syncEngines, id)
+	delete(s.pendingPublished, id)
 	if s.activeProfileID != nil && *s.activeProfileID == id {
 		if len(profiles) > 0 {
 			next := profiles[0].ID
@@ -361,7 +362,7 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 	const maxSyncCASAttempts = 3
 	var (
 		res            syncengine.SyncResult
-		priorPublished *domain.SyncState
+		priorPublished = s.pendingPublishedState(profile.ID)
 	)
 	for attempt := 0; attempt < maxSyncCASAttempts; attempt++ {
 		genBefore := s.syncGeneration()
@@ -394,21 +395,23 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 			return syncengine.SyncResult{}, scrubbed
 		}
 
+		// Scrub any non-fatal GC error before surfacing or storing SyncResult.
+		res.GCErr = scrubSyncError(res.GCErr, secret, passphrase)
+
+		// Persist locally-authored published stamps across CAS failures and
+		// retries until ApplySyncBatchCAS commits them into VaultStore.
+		if res.Published {
+			priorPublished = s.mergePendingPublishedState(profile.ID, res.PublishedLocalState)
+		}
+
 		applyErr := s.applySyncResultCAS(genBefore, res)
 		if applyErr == nil {
+			s.clearPendingPublishedState(profile.ID)
 			now := time.Now().UTC()
 			s.setSyncStatus(domain.BackupStatusSynced, &profile.ID, "", res.SnapshotID, &now)
 			return res, nil
 		}
 		if errors.Is(applyErr, store.ErrVaultGenerationMismatch) && attempt+1 < maxSyncCASAttempts {
-			if res.Published {
-				var base domain.SyncState
-				if priorPublished != nil {
-					base = *priorPublished
-				}
-				merged := syncengine.MergeRetrySyncState(base, res.PublishedLocalState)
-				priorPublished = &merged
-			}
 			continue
 		}
 		scrubbed := scrubSyncError(applyErr, secret, passphrase)
@@ -417,6 +420,42 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 	}
 
 	return res, nil
+}
+
+func (s *AppState) pendingPublishedState(profileID uuid.UUID) *domain.SyncState {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if s.pendingPublished == nil {
+		return nil
+	}
+	st, ok := s.pendingPublished[profileID]
+	if !ok {
+		return nil
+	}
+	cp := syncengine.MergeRetrySyncState(domain.NewSyncState(), st)
+	return &cp
+}
+
+func (s *AppState) mergePendingPublishedState(profileID uuid.UUID, published domain.SyncState) *domain.SyncState {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if s.pendingPublished == nil {
+		s.pendingPublished = make(map[uuid.UUID]domain.SyncState)
+	}
+	base, ok := s.pendingPublished[profileID]
+	if !ok {
+		base = domain.NewSyncState()
+	}
+	merged := syncengine.MergeRetrySyncState(base, published)
+	s.pendingPublished[profileID] = merged
+	cp := syncengine.MergeRetrySyncState(domain.NewSyncState(), merged)
+	return &cp
+}
+
+func (s *AppState) clearPendingPublishedState(profileID uuid.UUID) {
+	s.syncMu.Lock()
+	delete(s.pendingPublished, profileID)
+	s.syncMu.Unlock()
 }
 
 // ImportLegacyV2 decrypts a legacy Tamio v0.2.21 iCloud KVS SyncEnvelope v2 JSON blob,

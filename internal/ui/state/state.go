@@ -98,10 +98,11 @@ type AppState struct {
 	postFn func(func())
 	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
 
-	syncMu          sync.Mutex
-	syncRunMu       sync.Mutex
-	activeProfileID *uuid.UUID
-	syncEngines     map[uuid.UUID]*syncengine.Engine
+	syncMu           sync.Mutex
+	syncRunMu        sync.Mutex
+	activeProfileID  *uuid.UUID
+	syncEngines      map[uuid.UUID]*syncengine.Engine
+	pendingPublished map[uuid.UUID]domain.SyncState
 
 	reqMu           sync.Mutex
 	pendingTermReqs []TerminalRequest
@@ -633,7 +634,11 @@ func (s *AppState) RefreshMetrics(ctx context.Context, machineID uuid.UUID, scop
 	return s.refreshMetricsWithDial(ctx, machineID, scope, s.DialMachine)
 }
 
-func (s *AppState) refreshMetricsBackground(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
+// RefreshMetricsBackground collects live telemetry for machineID at scope using the
+// restricted background dialer (trustOnFirstUse=false and refusing ProxyCommand), so
+// background polling, automatic mount refreshes, and MCP metrics preparation never
+// silently trust unknown host keys or execute untrusted ProxyCommands.
+func (s *AppState) RefreshMetricsBackground(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
 	return s.refreshMetricsWithDial(ctx, machineID, scope, s.DialMachineBackground)
 }
 

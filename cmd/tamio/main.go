@@ -143,8 +143,11 @@ func main() {
 		mygo.App.OnDidBecomeActive(func() {
 			if st.BiometricLockEnabled() && app.BuildLockSupport() {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				if !app.BiometricsAvailable(ctx) {
-					app.ApplyBiometricLockIfAvailable(ctx, st)
+				avail, err := app.BiometricsAvailable(ctx)
+				if (err == nil && !avail) || errors.Is(err, errors.ErrUnsupported) {
+					app.ApplyBiometricLockWithCheck(ctx, st, true, func(context.Context) (bool, error) {
+						return avail, err
+					})
 				}
 				cancel()
 			}

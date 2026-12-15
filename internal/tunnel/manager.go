@@ -234,9 +234,10 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 	m.notify(tun.snapshot())
 
 	cleanupReservation := func(startErr error) error {
+		wasCancelled := tunCtx.Err() != nil
 		cancel()
 		tun.mu.Lock()
-		if tunCtx.Err() != nil {
+		if wasCancelled {
 			tun.state = StateStopped
 			tun.lastErr = ""
 		} else {

@@ -414,7 +414,7 @@ func (a *mcpAdapter) PrepareMetrics(ctx context.Context, machineIDs []uuid.UUID)
 		if cached {
 			continue
 		}
-		_, _ = a.state.RefreshMetrics(ctx, id, domain.MonitorScopeSummary)
+		_, _ = a.state.RefreshMetricsBackground(ctx, id, domain.MonitorScopeSummary)
 	}
 	return nil
 }

@@ -478,25 +478,44 @@ func TestBiometricLockStartupResumeRecoveryWhenUnavailable(t *testing.T) {
 		t.Fatalf("SetBiometricLockEnabled: %v", err)
 	}
 
-	// When buildSupported=true (iOS/Android) but runtime BiometricsAvailable() is false
-	// (e.g. Android API 26/27 or user removed screen lock), startup/resume must NOT lock
-	// out the user — it must safely disable BiometricLock and surface a recovery notice.
-	locked := app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) bool { return false })
+	// 1. Confirmed unavailable (false, nil): must NOT lock out user — safely disable BiometricLock + toast.
+	locked := app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) { return false, nil })
 	if locked || st.Locked.Peek() {
-		t.Fatal("startup/resume must not lock out user when biometrics are unavailable")
+		t.Fatal("startup/resume must not lock out user when biometrics are confirmed unavailable (false, nil)")
 	}
 	if st.BiometricLockEnabled() {
-		t.Fatal("BiometricLockEnabled should be safely disabled on unavailable device")
+		t.Fatal("BiometricLockEnabled should be safely disabled on confirmed unavailable device")
 	}
 	if toast := st.Toast.Peek(); toast == nil || toast.Text == "" {
 		t.Fatal("expected clear recovery toast when biometric lock is disabled due to unavailability")
 	}
 
-	// When biometrics ARE available at runtime, startup/resume engages the lock overlay.
+	// 2. Confirmed unsupported (false, errors.ErrUnsupported): safely disable BiometricLock + unlock.
 	if err := st.SetBiometricLockEnabled(true); err != nil {
 		t.Fatalf("SetBiometricLockEnabled(true): %v", err)
 	}
-	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) bool { return true })
+	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) { return false, errors.ErrUnsupported })
+	if locked || st.Locked.Peek() || st.BiometricLockEnabled() {
+		t.Fatal("confirmed ErrUnsupported must safely disable BiometricLock and avoid permanent lockout")
+	}
+
+	// 3. Transient probe error (err != nil && !ErrUnsupported): MUST keep app lock engaged (fail closed)!
+	if err := st.SetBiometricLockEnabled(true); err != nil {
+		t.Fatalf("SetBiometricLockEnabled(true): %v", err)
+	}
+	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) {
+		return false, errors.New("biometric subsystem temporarily busy")
+	})
+	if !locked || !st.Locked.Peek() {
+		t.Fatal("transient biometric probe error MUST keep app lock engaged (never silently unlock!)")
+	}
+	if !st.BiometricLockEnabled() {
+		t.Fatal("transient biometric probe error MUST NOT disable persisted BiometricLock setting")
+	}
+	st.SetLocked(false)
+
+	// 4. When biometrics ARE available at runtime, startup/resume engages the lock overlay.
+	locked = app.ApplyBiometricLockWithCheck(context.Background(), st, true, func(context.Context) (bool, error) { return true, nil })
 	if !locked || !st.Locked.Peek() {
 		t.Fatal("expected lock overlay engaged when biometrics are available")
 	}

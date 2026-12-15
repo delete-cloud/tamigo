@@ -89,8 +89,11 @@ func NewClientOwnedContext(ctx context.Context, sshClient *tssh.Client) (*Client
 	}
 
 	initDone := make(chan struct{})
+	var watcherDone chan struct{}
 	if ctx.Done() != nil {
+		watcherDone = make(chan struct{})
 		go func() {
+			defer close(watcherDone)
 			select {
 			case <-ctx.Done():
 				_ = sshClient.Close()
@@ -101,6 +104,9 @@ func NewClientOwnedContext(ctx context.Context, sshClient *tssh.Client) (*Client
 
 	sc, err := pkgsftp.NewClient(sshClient.RawClient())
 	close(initDone)
+	if watcherDone != nil {
+		<-watcherDone
+	}
 	if err != nil {
 		_ = sshClient.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {

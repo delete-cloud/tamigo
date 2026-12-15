@@ -705,7 +705,7 @@ func TestEnableBiometricLockRequiresAvailabilityAndLiveAuth(t *testing.T) {
 	err := enableBiometricLockWithVerification(
 		context.Background(),
 		app,
-		func(context.Context) bool { return false },
+		func(context.Context) (bool, error) { return false, nil },
 		func(context.Context, string) error {
 			authCalled = true
 			return nil
@@ -725,7 +725,7 @@ func TestEnableBiometricLockRequiresAvailabilityAndLiveAuth(t *testing.T) {
 	err = enableBiometricLockWithVerification(
 		context.Background(),
 		app,
-		func(context.Context) bool { return true },
+		func(context.Context) (bool, error) { return true, nil },
 		func(context.Context, string) error { return errors.New("user canceled") },
 	)
 	if err == nil {
@@ -739,7 +739,7 @@ func TestEnableBiometricLockRequiresAvailabilityAndLiveAuth(t *testing.T) {
 	err = enableBiometricLockWithVerification(
 		context.Background(),
 		app,
-		func(context.Context) bool { return true },
+		func(context.Context) (bool, error) { return true, nil },
 		func(context.Context, string) error { return nil },
 	)
 	if err != nil {

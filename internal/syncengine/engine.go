@@ -1,7 +1,6 @@
 package syncengine
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -544,9 +543,10 @@ func (e *Engine) ensureRepoAndMasterKey(ctx context.Context, passphrase string, 
 			}
 			raw = winningRaw
 		case errors.Is(werr, errors.ErrUnsupported):
-			// Backend does not support conditional create-if-absent (e.g. OAuth2 drives).
-			// Re-read first so an already-created repo.json is never overwritten; only
-			// fall back to Write + verify-after-write if still absent.
+			// Backend does not support conditional create-if-absent.
+			// Re-read first so an already-created repo.json can still be adopted;
+			// if repo.json is still absent, fail closed rather than falling back to
+			// a racy unconditional Write that could split repository salts across devices.
 			existingRaw, rerr := e.store.Read(ctx, RepoMetadataPath)
 			if rerr == nil {
 				clear(masterKey)
@@ -555,20 +555,8 @@ func (e *Engine) ensureRepoAndMasterKey(ctx context.Context, passphrase string, 
 				clear(masterKey)
 				return nil, fmt.Errorf("syncengine: re-check repo metadata after unsupported if_not_exists: %w", rerr)
 			} else {
-				if ferr := e.store.Write(ctx, RepoMetadataPath, metaBytes); ferr != nil {
-					clear(masterKey)
-					return nil, fmt.Errorf("syncengine: write repo metadata (fallback): %w", ferr)
-				}
-				confirmedRaw, cerr := e.store.Read(ctx, RepoMetadataPath)
-				if cerr != nil {
-					clear(masterKey)
-					return nil, fmt.Errorf("syncengine: verify repo metadata after fallback bootstrap: %w", cerr)
-				}
-				if bytes.Equal(confirmedRaw, metaBytes) {
-					return masterKey, nil
-				}
 				clear(masterKey)
-				raw = confirmedRaw
+				return nil, fmt.Errorf("syncengine: backend does not support safe atomic repository initialization: %w", werr)
 			}
 		default:
 			clear(masterKey)

@@ -69,7 +69,7 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 				ui.OnCleanup(cancelMount)
 				go func() {
 					defer cancelMount()
-					_, _ = app.RefreshMetrics(mountCtx, machineID, domain.MonitorScopeFull)
+					_, _ = app.RefreshMetricsBackground(mountCtx, machineID, domain.MonitorScopeFull)
 					if uiCtx != nil {
 						uiCtx.Post(func() { refreshing.Set(false) })
 					}

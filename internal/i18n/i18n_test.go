@@ -2,7 +2,9 @@ package i18n
 
 import (
 	"errors"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -99,5 +101,64 @@ func TestParseLocale(t *testing.T) {
 	}
 	if _, err := ParseLocale("ja-JP"); !errors.Is(err, ErrUnsupportedLocale) {
 		t.Errorf("ParseLocale(ja-JP) = %v, want ErrUnsupportedLocale", err)
+	}
+}
+
+func TestFormatPlaceholdersValidGoSyntaxAndFormatting(t *testing.T) {
+	cat, err := NewCatalog()
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+
+	cStylePositional := regexp.MustCompile(`%\d+\$`)
+	for _, loc := range SupportedLocales() {
+		keys, err := cat.Keys(loc)
+		if err != nil {
+			t.Fatalf("Keys(%q): %v", loc, err)
+		}
+		for _, k := range keys {
+			val, err := cat.Lookup(loc, k)
+			if err != nil {
+				t.Fatalf("Lookup(%q, %q): %v", loc, k, err)
+			}
+			if cStylePositional.MatchString(val) {
+				t.Errorf("locale %q key %q uses invalid C-style positional specifier: %q", loc, k, val)
+			}
+		}
+	}
+
+	// Verify exact formatting of host-key mismatch and process-kill keys in both locales.
+	if err := cat.SetLocale(LocaleZHCN); err != nil {
+		t.Fatalf("SetLocale(zh-CN): %v", err)
+	}
+	mitmZH := cat.Tf(KeyFilesMITMDetail, "ssh-ed25519", "SHA256:abc123", "prod.example.com", 2222)
+	wantMITMZH := "服务器 prod.example.com:2222 提供的 ssh-ed25519 SHA256:abc123 与已保存主机密钥不匹配。若服务器已重装，请前往设置 → 已知主机移除旧记录。"
+	if strings.Contains(mitmZH, "%!(") || mitmZH != wantMITMZH {
+		t.Errorf("zh-CN KeyFilesMITMDetail = %q, want %q", mitmZH, wantMITMZH)
+	}
+
+	killPromptZH := cat.Tf(KeyInspectorConfirmKillPrompt, "TERM", 4321)
+	wantKillPromptZH := "确定向 PID 4321 发送 SIGTERM？"
+	if strings.Contains(killPromptZH, "%!(") || killPromptZH != wantKillPromptZH {
+		t.Errorf("zh-CN KeyInspectorConfirmKillPrompt = %q, want %q", killPromptZH, wantKillPromptZH)
+	}
+
+	sentSigZH := cat.Tf(KeyInspectorSentSignal, "KILL", 9876)
+	wantSentSigZH := "已向 PID 9876 发送 SIGKILL"
+	if strings.Contains(sentSigZH, "%!(") || sentSigZH != wantSentSigZH {
+		t.Errorf("zh-CN KeyInspectorSentSignal = %q, want %q", sentSigZH, wantSentSigZH)
+	}
+
+	if err := cat.SetLocale(LocaleEN); err != nil {
+		t.Fatalf("SetLocale(en): %v", err)
+	}
+	for name, formatted := range map[string]string{
+		"en.mitm_detail":         cat.Tf(KeyFilesMITMDetail, "ssh-ed25519", "SHA256:abc123", "prod.example.com", 2222),
+		"en.confirm_kill_prompt": cat.Tf(KeyInspectorConfirmKillPrompt, "TERM", 4321),
+		"en.sent_signal":         cat.Tf(KeyInspectorSentSignal, "KILL", 9876),
+	} {
+		if strings.Contains(formatted, "%!(") {
+			t.Errorf("%s contains format error: %q", name, formatted)
+		}
 	}
 }

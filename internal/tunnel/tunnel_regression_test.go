@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -404,6 +406,92 @@ func TestH8RemoteForwardStopDuringStartingAndHungCancel(t *testing.T) {
 			}
 		case <-time.After(1 * time.Second):
 			t.Fatal("Stop() deadlocked calling listener.Close() before closing sshClient transport")
+		}
+	})
+}
+
+func TestH8StartupFailureRecordsStateErrorNotStateStopped(t *testing.T) {
+	t.Run("dial_failure_records_StateError_with_diagnostic", func(t *testing.T) {
+		dialErr := errors.New("ssh handshake refused by remote")
+		mgr, err := NewManager(func(ctx context.Context, machineID uuid.UUID) (*tssh.Client, error) {
+			return nil, dialErr
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.StopAll()
+
+		var (
+			mu       sync.Mutex
+			statuses []TunnelStatus
+		)
+		mgr.SetOnStatusChange(func(st TunnelStatus) {
+			mu.Lock()
+			statuses = append(statuses, st)
+			mu.Unlock()
+		})
+
+		mid := uuid.New()
+		pf := domain.PortForward{
+			ID:                 uuid.New(),
+			ForwardOrientation: domain.ForwardLocal,
+			BindPort:           freeLoopbackPort(t),
+			TargetHost:         "127.0.0.1",
+			TargetPort:         8080,
+			UsingMachine:       &mid,
+		}
+		if err := mgr.Start(context.Background(), pf); !errors.Is(err, dialErr) {
+			t.Fatalf("Start err = %v, want wrapping %v", err, dialErr)
+		}
+
+		st, ok := mgr.Status(pf.ID)
+		if !ok {
+			t.Fatal("expected Status(pf.ID) to exist after startup failure")
+		}
+		if st.State != StateError {
+			t.Fatalf("Status.State = %q, want %q", st.State, StateError)
+		}
+		if !strings.Contains(st.Error, dialErr.Error()) {
+			t.Fatalf("Status.Error = %q, want containing %q", st.Error, dialErr.Error())
+		}
+
+		mu.Lock()
+		lastNotified := statuses[len(statuses)-1]
+		mu.Unlock()
+		if lastNotified.State != StateError || !strings.Contains(lastNotified.Error, dialErr.Error()) {
+			t.Fatalf("last onChange status = %+v, want StateError with %q", lastNotified, dialErr.Error())
+		}
+	})
+
+	t.Run("cancelled_start_records_StateStopped", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		mgr, err := NewManager(func(dCtx context.Context, machineID uuid.UUID) (*tssh.Client, error) {
+			cancel()
+			return nil, dCtx.Err()
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.StopAll()
+
+		mid := uuid.New()
+		pf := domain.PortForward{
+			ID:                 uuid.New(),
+			ForwardOrientation: domain.ForwardLocal,
+			BindPort:           freeLoopbackPort(t),
+			TargetHost:         "127.0.0.1",
+			TargetPort:         8080,
+			UsingMachine:       &mid,
+		}
+		if err := mgr.Start(ctx, pf); err == nil {
+			t.Fatal("expected error from cancelled Start")
+		}
+		st, ok := mgr.Status(pf.ID)
+		if !ok {
+			t.Fatal("expected Status(pf.ID) after cancelled Start")
+		}
+		if st.State != StateStopped || st.Error != "" {
+			t.Fatalf("cancelled Start status = %+v, want StateStopped with empty Error", st)
 		}
 	})
 }

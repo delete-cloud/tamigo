@@ -14,9 +14,10 @@ func BuildLockSupport() bool {
 	return false
 }
 
-// BiometricsAvailable reports false on desktop targets where plugins/biometrics is unsupported.
-func BiometricsAvailable(_ context.Context) bool {
-	return false
+// BiometricsAvailable reports confirmed unavailability on desktop targets where
+// plugins/biometrics is unsupported.
+func BiometricsAvailable(_ context.Context) (bool, error) {
+	return false, errors.ErrUnsupported
 }
 
 // AuthenticateLock returns errors.ErrUnsupported on desktop targets where

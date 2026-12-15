@@ -961,6 +961,15 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 	}
 	tracker.setTotals(totalBytes, totalFiles)
 
+	type plannedRelay struct {
+		src          string
+		info         fs.FileInfo
+		target       string
+		needsClear   bool
+		srcCanon     string
+		targetCanons []string
+	}
+	plan := make([]plannedRelay, 0, len(req.Sources))
 	for _, src := range req.Sources {
 		if err := ctx.Err(); err != nil {
 			return ErrTransferCancelled
@@ -984,38 +993,64 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 			return err
 		}
 		target := path.Join(req.Destination, name)
+		item := plannedRelay{
+			src:        src,
+			info:       info,
+			target:     target,
+			needsClear: needsClear,
+		}
 		if isSameServer {
 			srcCanon, err := canonicalRemotePath(srcClient, src)
 			if err != nil {
 				return err
 			}
+			item.srcCanon = srcCanon
 			targetCanon := path.Join(destCanon, name)
-			if err := sameServerConflict(srcCanon, destCanon, targetCanon, info.IsDir()); err != nil {
-				return err
-			}
+			item.targetCanons = []string{targetCanon}
 			if targetInfo, statErr := dstClient.raw.Lstat(target); statErr == nil {
 				if targetInfo.Mode()&fs.ModeSymlink == 0 || !needsClear {
 					targetReal, err := canonicalRemotePath(dstClient, target)
 					if err != nil {
 						return err
 					}
-					if err := sameServerConflict(srcCanon, destCanon, targetReal, info.IsDir()); err != nil {
+					if targetReal != targetCanon {
+						item.targetCanons = append(item.targetCanons, targetReal)
+					}
+				}
+			}
+		}
+		plan = append(plan, item)
+	}
+
+	// Preflight EVERY resolved target path against ALL canonical source paths in the
+	// batch BEFORE executing any destructive Remove or relay write.
+	if isSameServer {
+		for _, targetItem := range plan {
+			for _, targetCanon := range targetItem.targetCanons {
+				for _, srcItem := range plan {
+					if err := sameServerConflict(srcItem.srcCanon, destCanon, targetCanon, srcItem.info.IsDir()); err != nil {
 						return err
 					}
 				}
 			}
 		}
-		if needsClear {
-			if err := dstClient.Remove(target); err != nil {
-				return fmt.Errorf("sftp: clear relay target %q: %w", target, err)
+	}
+
+	for _, item := range plan {
+		if err := ctx.Err(); err != nil {
+			return ErrTransferCancelled
+		}
+		if item.needsClear {
+			if err := dstClient.Remove(item.target); err != nil {
+				return fmt.Errorf("sftp: clear relay target %q: %w", item.target, err)
 			}
 		}
-		if info.IsDir() {
-			if err := relayDir(ctx, srcClient, dstClient, src, target, req.Collision, tracker, 1); err != nil {
+		if item.info.IsDir() {
+			if err := relayDir(ctx, srcClient, dstClient, item.src, item.target, req.Collision, tracker, 1); err != nil {
 				return err
 			}
 		} else {
-			if err := relayFile(ctx, srcClient, dstClient, src, target, tracker); err != nil {
+			if err := relayFile(ctx, srcClient, dstClient, item.src, item.target, tracker); err != nil {
 				return err
 			}
 		}

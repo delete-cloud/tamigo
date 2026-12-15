@@ -31,7 +31,17 @@ func enableBiometricLockWithVerification(
 	availFn uiapp.LockAvailableFunc,
 	authFn uiapp.LockAuthFunc,
 ) error {
-	if availFn == nil || !availFn(ctx) {
+	if availFn == nil {
+		return errBiometricsUnavailable
+	}
+	available, err := availFn(ctx)
+	if err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			return errBiometricsUnavailable
+		}
+		return err
+	}
+	if !available {
 		return errBiometricsUnavailable
 	}
 	if authFn == nil {

@@ -830,3 +830,111 @@ func TestH6AtomicRemoteRenameV3SuccessRemovesBackup(t *testing.T) {
 		}
 	}
 }
+
+func TestC3MultiSourceSameServerRelayPreflightsAllTargetsBeforeAnyRemove(t *testing.T) {
+	handlers := pkgsftp.InMemHandler()
+	machine, _ := startCustomHandlerSFTPServer(t, "c3-multi-source", handlers)
+	opener := func(ctx context.Context, m domain.Machine) (*Client, error) {
+		checker, _ := tssh.NewTOFUChecker(tssh.NewMemoryKnownHostStore(), true)
+		sc, err := tssh.Dial(ctx, tssh.DialOptions{Machine: m, HostKeyChecker: checker})
+		if err != nil {
+			return nil, err
+		}
+		return NewClientOwnedContext(ctx, sc)
+	}
+
+	setupClient, err := opener(context.Background(), machine)
+	if err != nil {
+		t.Fatalf("open setup client: %v", err)
+	}
+	if err := setupClient.Mkdir("/other"); err != nil {
+		t.Fatalf("mkdir /other: %v", err)
+	}
+	if err := setupClient.WriteTextFile("/other/data", []byte("file-named-data")); err != nil {
+		t.Fatalf("write /other/data: %v", err)
+	}
+	if err := setupClient.Mkdir("/data/nested"); err != nil {
+		t.Fatalf("mkdir /data/nested: %v", err)
+	}
+	if err := setupClient.WriteTextFile("/data/nested/secret.txt", []byte("DO-NOT-DELETE")); err != nil {
+		t.Fatalf("write /data/nested/secret.txt: %v", err)
+	}
+	_ = setupClient.Close()
+
+	q, err := NewTransferQueue(opener, 1)
+	if err != nil {
+		t.Fatalf("NewTransferQueue: %v", err)
+	}
+	defer q.Close()
+
+	// Source 1 ("/other/data", a file) targets "/data" (currently a directory) under CollisionReplace.
+	// Source 2 ("/data/nested/secret.txt") lives INSIDE "/data"!
+	// Preflight MUST detect that Source 1's target "/data" is an ancestor of Source 2 and reject
+	// the entire batch BEFORE calling Remove("/data")!
+	jobID, err := q.Enqueue(TransferRequest{
+		Direction:   DirectionRelay,
+		Sources:     []string{"/other/data", "/data/nested/secret.txt"},
+		From:        &machine,
+		To:          &machine,
+		Destination: "/",
+		Collision:   CollisionReplace,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	prog, err := q.Wait(context.Background(), jobID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if prog.State != StateFailed {
+		t.Fatalf("expected multi-source conflicting relay to FAIL, got state=%s err=%q", prog.State, prog.Error)
+	}
+	if !strings.Contains(prog.Error, ErrInvalidPath.Error()) {
+		t.Fatalf("expected error containing %q, got %q", ErrInvalidPath.Error(), prog.Error)
+	}
+
+	verifyClient, err := opener(context.Background(), machine)
+	if err != nil {
+		t.Fatalf("open verify client: %v", err)
+	}
+	defer verifyClient.Close()
+
+	gotSecret, err := verifyClient.ReadTextFile("/data/nested/secret.txt", 1024)
+	if err != nil || string(gotSecret) != "DO-NOT-DELETE" {
+		t.Fatalf("/data/nested/secret.txt was deleted or corrupted by source 1's Remove: got=(%q, %v)", string(gotSecret), err)
+	}
+}
+
+func TestH9NewClientOwnedContextJoinsWatcherBeforeReturn(t *testing.T) {
+	handlers := pkgsftp.InMemHandler()
+	machine, _ := startCustomHandlerSFTPServer(t, "h9-watcher-join", handlers)
+	checker, _ := tssh.NewTOFUChecker(tssh.NewMemoryKnownHostStore(), true)
+
+	// Immediately cancelling ctx right after NewClientOwnedContext returns a valid *Client
+	// must NEVER race with a delayed watcher goroutine and close the live returned client.
+	for i := range 40 {
+		sshClient, err := tssh.Dial(context.Background(), tssh.DialOptions{
+			Machine:        machine,
+			HostKeyChecker: checker,
+		})
+		if err != nil {
+			t.Fatalf("iter %d Dial: %v", i, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		sc, err := NewClientOwnedContext(ctx, sshClient)
+		if err != nil {
+			cancel()
+			t.Fatalf("iter %d NewClientOwnedContext: %v", i, err)
+		}
+		// Immediately cancel the init ctx on the very next instruction.
+		cancel()
+		runtime.Gosched()
+		time.Sleep(2 * time.Millisecond)
+
+		if _, err := sc.ListDir("/"); err != nil {
+			_ = sc.Close()
+			t.Fatalf("iter %d returned live Client was closed by delayed init watcher after cancel(): %v", i, err)
+		}
+		_ = sc.Close()
+	}
+}

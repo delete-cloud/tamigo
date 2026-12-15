@@ -15,11 +15,15 @@ func BuildLockSupport() bool {
 }
 
 // BiometricsAvailable reports whether native biometric/device-passcode authentication
-// is actually available and enrolled on this device at runtime (returns false on
-// Android API 26/27 or when screen lock / biometrics have been removed).
-func BiometricsAvailable(ctx context.Context) bool {
+// is currently available and enrolled on this device at runtime.
+// Confirmed unavailability returns (false, nil) or (false, errors.ErrUnsupported);
+// any other non-nil error indicates a transient probe failure.
+func BiometricsAvailable(ctx context.Context) (bool, error) {
 	kind, err := biometrics.Available(ctx)
-	return err == nil && kind != biometrics.None
+	if err != nil {
+		return false, err
+	}
+	return kind != biometrics.None, nil
 }
 
 // AuthenticateLock prompts the user for native biometric or device-passcode verification.

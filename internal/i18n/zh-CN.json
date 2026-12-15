@@ -313,7 +313,7 @@
   "files.verify_sftp_host_key": "验证 SFTP 服务器主机密钥",
   "files.copied_path": "已复制路径",
   "files.delete_prompt": "确定删除 %s？",
-  "files.mitm_detail": "服务器 %3$s:%4$d 提供的 %1$s %2$s 与已保存主机密钥不匹配。若服务器已重装，请前往设置 → 已知主机移除旧记录。",
+  "files.mitm_detail": "服务器 %[3]s:%[4]d 提供的 %[1]s %[2]s 与已保存主机密钥不匹配。若服务器已重装，请前往设置 → 已知主机移除旧记录。",
   "files.no_transfers": "暂无文件传输任务。",
   "files.retry": "重试",
   "files.transfer_queue_count": "传输队列 (%d)",
@@ -402,7 +402,7 @@
   "inspector.no_telemetry_desc": "点击刷新以采集实时 CPU、内存、网络、磁盘和 GPU 指标。",
   "inspector.loading_processes": "正在加载进程…",
   "inspector.top_processes": "活跃进程 (%d)",
-  "inspector.confirm_kill_prompt": "确定向 PID %2$d 发送 SIG%1$s？",
+  "inspector.confirm_kill_prompt": "确定向 PID %[2]d 发送 SIG%[1]s？",
   "inspector.confirm_kill": "确认终止",
   "inspector.col_process": "进程",
   "inspector.col_cpu": "CPU%",
@@ -413,6 +413,6 @@
   "inspector.metrics_updated": "监控数据已更新",
   "inspector.metrics_failed": "刷新监控失败：%s",
   "inspector.copied_pid": "已复制 PID %s",
-  "inspector.sent_signal": "已向 PID %2$d 发送 SIG%1$s",
+  "inspector.sent_signal": "已向 PID %[2]d 发送 SIG%[1]s",
   "inspector.no_logs": "（无日志输出）"
 }
