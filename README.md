@@ -1,107 +1,134 @@
-# Tamigo
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img src="docs/assets/logo-light.svg" width="420" alt="Tamigo">
+  </picture>
+</p>
 
-Cross-platform native SSH client, live server monitor, dual-pane SFTP workspace, AI-agent MCP server, and end-to-end encrypted multi-backend backup workspace — built in **Go + [MyGo](https://mygo.run)** and powered by **[Apache OpenDAL](https://opendal.apache.org/)**.
+<p align="center">A native SSH workspace for macOS, Windows, Linux, iOS, and Android—with live server monitoring, SFTP, encrypted OpenDAL sync, and a built-in MCP server.</p>
 
-Hosted in [`delete-cloud/tamio-mygo`](https://github.com/delete-cloud/tamio-mygo) (Go module `github.com/delete-cloud/tamio-mygo`), **Tamigo** is a cross-platform MyGo + Apache OpenDAL rewrite inspired by Tamio, with full compatibility for importing legacy macOS Tamio `v2` encrypted backups.
+<p align="center">
+  <a href="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="#platforms"><img alt="macOS | Windows | Linux | iOS | Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-52617a"></a>
+  <a href="#encrypted-sync-with-apache-opendal"><img alt="Apache OpenDAL" src="https://img.shields.io/badge/storage-Apache%20OpenDAL-5b58e6"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-18785e"></a>
+</p>
 
-[中文说明 (Chinese Summary)](#中文简介与快速开始)
+<p align="center"><a href="#quick-start">Quick Start</a> · <a href="#platforms">Platforms</a> · <a href="#encrypted-sync-with-apache-opendal">OpenDAL Sync</a> · <a href="#built-in-mcp-server">MCP Server</a> · <a href="#docs">Docs</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.png">
+    <img src="docs/assets/preview-light.png" width="860" alt="Tamigo desktop workspace showing live fleet cards (CPU, memory, disk, traffic) and a detailed server inspector in light and dark mode.">
+  </picture><br>
+  <em>Fleet overview and live agentless inspector across desktop dark and light themes.</em>
+</p>
 
-## Highlights
+## Why Tamigo?
 
-- **5 Native Platforms from One Go Codebase**: macOS (`Tamigo.app` / `tamigo-*.dmg`, Universal `arm64`/`amd64`), Windows (`Tamigo.exe` portable `.zip`, `amd64`), Linux (`.tar.gz`, `.deb`, `.rpm`, `amd64`), iOS (unsigned `tamigo-*.ipa` & Simulator `.app`), and Android (16 KB page-aligned `tamigo-*.apk` & `tamigo-*.aab`).
-- **Apache OpenDAL E2EE Backup & Sync (`v3`)**: Replaces Apple-only 1 MB iCloud KVS with zero-race, client-side encrypted snapshots across **10 cloud/self-hosted storage backends** — plus one-click import from legacy macOS Tamio `v2` backups.
-- **Built-in MCP Server (23 Tools + `tamigo-mcp` Relay)**: Lets Claude Code, Codex, and other MCP clients inspect fleets, run commands, manage hosts/identities/snippets/port forwards, and share task-grouped activity history — with **strict write-only secrets** and device-local per-action approvals (`once` / `1 hour` / `always`).
-- **Full SSH Operations Stack**: Password, Ed25519/ECDSA/RSA keys, SSH Agent / 1Password Agent, `none` auth (Tailscale SSH), OpenSSH `ProxyCommand` & `~/.ssh/config` import, strict TOFU host-key verification, recursive dual-pane SFTP `TransferQueue`, local (`-L`) & remote (`-R`) SSH tunnels, and agentless Linux/macOS live metrics (`CPU`, `RAM`, `Disk`, `Network`, `TCP`, `NVIDIA GPU`, `Processes`, `Docker/Podman`).
+- **One native app across every device.** Built in Go + [MyGo](https://mygo.run) with a GPU-accelerated Ghostty terminal on desktop and a touch-first mobile workspace on iOS and Android.
+- **Full SSH operations without extra agents.** Connect with keys, passwords, SSH/1Password Agent, Tailscale SSH (`none` auth), or `ProxyCommand`; inspect live CPU, RAM, disk, network, NVIDIA GPU, processes, and Docker/Podman containers over plain SSH; transfer files in a dual-pane SFTP queue or open `-L`/`-R` tunnels.
+- **Bring your own cloud, encrypted end to end.** Powered by [Apache OpenDAL](https://opendal.apache.org/), Tamigo syncs encrypted snapshots across 10 storage backends—S3/R2, WebDAV, SFTP, OSS, COS, B2, local/iCloud Drive folders, and OAuth2 drives—and imports legacy macOS Tamio `v2` backups.
+- **Let coding agents help without handing over your keys.** The built-in MCP server exposes 23 tools with device-local approval prompts and strict write-only credentials: agents never see your passwords or private keys.
 
----
+## Quick Start
 
-## 5-Platform Support Matrix
+### 1. Get Tamigo
 
-| Platform | Packaging | Terminal | Local Vault Key Storage | OpenDAL Native Bridge | Built-in MCP Server |
-|---|---|---|---|---|---|
-| **macOS** (`13+`, Universal `arm64`/`amd64`) | `Tamigo.app` + `tamigo-*.dmg` + `tamigo-mcp` | Ghostty (`plugins/terminal`) | macOS Keychain (`mygo.Secrets`) | `libtamio_opendal.dylib` (`mygo/ffi`, `CGO=0`) | Unix domain socket (`0600`, `LOCAL_PEERCRED` UID check) |
-| **Windows** (`amd64`) | Portable `.zip` (`Tamigo.exe`) + `tamigo-mcp.exe` | Ghostty (`plugins/terminal`) | Windows Credential Manager (`mygo.Secrets`) | `tamio_opendal.dll` (`mygo/ffi`, `CGO=0`) | `127.0.0.1` TCP + per-session `0600` bearer token |
-| **Linux** (`amd64`, glibc >= 2.28) | `.tar.gz`, `.deb`, `.rpm`, `PKGBUILD` + `tamigo-mcp` | Ghostty (`plugins/terminal`) | Secret Service / `libsecret` (`mygo.Secrets`) | `libtamio_opendal.so` (`mygo/ffi`, `CGO=0`) | Unix domain socket (`0600`, `SO_PEERCRED` UID check) |
-| **iOS** (`17+`, `arm64` + Simulator) | Unsigned `tamigo-*.ipa` + Simulator `.app` | Mobile terminal view | iOS Keychain + Face ID / Touch ID | `TamioOpenDAL.xcframework` (staticlib + Swift bridge) | Disabled (`ErrUnsupportedPlatform`) |
-| **Android** (`API 26+`, `arm64-v8a`/`armeabi-v7a`/`x86_64`) | `tamigo-*.apk` + `tamigo-*.aab` (16 KB ELF aligned) | Mobile terminal view | Android Keystore (`mygo.Secrets`) | 16 KB aligned `libtamio_opendal.so` + Kotlin/JNI | Disabled (`ErrUnsupportedPlatform`) |
+Download the latest build for your platform from [GitHub Actions artifacts](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) (`tamigo-macos-universal`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
 
----
+<details><summary>Build from source (macOS, Linux, Windows, iOS, Android)</summary>
 
-## Architecture Overview
+Requires **Go 1.27.3+** (runs MyGo automatically via `go tool mygo`) and **Rust stable**.
 
-```text
-tamio-mygo/
-├── cmd/
-│   ├── tamio/                  # MyGo native cross-platform GUI entrypoint (packaged as Tamigo)
-│   └── tamio-mcp/              # Cross-platform stdio <-> Tamigo MCP socket/token relay (built as tamigo-mcp)
-├── internal/
-│   ├── domain/                 # Canonical data models, secret-free AgentHost & RedactedIdentity
-│   ├── crypto/                 # Local AES-256-GCM vault cipher, Sync v3 E2EE, legacy Tamio v2 decoder
-│   ├── store/                  # Encrypted vault.enc (0600, atomic write, 1.5s debounce) + KeyStore
-│   ├── backup/                 # ObjectStore contract, MemStore, LocalFSStore, 10-backend OpenDAL config builder
-│   ├── syncengine/             # Deterministic per-item LWW + 180-day tombstones + v3 snapshot/head GC
-│   ├── opendalnative/          # MyGo native bridge (Desktop purego FFI + Rust crate + iOS Swift XCFramework + Android JNI)
-│   ├── ssh/                    # SSH client, strict TOFU known_hosts, Ed25519 keygen, ~/.ssh/config parser
-│   ├── sftp/                   # Dual-pane SFTP client & 2-concurrent TransferQueue (upload/download/relay)
-│   ├── tunnel/                 # Local (-L) & Remote (-R) SSH port forwarding manager
-│   ├── monitor/                # Agentless compound SSH telemetry parsers (Linux, macOS, GPU, ps, Docker/Podman)
-│   ├── mcp/                    # JSON-RPC 2.0 (2025-06-18) MCP server, 23 tools, approvals, task-grouped activity
-│   ├── i18n/                   # English & Simplified Chinese (zh-CN) catalogs
-│   └── ui/                     # MyGo native views & signal-backed AppState
-└── scripts/
-    ├── build-opendal.sh        # Build & stage Desktop cdylib into .mygo/native/<goos>-<goarch>/
-    ├── build-opendal-ios.sh    # Build iOS device + simulator staticlibs into TamioOpenDAL.xcframework
-    └── build-opendal-android.sh# Build 16 KB page-aligned Android jniLibs via cargo-ndk
+```sh
+# macOS Universal (.app + .dmg)
+RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
+RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
+go tool mygo build -platform darwin/universal
+
+# Linux x86_64 (.tar.gz + .deb + .rpm + PKGBUILD)
+RUST_TOOLCHAIN=stable GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
+go tool mygo build -platform linux/amd64
+
+# Windows x86_64 (portable .zip)
+RUST_TOOLCHAIN=stable GOOS_TARGET=windows GOARCH_TARGET=amd64 RUST_TARGET=x86_64-pc-windows-gnu ./scripts/build-opendal.sh
+go tool mygo build -platform windows/amd64 -skip-installer
+
+# iOS (unsigned .ipa + Simulator .app)
+RUST_TOOLCHAIN=stable ./scripts/build-opendal-ios.sh
+go tool mygo build -platform ios
+go tool mygo build -platform ios/simulator
+
+# Android (16 KB ELF-aligned .apk + .aab)
+RUST_TOOLCHAIN=stable ./scripts/build-opendal-android.sh
+go tool mygo build -platform android/arm64
+
+# Standalone MCP stdio relay binary
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/tamigo-mcp ./cmd/tamio-mcp
 ```
 
----
+See the **[development guide](docs/DEVELOPMENT.md)** for iOS Xcode and Android NDK prerequisites.
 
-## Apache OpenDAL E2EE Backup & Sync (`v3`)
+</details>
 
-### Supported Backends (10 Total)
+### 2. Add servers & turn on OpenDAL sync
 
-| Tier | Scheme | Compatible Providers |
-|---|---|---|
-| **Tier 1 (Ready)** | `s3` | AWS S3, Cloudflare R2, Backblaze B2 S3, MinIO, Wasabi, DigitalOcean Spaces, RustFS |
-| **Tier 1 (Ready)** | `webdav` | Nextcloud, ownCloud, 坚果云 (Jianguoyun), Synology DSM, OpenList / Alist |
-| **Tier 1 (Ready)** | `fs` | Local folder, NAS/SMB mount, Syncthing folder, iCloud Drive folder |
-| **Tier 1 (Ready)** | `sftp` | Any SSH/SFTP server (pure-Rust `russh`, no `/usr/bin/ssh` required) |
-| **Tier 1 (Ready)** | `oss` | Alibaba Cloud OSS |
-| **Tier 1 (Ready)** | `cos` | Tencent Cloud COS |
-| **Tier 1 (Ready)** | `b2` | Backblaze B2 Native API |
-| **Tier 2 (OAuth2)** | `gdrive`, `dropbox`, `onedrive` | Google Drive, Dropbox, OneDrive Personal (token/OAuth2 flow) |
+Import existing entries from `~/.ssh/config` or click **+ New Server** to connect with SSH keys, passwords, SSH Agent, or Tailscale SSH. To sync across devices, open **Settings → OpenDAL Backup**, pick any of the 10 backends, and set a sync passphrase.
 
-### Encryption & Zero-Race Layout
+### 3. Connect a coding agent *(optional)*
 
-All backup data is encrypted **client-side** before leaving the device; backend credentials are stored strictly in OS secure storage / encrypted `vault.enc` and never written into plaintext configs or logs.
+Enable **Settings → MCP & Approvals → MCP server** on desktop, then register the `tamigo-mcp` relay with Claude Code or Codex (see [Built-in MCP Server](#built-in-mcp-server)).
 
-```text
-<root>/tamio-sync/v3/
-├── repo.json                                  # KDF parameters (Argon2id t=3, m=32 MiB, p=2) + HKDF key-check verifier
-├── snapshots/<unixms>_<device_id>_<ulid>.tbk  # Immutable write-once snapshot (zstd + HKDF per-snapshot AES-256-GCM)
-└── heads/<device_id>.json                     # Single-writer device head pointer signed with HKDF HMAC-SHA256
+## Platforms
+
+| Platform | Artifact | Terminal | Secret Storage |
+| :--- | :--- | :--- | :--- |
+| **macOS** `13+` (`arm64` / `amd64`) | `Tamigo.app`, `tamigo-*.dmg`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | macOS Keychain |
+| **Windows** (`amd64`) | Portable `.zip` (`Tamigo.exe`), `tamigo-mcp.exe` | Ghostty (`plugins/terminal`) | Windows Credential Manager |
+| **Linux** (`amd64`, glibc `>= 2.28`) | `.tar.gz`, `.deb`, `.rpm`, `PKGBUILD`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | Secret Service (`libsecret`) |
+| **iOS** `17+` (`arm64` + Simulator) | Unsigned `tamigo-*.ipa`, Simulator `.app` | Mobile terminal view | iOS Keychain + Face ID / Touch ID |
+| **Android** `API 26+` (`arm64-v8a` / `armeabi-v7a` / `x86_64`) | `tamigo-*.apk`, `tamigo-*.aab` (16 KB aligned) | Mobile terminal view | Android Keystore |
+
+<details><summary>More screenshots: Mobile workspace & OpenDAL Backup settings</summary>
+
+<p align="center">
+  <img src="docs/assets/settings-backup-dark.png" width="760" alt="Tamigo OpenDAL Backup settings showing per-kind sync toggles and Cloudflare R2 S3 and Nextcloud WebDAV storage profiles."><br>
+  <em>Per-kind sync toggles and multi-backend OpenDAL profiles (Cloudflare R2 S3 + Nextcloud WebDAV).</em>
+</p>
+
+<p align="center">
+  <img src="docs/assets/mobile-home-dark.png" width="320" alt="Tamigo mobile home view displaying live server cards with CPU, memory, disk, and network telemetry."><br>
+  <em>Native mobile fleet view on iOS and Android.</em>
+</p>
+
+</details>
+
+## Encrypted Sync with Apache OpenDAL
+
+```mermaid
+flowchart LR
+    A["Local vault.enc"] -->|"Argon2id + zstd + AES-256-GCM"| B["Immutable snapshot (.tbk)"]
+    B -->|"Write once"| C["OpenDAL Backend (10 drivers)"]
+    B -->|"HMAC-signed pointer"| D["heads/{device_id}.json"]
+    C -->|"LWW + 180d tombstones"| E["Other devices"]
+    D --> E
+    linkStyle default stroke:#8189a4,stroke-width:1.5px
 ```
 
-- **Zero multi-writer races**: Snapshots are immutable write-once blobs, and each device updates only its own `heads/<device_id>.json`. This works reliably even on backends without atomic `rename` (S3/OSS/COS/B2) or with unreliable `If-Match` preconditions (WebDAV) or conflict-copy semantics (iCloud Drive / Google Drive).
-- **Deterministic merge**: Per-item Last-Write-Wins (LWW) across `machines`, `identities`, `snippets`, `portForwards`, `knownHosts`, and `preferences` with monotonic timestamps, SHA-256 digest tie-breaking, **180-day tombstones**, 7 per-kind sync toggles, and 200-entry / 600-rune-tail `AgentActivity` reconciliation.
-- **Safe Garbage Collection**: Retains the latest `N` snapshots per device (default `10`), enforces a 24-hour grace window, and **never deletes** any snapshot referenced by any active device head.
-- **Legacy macOS Tamio `v2` Import**: Decodes Tamio v0.2.21 `SyncEnvelope v2` blobs (`PBKDF2-HMAC-SHA256` 600,000 rounds on NFC-normalized passphrases, raw DEFLATE RFC 1951, Apple 2001 epoch timestamps, AES-256-GCM AAD `sb.moe.tamio.sync.v1`) and merges them cleanly into your local vault and `v3` repository.
+- **10 storage backends out of the box.** Tier 1 ready: `s3` (AWS S3, Cloudflare R2, B2 S3, MinIO, Wasabi, Spaces, RustFS), `webdav` (Nextcloud, ownCloud, Jianguoyun, Synology, OpenList), `fs` (local, NAS/SMB, Syncthing, iCloud Drive), `sftp` (pure-Rust `russh`), `oss`, `cos`, and `b2`. Tier 2 OAuth2: `gdrive`, `dropbox`, and `onedrive`.
+- **Zero-race `v3` repository layout.** Each device writes immutable snapshots to `snapshots/` and updates only its own `heads/<device_id>.json`, avoiding races even on backends without atomic rename or reliable ETags.
+- **Legacy Tamio `v2` import.** Decrypts macOS Tamio `v0.2.21` iCloud KVS backups (`PBKDF2-HMAC-SHA256`, raw DEFLATE, AES-256-GCM) and merges them cleanly into your `v3` vault.
 
----
+**[Read the Backup & Sync guide →](docs/BACKUP.md)** for KDF parameters, snapshot framing, LWW conflict resolution, and safe GC rules.
 
-## Built-in MCP Server & `tamigo-mcp` Relay
+## Built-in MCP Server
 
-Tamigo implements MCP JSON-RPC 2.0 (`2025-06-18`) with all **23 tools** and the `tamigo://hosts` resource (`tamio://hosts` is also accepted as a legacy alias):
+Tamigo implements **MCP JSON-RPC 2.0 (`2025-06-18`)** with **23 tools** (8 read-only + 15 approved action/write tools) and the `tamigo://hosts` resource (`tamio://hosts` alias supported). Agents inspect fleets, run commands or snippets, manage servers/keys/forwards, and share task-grouped history across your devices.
 
-- **Read tools**: `list_hosts`, `get_host`, `get_metrics`, `export_ssh_config`, `list_identities`, `list_snippets`, `list_port_forwards`, `get_activity`
-- **Action & write tools (user-approved)**: `run_command`, `run_snippet`, `add_host`, `update_host`, `remove_host`, `add_identity`, `remove_identity`, `add_snippet`, `update_snippet`, `remove_snippet`, `add_port_forward`, `start_port_forward`, `stop_port_forward`, `remove_port_forward`, `log_activity`
-- **Strict write-only secrets**: Passwords, private keys, and passphrases can be written via `add_host`/`update_host`/`add_identity`, but are **never returned** in tool responses, `tamigo://hosts`, approval prompts, activity logs, or error messages.
-
-### Connecting Claude Code / Codex
-
-```bash
+```sh
 # Claude Code (macOS / Linux / Windows)
 claude mcp add tamigo -- /path/to/tamigo-mcp
 ```
@@ -112,101 +139,33 @@ claude mcp add tamigo -- /path/to/tamigo-mcp
 command = "/path/to/tamigo-mcp"
 ```
 
----
+**[Read the MCP reference →](docs/MCP.md)** for the full 23-tool catalog, approval scopes (`once` / `1 hour` / `always`), and OS transport security.
 
-## Local Development, Build & Test
+## Privacy & Security
 
-### Prerequisites
+- **Encrypted local vault.** Data rests in `vault.enc` (`0600`, atomic write, AES-256-GCM) with a 32-byte master key stored in your OS Keystore (`mygo.Secrets`).
+- **Client-side E2EE sync.** Snapshots are encrypted with Argon2id + HKDF per-snapshot AES-256-GCM before upload; storage credentials never leave your device's vault.
+- **Strict write-only MCP secrets.** Passwords, private keys, and passphrases can be written through MCP tools, but are never returned in responses, resources, approval prompts, activity logs, or error output.
+- **Strict TOFU SSH verification.** Host keys are verified on every connection and synced alongside your encrypted vault when enabled.
 
-- **Go** `1.27.3+` (MyGo CLI runs automatically via `go tool mygo`)
-- **Rust** (`stable` via `rustup`, with platform targets as needed)
-- **iOS builds**: macOS + Xcode + `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
-- **Android builds**: JDK 17 + Android SDK/NDK (`ndk;27.1.12297006`) + `cargo-ndk` + `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`
+## Docs
 
-### Build & Run Tests
+| Guide | Use it to |
+| :--- | :--- |
+| [Backup & Sync](docs/BACKUP.md) | Configure OpenDAL backends, review `v3` crypto/GC, or import legacy Tamio `v2` backups. |
+| [MCP Server](docs/MCP.md) | Browse all 23 MCP tools, `tamigo-mcp` flags, approvals, and transport security. |
+| [Development](docs/DEVELOPMENT.md) | Set up toolchains, run Rust + Go race tests, and package all 5 platforms. |
+| [Architecture](docs/ARCHITECTURE.md) | Explore the package layout, OpenDAL native bridges (FFI/XCFramework/JNI), and vault design. |
+| [简体中文 README](README.zh-CN.md) | Read this overview in Simplified Chinese. |
 
-```bash
-# 1. Run Rust OpenDAL FFI crate tests
-cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
+## Development
 
-# 2. Build & stage host OpenDAL cdylib into .mygo/native/<goos>-<goarch>/
-RUST_TOOLCHAIN=stable ./scripts/build-opendal.sh
-
-# 3. Run full Go test suite with race detector & real OpenDAL FFI
-TAMIO_OPENDAL_LIB="$PWD/.mygo/native/$(go env GOOS)-$(go env GOARCH)/$([ "$(go env GOOS)" = "darwin" ] && echo libtamio_opendal.dylib || echo libtamio_opendal.so)" \
-  go test -race -count=1 ./...
-
-# 4. Run static checks
-go vet ./...
-go tool mygo vet
-```
-
-### Package for Each Platform
-
-```bash
-# macOS Universal (.app + .dmg)
-RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
-RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-go tool mygo build -platform darwin/universal
-
-# Linux x86_64 (.tar.gz + .deb + .rpm + PKGBUILD)
-RUST_TOOLCHAIN=stable GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
-go tool mygo build -platform linux/amd64
-
-# Windows x86_64 (MinGW-w64)
-RUST_TOOLCHAIN=stable GOOS_TARGET=windows GOARCH_TARGET=amd64 RUST_TARGET=x86_64-pc-windows-gnu ./scripts/build-opendal.sh
-go tool mygo build -platform windows/amd64 -skip-installer
-
-# iOS (unsigned .ipa + Simulator .app)
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-ios.sh
-go tool mygo build -platform ios
-go tool mygo build -platform ios/simulator
-
-# Android (16 KB aligned .apk + .aab)
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-android.sh
-go tool mygo build -platform android/arm64
-
-# Standalone MCP stdio relay binary
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/tamigo-mcp ./cmd/tamio-mcp
-```
-
----
-
-## 中文简介与快速开始
-
-**Tamigo**（仓库 `delete-cloud/tamio-mygo`）是受 Tamio 启发、使用 **Go + MyGo** 原生跨平台框架重写的 SSH 客户端与 AI Agent 运维工作台，通过精简的 Rust **Apache OpenDAL 0.60** 桥接层提供端到端加密（E2EE）多后端备份与多端同步能力，原生支持 **macOS、Windows、Linux、iOS、Android** 五大平台。
-
-### 核心特性
-
-1. **五端原生体验**：桌面端内置 Ghostty GPU 终端（`plugins/terminal`）与本地 MCP 服务；移动端适配触控导航、生物识别锁与安全密钥库。
-2. **Apache OpenDAL 端到端加密备份（v3）**：
-   - 彻底突破 Apple iCloud KVS 的 1 MB 容量与生态限制。
-   - 原生支持 **S3 / R2 / MinIO / WebDAV（坚果云、Nextcloud、群晖）/ 本地或 iCloud Drive 目录（`fs`）/ SFTP / 阿里云 OSS / 腾讯云 COS / Backblaze B2**，以及 OAuth2 云盘（Google Drive / Dropbox / OneDrive）。
-   - 采用 **Argon2id + HKDF-SHA256 + zstd + AES-256-GCM** 客户端加密，写入不可变快照（`snapshots/`）+ 单设备独立头指针（`heads/<device_id>.json`），避免多设备并发写入冲突，并支持一键导入旧版 macOS Tamio `v2` 加密备份。
-3. **内置 MCP 服务与 `tamigo-mcp` 跨平台中继**：完整提供 23 个运维工具，严格执行**凭据只写不读**安全不变量（密码、私钥、口令永不通过 MCP 返回或写入日志），每次写操作与命令执行均需设备本地用户授权（单次 / 1 小时 / 始终允许）。
-
-### 本地快速验证
-
-```bash
-# 运行 Rust OpenDAL 测试并构建本机动态库
+```sh
 cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
 RUST_TOOLCHAIN=stable ./scripts/build-opendal.sh
-
-# 运行完整 Go 竞态测试与 MyGo 静态检查
-go test -race -count=1 ./...
-go tool mygo vet
-
-# 打包当前平台桌面应用
-go tool mygo build
+go test -race -count=1 ./... && go vet ./... && go tool mygo vet
 ```
-
----
 
 ## License & Acknowledgments
 
-Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for full third-party attributions, including:
-
-- **Tamio / catussh / Rayon** (MIT License) — original macOS SSH workspace design and MCP specification
-- **MyGo** (MIT License) — cross-platform native Go UI and mobile/desktop build toolchain
-- **Apache OpenDAL** (Apache License 2.0) — unified multi-cloud storage access layer
-- **Ghostty (`libghostty-vt`)** (MIT License) — desktop GPU terminal emulation
+Licensed under the [MIT License](LICENSE). Inspired by **Tamio / catussh / Rayon**, built with **[MyGo](https://mygo.run)**, **[Apache OpenDAL](https://opendal.apache.org/)**, and **Ghostty (`libghostty-vt`)**. See [NOTICE](NOTICE) for full third-party attributions.

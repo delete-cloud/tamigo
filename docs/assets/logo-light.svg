@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="96" viewBox="0 0 420 96" role="img" aria-labelledby="title">
+  <title id="title">Tamigo — Cross-platform SSH workspace</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6E6CF5"/>
+      <stop offset="100%" stop-color="#4B49C8"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#292666"/>
+      <stop offset="100%" stop-color="#1A1845"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(52 16)">
+    <rect width="64" height="64" rx="17" fill="url(#tile)"/>
+    <rect x="1" y="1" width="62" height="62" rx="16" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
+    <rect x="9.5" y="10.5" width="45" height="43" rx="11" fill="url(#screen)"/>
+    <rect x="10" y="11" width="44" height="42" rx="10.5" fill="none" stroke="#ffffff" stroke-opacity="0.1" stroke-width="1"/>
+    <circle cx="33.5" cy="19.5" r="1.9" fill="#5D5B90"/>
+    <circle cx="39.5" cy="19.5" r="1.9" fill="#7D7BB2"/>
+    <circle cx="46.5" cy="19.5" r="4.3" fill="#22C55E" fill-opacity="0.26"/>
+    <circle cx="46.5" cy="19.5" r="2.3" fill="#22C55E"/>
+    <path d="M18.5 29.5 L27.5 36.5 L18.5 43.5" fill="none" stroke="#ffffff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="30.5" y="41.2" width="15" height="4.6" rx="2.3" fill="#DDE0FF"/>
+  </g>
+  <g transform="translate(138 62)" fill="none" stroke="#181B2C" stroke-width="6.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 -39 H30 M15 -39 V0"/>
+    <g transform="translate(34 0)">
+      <circle cx="13.5" cy="-14" r="13.5"/>
+      <path d="M27 -27.5 V0"/>
+    </g>
+    <g transform="translate(77 0)">
+      <path d="M0 -27.5 V0 M0 -16 C0 -31.5 21 -31.5 21 -16 V0 M21 -16 C21 -31.5 42 -31.5 42 -16 V0"/>
+    </g>
+    <g transform="translate(135 0)">
+      <path d="M3 -27.5 V0"/>
+      <circle cx="3" cy="-39.5" r="3.7" fill="#5B58E6" stroke="none"/>
+    </g>
+    <g transform="translate(156 0)">
+      <circle cx="13.5" cy="-14" r="13.5"/>
+      <path d="M27 -27.5 V1.5 C27 12.5 14 15.5 4 11.5"/>
+    </g>
+    <g transform="translate(199 0)">
+      <circle cx="13.5" cy="-14" r="13.5"/>
+    </g>
+  </g>
+</svg>

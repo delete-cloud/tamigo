@@ -1,0 +1,110 @@
+# Built-in MCP Server & `tamigo-mcp` Relay
+
+Tamigo embeds a local **Model Context Protocol (MCP)** server (JSON-RPC 2.0, protocol version `2025-06-18`, `serverInfo.name = "tamigo"`) so coding agents such as Claude Code and Codex can inspect your server fleet, run approved commands, manage hosts/identities/snippets/port forwards, and share task-grouped activity history—without ever seeing your SSH passwords or private keys.
+
+---
+
+## Setup
+
+Enable the server in Tamigo under **Settings → MCP & Approvals → MCP server**, then point your MCP client at the standalone `tamigo-mcp` stdio relay binary.
+
+### Claude Code (macOS / Linux / Windows)
+
+```sh
+claude mcp add tamigo -- /path/to/tamigo-mcp
+```
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.tamigo]
+command = "/path/to/tamigo-mcp"
+```
+
+### Relay CLI Flags (`tamigo-mcp`)
+
+The `tamigo-mcp` binary (`./cmd/tamio-mcp`) bridges JSON-RPC over stdin/stdout to Tamigo's local transport and supports:
+
+| Flag | Purpose |
+| :--- | :--- |
+| `-socket <path>` | Override the Unix domain socket path (macOS / Linux). |
+| `-endpoint <path>` | Override the loopback bearer-token endpoint JSON file path (Windows). |
+| `-wait <duration>` | Wait up to the given duration (e.g. `5s`) for Tamigo's MCP server to become reachable. |
+
+---
+
+## Resource
+
+| URI | Description |
+| :--- | :--- |
+| `tamigo://hosts` | Secret-free JSON list of all configured servers (`address`, `port`, `username`, `group`, `tags`, `auth` method, `proxy_command`). |
+
+`tamio://hosts` is also accepted as a backwards-compatible alias.
+
+---
+
+## Tools (23 Total)
+
+### Read-Only Tools (8)
+
+Read tools set `readOnlyHint: true` and do not require interactive approval.
+
+| Tool | Description |
+| :--- | :--- |
+| `list_hosts` | List servers (filterable by `query`, `group`, `tag`). Never returns secrets. |
+| `get_host` | Fetch one server by id, name, or address, plus live telemetry when available. |
+| `get_metrics` | Live CPU, memory, disk, load, network, traffic, and OS metrics for selected or all servers. |
+| `export_ssh_config` | Generate `ssh_config` `Host` blocks (`HostName`, `Port`, `User`, `ProxyCommand`; no keys). |
+| `list_identities` | List SSH key identities (name, key type, public key, hosts using them). Private keys are never returned. |
+| `list_snippets` | List saved command snippets (filterable by `query`). |
+| `list_port_forwards` | List configured local/remote port forwards and whether each is running. |
+| `get_activity` | Fetch cross-device agent activity history, newest first (optional `host`, `limit`, default `50`). |
+
+### Action & Write Tools (15)
+
+All action and write tools require user approval in Tamigo's UI and accept an optional `task` parameter (e.g. `"Install nginx"`) so related steps are grouped into one readable activity entry across devices. Destructive `remove_*` tools set `destructiveHint: true`.
+
+| Category | Tool | Description |
+| :--- | :--- | :--- |
+| **Execution** | `run_command` | Run a shell command on target servers (`hosts`, `group`, `tag`, or `all`) using Tamigo's saved credentials (`sudo`, `timeout` default `300s`, `concurrency` default `8`, max `32`). |
+| **Execution** | `run_snippet` | Run a saved snippet by id or name on target servers. |
+| **Servers** | `add_host` | Add a server with an `identity`, write-only `password`, or `auth: "none"` (e.g. Tailscale SSH), plus optional `proxy_command`. |
+| **Servers** | `update_host` | Update specific fields of an existing server. |
+| **Servers** | `remove_host` | Remove a server (stops any active forwards using it and cleans up private password identity). |
+| **Identities** | `add_identity` | Generate a new Ed25519 key (`generate: true`, returning only the public key) or import a write-only `private_key` / `passphrase`. |
+| **Identities** | `remove_identity` | Remove an SSH identity. |
+| **Snippets** | `add_snippet` | Save a reusable command snippet. |
+| **Snippets** | `update_snippet` | Update specific fields of a snippet. |
+| **Snippets** | `remove_snippet` | Remove a saved snippet. |
+| **Port Forwards** | `add_port_forward` | Create a `local` (`-L`) or `remote` (`-R`) port forward (optionally starting it immediately). |
+| **Port Forwards** | `start_port_forward` | Start a configured port forward. |
+| **Port Forwards** | `stop_port_forward` | Stop a running port forward. |
+| **Port Forwards** | `remove_port_forward` | Remove a configured port forward. |
+| **Activity** | `log_activity` | Record changes made outside Tamigo (your own `ssh`, `scp`, deploy tool) into shared server history. |
+
+---
+
+## Security Model
+
+### Strict Write-Only Secrets
+
+Secrets (`password`, `private_key`, `passphrase`) can be passed into `add_host`, `update_host`, or `add_identity`, but are **never returned** anywhere:
+- Read tools project strictly through `domain.AgentHost` and `domain.RedactedIdentity`.
+- Approval prompts display `a password (hidden)` rather than secret values.
+- Command output and error messages are actively scrubbed (`RedactText`) against both vaulted secrets and any secrets supplied in the current request.
+
+### Device-Local Per-Action Approvals
+
+Every action/write tool checks `ApprovalManager` before executing:
+- **Scopes:** `once` (single call), `hour` (1-hour window for that MCP client), or `always` (persisted locally and revocable at any time in **Settings → MCP & Approvals**).
+- **Timeout:** Prompts time out after `5 minutes` (`DefaultApprovalTimeout`) if unanswered.
+- **Strictly device-local:** Approvals are **never** included in OpenDAL encrypted sync snapshots.
+
+### Per-Platform Transport Security
+
+| Platform | Transport | Default Path / Env Override | Peer Authentication |
+| :--- | :--- | :--- | :--- |
+| **macOS** | Unix domain socket (`0600`) | `~/Library/Application Support/sb.moe.tamigo/agent.sock` (`TAMIGO_MCP_SOCKET` / `TAMIGO_SOCKET`) | `LOCAL_PEERCRED` same-UID check |
+| **Linux** | Unix domain socket (`0600`) | `$XDG_RUNTIME_DIR/tamigo/agent.sock` or `$XDG_CONFIG_HOME/tamigo/agent.sock` (`TAMIGO_MCP_SOCKET` / `TAMIGO_SOCKET`) | `SO_PEERCRED` same-UID check |
+| **Windows** | `127.0.0.1` loopback TCP | `%LocalAppData%\Tamigo\agent.endpoint` (`0600`, `TAMIGO_MCP_ENDPOINT`) | Per-session random bearer token |
+| **iOS / Android** | Disabled | — | Returns `ErrUnsupportedPlatform` |
