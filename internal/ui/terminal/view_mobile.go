@@ -6,8 +6,11 @@ import (
 	"context"
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/egoist/mygo"
@@ -17,6 +20,11 @@ import (
 
 //go:embed mobile_term.html
 var mobileTerminalHTML string
+
+const (
+	mobileInitPlaceholder = `/*__TAMIO_INIT__*/{ sessionId: "", fontSize: 13 }`
+	maxPendingMobileChunks = 256
+)
 
 type mobileBridgeService struct{}
 
@@ -30,6 +38,19 @@ func ensureMobileBridgeBound() {
 	mobileBridgeOnce.Do(func() {
 		mygo.BindAs("TamioMobileTerm", &mobileBridgeService{})
 	})
+}
+
+// Ready is invoked by mobile_term.html once the WebView DOM + script are ready,
+// flushing any PTY output chunks that arrived while the page was loading.
+func (*mobileBridgeService) Ready(_ context.Context, sessionID string) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r == nil {
+		return nil
+	}
+	r.markReadyAndFlush()
+	return nil
 }
 
 // Input receives base64-encoded user keystrokes / IME text from the embedded WebView.
@@ -69,16 +90,51 @@ func (*mobileBridgeService) DirChange(_ context.Context, sessionID, dir string) 
 	return nil
 }
 
+// Title forwards OSC 0/2 title updates detected in the WebView.
+func (*mobileBridgeService) Title(_ context.Context, sessionID, title string) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r != nil && r.cb.OnTitle != nil {
+		r.cb.OnTitle(title)
+	}
+	return nil
+}
+
 type mobileWebViewRenderer struct {
-	id      string
-	conn    PTYConn
-	cb      RendererCallbacks
-	wv      *mygo.WebView
-	ctrlSig *ui.Signal[bool]
-	altSig  *ui.Signal[bool]
+	id         string
+	conn       PTYConn
+	cb         RendererCallbacks
+	wv         *mygo.WebView
+	ctrlSig    *ui.Signal[bool]
+	altSig     *ui.Signal[bool]
+	ctrlActive atomic.Bool
+	altActive  atomic.Bool
+
+	writeMu       sync.Mutex
+	ready         bool
+	pendingChunks []string
+	pendingFont   float32
 
 	closeOnce sync.Once
 	stopCh    chan struct{}
+}
+
+func buildMobileTerminalHTML(sessionID string, fontSize int) string {
+	if fontSize < 8 || fontSize > 48 {
+		fontSize = 13
+	}
+	cfg, err := json.Marshal(struct {
+		SessionID string `json:"sessionId"`
+		FontSize  int    `json:"fontSize"`
+	}{
+		SessionID: sessionID,
+		FontSize:  fontSize,
+	})
+	if err != nil {
+		return mobileTerminalHTML
+	}
+	return strings.Replace(mobileTerminalHTML, mobileInitPlaceholder, string(cfg), 1)
 }
 
 func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
@@ -113,24 +169,69 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 	mobileSessionsMu.Unlock()
 
 	if wv != nil {
-		wv.Page().LoadHTML(mobileTerminalHTML, "mygo://localhost")
-		_, _ = wv.Page().Eval(fmt.Sprintf("window.__tamioTermInit && window.__tamioTermInit(%q)", r.id))
-		if cb.Prefs.TerminalFontSize > 0 {
-			r.SetFontSize(float32(cb.Prefs.TerminalFontSize))
-		}
+		html := buildMobileTerminalHTML(r.id, cb.Prefs.TerminalFontSize)
+		wv.Page().LoadHTML(html, "mygo://localhost")
 	}
 
 	go r.readLoop()
 	return r, nil
 }
 
+func (r *mobileWebViewRenderer) post(fn func()) {
+	if r.cb.PostFn != nil {
+		r.cb.PostFn(fn)
+		return
+	}
+	fn()
+}
+
+func (r *mobileWebViewRenderer) markReadyAndFlush() {
+	r.writeMu.Lock()
+	r.ready = true
+	queued := r.pendingChunks
+	r.pendingChunks = nil
+	font := r.pendingFont
+	r.pendingFont = 0
+	r.writeMu.Unlock()
+
+	if r.wv == nil || r.wv.IsDestroyed() {
+		return
+	}
+	if font > 0 {
+		_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermSetFontSize && window.__tamioTermSetFontSize(%d)", int(font)))
+	}
+	for _, encoded := range queued {
+		if r.wv.IsDestroyed() {
+			return
+		}
+		_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+	}
+}
+
+func (r *mobileWebViewRenderer) enqueueOrEvalChunk(encoded string) {
+	if r.wv == nil || r.wv.IsDestroyed() {
+		return
+	}
+	r.writeMu.Lock()
+	if !r.ready {
+		if len(r.pendingChunks) >= maxPendingMobileChunks {
+			r.pendingChunks = r.pendingChunks[1:]
+		}
+		r.pendingChunks = append(r.pendingChunks, encoded)
+		r.writeMu.Unlock()
+		return
+	}
+	r.writeMu.Unlock()
+	_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+}
+
 func (r *mobileWebViewRenderer) readLoop() {
 	buf := make([]byte, 4096)
 	for {
 		n, err := r.conn.Read(buf)
-		if n > 0 && r.wv != nil && !r.wv.IsDestroyed() {
+		if n > 0 {
 			encoded := base64.StdEncoding.EncodeToString(buf[:n])
-			_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermWrite && window.__tamioTermWrite(%q)", encoded))
+			r.enqueueOrEvalChunk(encoded)
 		}
 		if err != nil {
 			if r.cb.OnExit != nil {
@@ -147,21 +248,35 @@ func (r *mobileWebViewRenderer) readLoop() {
 }
 
 func (r *mobileWebViewRenderer) handleWebInput(raw []byte) error {
-	c := r.ctrlSig.Peek()
-	a := r.altSig.Peek()
+	c := r.ctrlActive.Load()
+	a := r.altActive.Load()
 	if (c || a) && len(raw) == 1 {
 		raw = ApplyModifiers(rune(raw[0]), c, a)
 		if c {
-			r.ctrlSig.Set(false)
+			r.ctrlActive.Store(false)
 		}
 		if a {
-			r.altSig.Set(false)
+			r.altActive.Store(false)
 		}
+		r.post(func() {
+			if c {
+				r.ctrlSig.Set(false)
+			}
+			if a {
+				r.altSig.Set(false)
+			}
+		})
 	}
 	return r.Write(raw)
 }
 
 func (r *mobileWebViewRenderer) Render() ui.Element {
+	// Keep lock-free atomic mirrors synchronized with the UI modifier signals so
+	// IPC bridge goroutines never read or mutate ui.Signal off the UI thread.
+	ui.Effect(func() {
+		r.ctrlActive.Store(r.ctrlSig.Get())
+		r.altActive.Store(r.altSig.Get())
+	})
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1)).Children(func() {
 		if r.wv != nil {
 			ui.WebView(r.wv).Style(s.Width(s.Fill), s.Grow(1))
@@ -197,6 +312,13 @@ func (r *mobileWebViewRenderer) SetFontSize(size float32) {
 	if r.wv == nil || r.wv.IsDestroyed() || size <= 0 {
 		return
 	}
+	r.writeMu.Lock()
+	if !r.ready {
+		r.pendingFont = size
+		r.writeMu.Unlock()
+		return
+	}
+	r.writeMu.Unlock()
 	_, _ = r.wv.Page().Eval(fmt.Sprintf("window.__tamioTermSetFontSize && window.__tamioTermSetFontSize(%d)", int(size)))
 }
 

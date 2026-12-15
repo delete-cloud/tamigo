@@ -6,19 +6,49 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func canLoadLocalSSHConfig() bool { return true }
 
-func readLocalSSHConfig() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+func expandHomePath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", fmt.Errorf("empty path")
 	}
-	path := filepath.Join(home, ".ssh", "config")
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
+}
+
+func readLocalSSHConfig() (string, error) {
+	path, err := expandHomePath("~/.ssh/config")
+	if err != nil {
+		return "", err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+	return string(raw), nil
+}
+
+func readLocalSSHKeyFile(keyPath string) (string, error) {
+	resolved, err := expandHomePath(keyPath)
+	if err != nil {
+		return "", err
+	}
+	raw, err := os.ReadFile(resolved)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", resolved, err)
 	}
 	return string(raw), nil
 }

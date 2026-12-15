@@ -1,7 +1,9 @@
 package vault
 
 import (
+	"encoding/pem"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -10,9 +12,11 @@ import (
 	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
+	xssh "golang.org/x/crypto/ssh"
 )
 
 type identAuthMode string
@@ -328,6 +332,78 @@ func (c *identitiesController) runKeygen() {
 	c.keygenErr.Set("")
 }
 
+func (c *identitiesController) loadKeyFileInto(
+	privSig *ui.Signal[string],
+	pubSig *ui.Signal[string],
+	passSig *ui.Signal[string],
+	errSig *ui.Signal[string],
+	clearGen func(),
+) {
+	uiCtx := ui.Current()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Title: "Select SSH Private Key File",
+		})
+		if err != nil {
+			msg := "Key file picker failed: " + err.Error()
+			uiCtx.Post(func() { errSig.Set(msg) })
+			return
+		}
+		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+			return
+		}
+		raw, err := os.ReadFile(paths[0])
+		if err != nil {
+			msg := "Read key file failed: " + err.Error()
+			uiCtx.Post(func() { errSig.Set(msg) })
+			return
+		}
+		pemText := strings.TrimSpace(string(raw))
+		if pemText == "" {
+			uiCtx.Post(func() { errSig.Set("Selected key file is empty") })
+			return
+		}
+		uiCtx.Post(func() {
+			if clearGen != nil {
+				clearGen()
+			}
+			privSig.Set(pemText)
+			if pub, pErr := tssh.PublicKeyFromPrivate(pemText, passSig.Peek()); pErr == nil {
+				pubSig.Set(strings.TrimSpace(pub))
+			}
+			errSig.Set("")
+			c.app.ShowToast("Loaded SSH key file (write-only)", theme.ToneOK)
+		})
+	}()
+}
+
+func encryptPEMWithPassphrase(rawPEM, comment, passphrase string) (string, error) {
+	if passphrase == "" {
+		return rawPEM, nil
+	}
+	rawKey, err := xssh.ParseRawPrivateKey([]byte(rawPEM))
+	if err != nil {
+		return "", fmt.Errorf("parse generated key: %w", err)
+	}
+	block, err := xssh.MarshalPrivateKeyWithPassphrase(rawKey, comment, []byte(passphrase))
+	if err != nil {
+		return "", fmt.Errorf("encrypt generated key: %w", err)
+	}
+	return string(pem.EncodeToMemory(block)), nil
+}
+
+func formatPublicKeyWithComment(pubAuthorized, comment string) string {
+	fields := strings.Fields(strings.TrimSpace(pubAuthorized))
+	if len(fields) < 2 {
+		return strings.TrimSpace(pubAuthorized)
+	}
+	base := fields[0] + " " + fields[1]
+	if c := strings.TrimSpace(comment); c != "" {
+		return base + " " + c
+	}
+	return base
+}
+
 func (c *identitiesController) saveKeygen() {
 	if c.keygenPrivatePEM == "" {
 		c.keygenErr.Set("Generate a key pair first")
@@ -337,18 +413,32 @@ func (c *identitiesController) saveKeygen() {
 	if name == "" {
 		name = "Ed25519 Key"
 	}
+	comment := strings.TrimSpace(c.keygenComment.Peek())
+	passphrase := c.keygenPassphrase.Peek()
+
+	privPEM := c.keygenPrivatePEM
+	if passphrase != "" {
+		encrypted, err := encryptPEMWithPassphrase(privPEM, comment, passphrase)
+		if err != nil {
+			c.keygenErr.Set(err.Error())
+			return
+		}
+		privPEM = encrypted
+	}
+	pubKey := formatPublicKeyWithComment(c.keygenPublicKey.Peek(), comment)
+
 	id := uuid.New()
 	err := c.persistIdentity(
 		id,
 		name,
 		domain.DefaultSSHUsername,
 		c.keygenGroup.Peek(),
-		c.keygenComment.Peek(),
+		comment,
 		identModeKey,
-		c.keygenPassphrase.Peek(),
+		passphrase,
 		"",
-		c.keygenPrivatePEM,
-		c.keygenPublicKey.Peek(),
+		privPEM,
+		pubKey,
 	)
 	if err != nil {
 		c.keygenErr.Set(err.Error())
@@ -411,10 +501,14 @@ func (c *identitiesController) persistIdentity(
 			rawPriv = generatedPrivKey
 		}
 		if rawPriv != "" {
+			derived, err := tssh.PublicKeyFromPrivate(rawPriv, ident.Password)
+			if err != nil {
+				return fmt.Errorf("invalid SSH private key or passphrase: %w", err)
+			}
 			ident.PrivateKey = rawPriv
 			if pub := strings.TrimSpace(publicKeyView); pub != "" {
 				ident.PublicKey = pub
-			} else if derived, err := tssh.PublicKeyFromPrivate(rawPriv, ident.Password); err == nil {
+			} else {
 				ident.PublicKey = strings.TrimSpace(derived)
 			}
 		} else if pub := strings.TrimSpace(publicKeyView); pub != "" {
@@ -558,51 +652,70 @@ func (c *identitiesController) page() ui.Element {
 		}
 	})
 
+	// Scrub write-only secret buffers whenever modal dialogs close (including Esc / backdrop click).
+	ui.Watch(c.editorOpen.Get, func(open, _ bool) {
+		if !open {
+			c.passwordInput.Set("")
+			c.privateKeyInput.Set("")
+			c.generatedPrivateKey = ""
+			c.hasGeneratedKey.Set(false)
+		}
+	})
+	ui.Watch(c.keygenOpen.Get, func(open, _ bool) {
+		if !open {
+			c.keygenPrivatePEM = ""
+			c.keygenPassphrase.Set("")
+			c.keygenHasKey.Set(false)
+		}
+	})
+
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompact(winSize.Get().Width)
 	})
 
-	tb := theme.ToolbarSpec{
-		Trailing: func() {
-			theme.ButtonWith("Generate Ed25519", theme.IconSparkles, theme.ButtonSecondary, theme.ButtonRegular, c.openKeygen)
-		},
-		Primary: &theme.ToolbarAction{
-			Title:   "New Key",
-			Icon:    theme.IconPlus,
-			Primary: true,
-			OnClick: c.openCreate,
-		},
-		Search:       c.query,
-		SearchPrompt: "Search identities",
-	}
-
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		theme.PageScaffold("", tb, true, func() {
-			theme.PageTitle(func() string { return c.app.T(i18n.KeyNavIdentities) }, "")
-		}, func() {
-			ui.Show(func() bool { return len(sharedMemo.Get()) == 0 }, func() {
-				theme.EmptyStateIcon(
-					theme.IconKeyRound,
-					"No identities yet",
-					"SSH keys and credentials you can reuse across any server, with strictly write-only secrets.",
-					"New Key",
-					c.openCreate,
-				)
+		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
+			tb := theme.ToolbarSpec{
+				Trailing: func() {
+					theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesGenEd25519), theme.IconSparkles, theme.ButtonSecondary, theme.ButtonRegular, c.openKeygen)
+				},
+				Primary: &theme.ToolbarAction{
+					Title:   c.app.TLoc(loc, i18n.KeyIdentitiesNewKey),
+					Icon:    theme.IconPlus,
+					Primary: true,
+					OnClick: c.openCreate,
+				},
+				Search:       c.query,
+				SearchPrompt: c.app.TLoc(loc, i18n.KeyIdentitiesSearch),
+			}
+
+			theme.PageScaffold("", tb, true, func() {
+				theme.PageTitle(c.app.TLoc(loc, i18n.KeyNavIdentities), "")
 			}, func() {
-				ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+				ui.Show(func() bool { return len(sharedMemo.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
-						theme.IconSearch,
-						"No matches",
-						"Try another search query.",
-						"",
-						nil,
+						theme.IconKeyRound,
+						c.app.TLoc(loc, i18n.KeyIdentitiesEmptyTitle),
+						c.app.TLoc(loc, i18n.KeyIdentitiesEmptyDesc),
+						c.app.TLoc(loc, i18n.KeyIdentitiesNewKey),
+						c.openCreate,
 					)
 				}, func() {
-					ui.Show(isCompact, func() {
-						c.compactList(filteredMemo)
+					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+						theme.EmptyStateIcon(
+							theme.IconSearch,
+							c.app.TLoc(loc, i18n.KeyCommonNoMatches),
+							c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
+							"",
+							nil,
+						)
 					}, func() {
-						c.desktopSplit(groupedMemo, effectiveSelectedID)
+						ui.Show(isCompact, func() {
+							c.compactList(filteredMemo)
+						}, func() {
+							c.desktopSplit(groupedMemo, effectiveSelectedID)
+						})
 					})
 				})
 			})
@@ -843,8 +956,14 @@ func (c *identitiesController) detailCard(red domain.RedactedIdentity) {
 									s.BorderWidth(0.5),
 									s.BorderColor(theme.CFill8),
 								)
-							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
 								theme.ButtonWith("Generate Ed25519 Key", theme.IconSparkles, theme.ButtonSecondary, theme.ButtonSmall, c.generateDetailEd25519)
+								theme.ButtonWith("Load Key File…", theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, func() {
+									c.loadKeyFileInto(c.detailPrivKey, c.detailPublicKey, c.detailPassword, c.detailErr, func() {
+										c.detailGenPrivKey = ""
+										c.detailHasGenKey.Set(false)
+									})
+								})
 								if item.HasPrivateKey {
 									theme.SmallButton("Keep Existing", theme.ButtonGhost, func() {
 										c.detailPrivKey.Set("")
@@ -965,6 +1084,23 @@ func (c *identitiesController) writeOnlyBadgesRow(red domain.RedactedIdentity) {
 }
 
 func (c *identitiesController) editorDialog() {
+	// Scrub write-only secret buffers whenever modal dialogs close (including Esc / backdrop click).
+	ui.Watch(c.editorOpen.Get, func(open, _ bool) {
+		if !open {
+			c.passwordInput.Set("")
+			c.privateKeyInput.Set("")
+			c.generatedPrivateKey = ""
+			c.hasGeneratedKey.Set(false)
+		}
+	})
+	ui.Watch(c.keygenOpen.Get, func(open, _ bool) {
+		if !open {
+			c.keygenPrivatePEM = ""
+			c.keygenPassphrase.Set("")
+			c.keygenHasKey.Set(false)
+		}
+	})
+
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompact(winSize.Get().Width)
@@ -975,9 +1111,27 @@ func (c *identitiesController) editorDialog() {
 			s.Background(theme.CScrim),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Padding(func() float32 {
+			s.PaddingTop(func() float32 {
 				if isCompact.Get() {
-					return 0
+					return ui.Current().SafeArea().Get().Top
+				}
+				return theme.S5
+			}),
+			s.PaddingBottom(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Bottom
+				}
+				return theme.S5
+			}),
+			s.PaddingLeft(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Left
+				}
+				return theme.S5
+			}),
+			s.PaddingRight(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Right
 				}
 				return theme.S5
 			}),
@@ -988,6 +1142,12 @@ func (c *identitiesController) editorDialog() {
 					return s.Fill
 				}
 				return s.Px(520)
+			}),
+			s.Height(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Auto
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
@@ -1001,15 +1161,26 @@ func (c *identitiesController) editorDialog() {
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		title := "New SSH Key"
+		loc := c.app.Locale.Peek()
+		title := c.app.TLoc(loc, i18n.KeyIdentitiesNewSSHKey)
 		if c.editingID.Peek() != uuid.Nil {
-			title = "Edit Identity"
+			title = c.app.TLoc(loc, i18n.KeyIdentitiesEditIdentity)
 		}
 		theme.Sheet(
 			title,
-			"Secrets are strictly write-only and never displayed after saving.",
+			c.app.TLoc(loc, i18n.KeyIdentitiesSecretsLead),
 			func() {
-				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(480)).Children(func() {
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.MaxHeight(func() s.Length {
+						if isCompact.Get() {
+							return s.Fill
+						}
+						return s.Px(480)
+					}),
+				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 						ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
 							ui.Row().Style(errorBannerStyle).Children(func() {
@@ -1057,9 +1228,17 @@ func (c *identitiesController) editorDialog() {
 
 						ui.Show(func() bool { return c.authMode.Get() == identModeKey }, func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
 									ui.Text("Private Key (write-only PEM)").Style(theme.FHelp, s.FontWeight(s.Medium)).AccessHidden(true)
-									theme.ButtonWith("Generate Ed25519 Key", theme.IconSparkles, theme.ButtonSecondary, theme.ButtonSmall, c.generateEd25519InEditor)
+									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
+										theme.ButtonWith("Load Key File…", theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, func() {
+											c.loadKeyFileInto(c.privateKeyInput, c.publicKeyView, c.passwordInput, c.editorErr, func() {
+												c.generatedPrivateKey = ""
+												c.hasGeneratedKey.Set(false)
+											})
+										})
+										theme.ButtonWith("Generate Ed25519 Key", theme.IconSparkles, theme.ButtonSecondary, theme.ButtonSmall, c.generateEd25519InEditor)
+									})
 								})
 
 								ui.Show(c.hasGeneratedKey, func() {
@@ -1115,6 +1294,23 @@ func (c *identitiesController) editorDialog() {
 }
 
 func (c *identitiesController) keygenDialog() {
+	// Scrub write-only secret buffers whenever modal dialogs close (including Esc / backdrop click).
+	ui.Watch(c.editorOpen.Get, func(open, _ bool) {
+		if !open {
+			c.passwordInput.Set("")
+			c.privateKeyInput.Set("")
+			c.generatedPrivateKey = ""
+			c.hasGeneratedKey.Set(false)
+		}
+	})
+	ui.Watch(c.keygenOpen.Get, func(open, _ bool) {
+		if !open {
+			c.keygenPrivatePEM = ""
+			c.keygenPassphrase.Set("")
+			c.keygenHasKey.Set(false)
+		}
+	})
+
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompact(winSize.Get().Width)
@@ -1125,9 +1321,27 @@ func (c *identitiesController) keygenDialog() {
 			s.Background(theme.CScrim),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Padding(func() float32 {
+			s.PaddingTop(func() float32 {
 				if isCompact.Get() {
-					return 0
+					return ui.Current().SafeArea().Get().Top
+				}
+				return theme.S5
+			}),
+			s.PaddingBottom(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Bottom
+				}
+				return theme.S5
+			}),
+			s.PaddingLeft(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Left
+				}
+				return theme.S5
+			}),
+			s.PaddingRight(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Right
 				}
 				return theme.S5
 			}),
@@ -1139,17 +1353,41 @@ func (c *identitiesController) keygenDialog() {
 				}
 				return s.Px(520)
 			}),
+			s.Height(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Auto
+			}),
+			s.MaxHeight(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Px(740)
+			}),
 			s.Overflow(s.Clip),
 			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
 			s.Enter(s.Opacity(0), s.Scale(0.96)),
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
+		loc := c.app.Locale.Peek()
 		theme.Sheet(
-			"Generate Ed25519 Key",
-			"Create a new OpenSSH Ed25519 key pair in Tamigo. The private key stays write-only and is never rendered.",
+			c.app.TLoc(loc, i18n.KeyIdentitiesKeygenTitle),
+			c.app.TLoc(loc, i18n.KeyIdentitiesKeygenLead),
 			func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.MaxHeight(func() s.Length {
+						if isCompact.Get() {
+							return s.Fill
+						}
+						return s.Px(520)
+					}),
+				).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 					ui.Show(func() bool { return c.keygenErr.Get() != "" }, func() {
 						ui.Row().Style(errorBannerStyle).Children(func() {
 							theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
@@ -1195,6 +1433,7 @@ func (c *identitiesController) keygenDialog() {
 							ui.Text(c.keygenPublicKey).Style(theme.FCode)
 						})
 					})
+					})
 				})
 			},
 			func() {
@@ -1203,7 +1442,7 @@ func (c *identitiesController) keygenDialog() {
 					c.keygenPassphrase.Set("")
 					c.keygenOpen.Set(false)
 				})
-				theme.Button("Save to Identities", theme.ButtonPrimary, c.saveKeygen)
+				theme.Button(func() string { return c.app.T(i18n.KeyIdentitiesSaveToIdent) }, theme.ButtonPrimary, c.saveKeygen)
 			},
 		)
 	})

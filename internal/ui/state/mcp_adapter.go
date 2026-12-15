@@ -43,27 +43,39 @@ func (s *AppState) MCPBackend() mcp.Backend {
 	}
 }
 
+type pendingApprovalItem struct {
+	req domain.MCPApprovalRequest
+	ch  chan domain.MCPApprovalDecision
+}
+
 // StartMCPServer starts the local MCP server transport on desktop platforms.
 // On iOS/Android this returns mcp.ErrUnsupportedPlatform cleanly.
 func (s *AppState) StartMCPServer() error {
 	s.mcpMu.Lock()
-	defer s.mcpMu.Unlock()
 	if s.mcpTransport != nil && s.mcpTransport.IsRunning() {
+		s.mcpMu.Unlock()
+		s.post(func() { s.MCPRunning.Set(true) })
 		return nil
 	}
 	endpoint, err := mcp.DefaultEndpointPath()
 	if err != nil {
 		s.mcpLastErr = err.Error()
+		s.mcpMu.Unlock()
+		s.post(func() { s.MCPRunning.Set(false) })
 		return err
 	}
 	tr, err := mcp.StartTransport(s.mcpServer, endpoint)
 	if err != nil {
 		s.mcpLastErr = err.Error()
+		s.mcpMu.Unlock()
+		s.post(func() { s.MCPRunning.Set(false) })
 		return err
 	}
 	s.mcpTransport = tr
 	s.mcpEndpoint = tr.Endpoint()
 	s.mcpLastErr = ""
+	s.mcpMu.Unlock()
+	s.post(func() { s.MCPRunning.Set(true) })
 	return nil
 }
 
@@ -73,6 +85,7 @@ func (s *AppState) StopMCPServer() error {
 	tr := s.mcpTransport
 	s.mcpTransport = nil
 	s.mcpMu.Unlock()
+	s.post(func() { s.MCPRunning.Set(false) })
 	if tr == nil {
 		return nil
 	}
@@ -116,6 +129,11 @@ func (s *AppState) MCPApprovals() []domain.MCPApproval {
 	return active
 }
 
+func (s *AppState) refreshMCPApprovals() {
+	list := s.MCPApprovals()
+	s.post(func() { s.MCPApprovalsSig.Set(list) })
+}
+
 // RevokeMCPApproval revokes an MCP client's approval by approval UUID or client name.
 func (s *AppState) RevokeMCPApproval(idOrClient string) error {
 	if s.mcpServer == nil {
@@ -134,39 +152,53 @@ func (s *AppState) RevokeMCPApproval(idOrClient string) error {
 			}
 		}
 	}
-	return s.mcpServer.Approvals().Revoke(context.Background(), clientName)
+	err := s.mcpServer.Approvals().Revoke(context.Background(), clientName)
+	s.refreshMCPApprovals()
+	return err
 }
 
-// ResolveMCPApproval answers the currently pending MCP approval prompt from the UI.
+func (s *AppState) nextPendingApprovalLocked() *domain.MCPApprovalRequest {
+	if len(s.pendingQueue) == 0 {
+		return nil
+	}
+	cp := s.pendingQueue[0].req
+	return &cp
+}
+
+func (s *AppState) removePendingLocked(id uuid.UUID) (chan domain.MCPApprovalDecision, bool) {
+	ch, ok := s.pendingWait[id]
+	if ok {
+		delete(s.pendingWait, id)
+	}
+	for i := range s.pendingQueue {
+		if s.pendingQueue[i].req.ID == id {
+			s.pendingQueue = append(s.pendingQueue[:i], s.pendingQueue[i+1:]...)
+			break
+		}
+	}
+	return ch, ok
+}
+
+// ResolveMCPApproval answers a pending MCP approval prompt from the UI and promotes
+// the next queued approval request if any remain.
 func (s *AppState) ResolveMCPApproval(decision domain.MCPApprovalDecision) error {
 	s.pendingMu.Lock()
-	ch, ok := s.pendingWait[decision.RequestID]
-	if ok {
-		delete(s.pendingWait, decision.RequestID)
-	}
+	ch, ok := s.removePendingLocked(decision.RequestID)
+	next := s.nextPendingApprovalLocked()
 	s.pendingMu.Unlock()
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrApprovalNotPending, decision.RequestID)
 	}
-	s.post(func() {
-		if cur := s.PendingApproval.Peek(); cur != nil && cur.ID == decision.RequestID {
-			s.PendingApproval.Set(nil)
-		}
-	})
+	s.post(func() { s.PendingApproval.Set(next) })
 	ch <- decision
 	return nil
 }
 
-// CurrentPendingApproval safely returns the active pending MCP approval request (if any).
+// CurrentPendingApproval safely returns the active head pending MCP approval request (if any).
 func (s *AppState) CurrentPendingApproval() *domain.MCPApprovalRequest {
-	var out *domain.MCPApprovalRequest
-	s.post(func() {
-		if cur := s.PendingApproval.Peek(); cur != nil {
-			cp := *cur
-			out = &cp
-		}
-	})
-	return out
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.nextPendingApprovalLocked()
 }
 
 // ClearActivity clears device-local agent activity and records ActivityClearedAt.
@@ -179,6 +211,7 @@ func (s *AppState) ClearActivity() error {
 		_ = s.mcpServer.Activity().Clear(context.Background())
 	}
 	s.post(func() { s.Activities.Set([]domain.AgentActivity{}) })
+	s.scheduleAutoSyncIfEnabled()
 	return nil
 }
 
@@ -418,23 +451,21 @@ func (a *mcpAdapter) Approve(ctx context.Context, req domain.MCPApprovalRequest)
 	ch := make(chan domain.MCPApprovalDecision, 1)
 	a.state.pendingMu.Lock()
 	a.state.pendingWait[req.ID] = ch
+	a.state.pendingQueue = append(a.state.pendingQueue, pendingApprovalItem{req: req, ch: ch})
+	head := a.state.nextPendingApprovalLocked()
 	a.state.pendingMu.Unlock()
 
-	reqCopy := req
-	a.state.post(func() { a.state.PendingApproval.Set(&reqCopy) })
+	a.state.post(func() { a.state.PendingApproval.Set(head) })
 
 	select {
 	case dec := <-ch:
 		return dec, nil
 	case <-ctx.Done():
 		a.state.pendingMu.Lock()
-		delete(a.state.pendingWait, req.ID)
+		a.state.removePendingLocked(req.ID)
+		next := a.state.nextPendingApprovalLocked()
 		a.state.pendingMu.Unlock()
-		a.state.post(func() {
-			if cur := a.state.PendingApproval.Peek(); cur != nil && cur.ID == req.ID {
-				a.state.PendingApproval.Set(nil)
-			}
-		})
+		a.state.post(func() { a.state.PendingApproval.Set(next) })
 		return domain.MCPApprovalDecision{RequestID: req.ID, Approved: false}, ctx.Err()
 	}
 }
@@ -478,5 +509,13 @@ func (a *mcpAdapter) SaveApprovals(_ context.Context, approvals []domain.MCPAppr
 			}
 		}
 	}
+	now := time.Now().UTC()
+	active := make([]domain.MCPApproval, 0, len(approvals))
+	for _, ap := range approvals {
+		if ap.IsActive(now) {
+			active = append(active, ap)
+		}
+	}
+	a.state.post(func() { a.state.MCPApprovalsSig.Set(active) })
 	return nil
 }

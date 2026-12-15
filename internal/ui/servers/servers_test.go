@@ -1,6 +1,8 @@
 package servers
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -428,5 +430,85 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("imported machines missing expected attributes: %+v", all)
 	}
 
+	assertHealthy(t, tt)
+}
+
+func TestSSHImportLinksAuthAndEditorDoesNotLeakOrphanedIdentityOnInvalidSave(t *testing.T) {
+	app := newTestApp(t)
+
+	// Generate a real temporary key file on disk for desktop IdentityFile import.
+	privPEM, _, err := app.GenerateEd25519Key("import@test")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id_test_ed25519")
+	if err := os.WriteFile(keyPath, []byte(privPEM), 0o600); err != nil {
+		t.Fatalf("WriteFile key: %v", err)
+	}
+
+	mKey := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "host-with-key",
+		RemoteAddress: "198.51.100.30",
+		RemotePort:    "22",
+		Attachment: map[string]string{
+			"username":              "deploy",
+			"openssh.identity_file": keyPath,
+		},
+	}
+	mAgent := domain.Machine{
+		ID:            uuid.New(),
+		Name:          "host-with-agent",
+		RemoteAddress: "198.51.100.31",
+		RemotePort:    "22",
+		Attachment: map[string]string{
+			"username":               "ops",
+			"openssh.identity_agent": "/tmp/test-agent.sock",
+		},
+	}
+	ctrl := &controller{app: app}
+	imported := []domain.Machine{mKey, mAgent}
+	linked := ctrl.linkImportedAuth(imported)
+	if linked != 2 {
+		t.Fatalf("linkImportedAuth returned %d, want 2", linked)
+	}
+	mKey, mAgent = imported[0], imported[1]
+
+	if mKey.AssociatedIdentity == nil || *mKey.AssociatedIdentity == "" {
+		t.Fatal("linkImportedAuth did not create & link Identity for readable IdentityFile")
+	}
+	if mAgent.AssociatedIdentity == nil || *mAgent.AssociatedIdentity == "" {
+		t.Fatal("linkImportedAuth did not create & link Identity for IdentityAgent")
+	}
+	if len(app.Identities.Peek()) != 2 {
+		t.Fatalf("expected 2 linked identities, got %d", len(app.Identities.Peek()))
+	}
+
+	// Verify Server Editor does NOT persist an orphaned private password identity when address is invalid.
+	tt := ui.NewTester(mountServersWithHost(app), 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	if err := tt.Click("New Server"); err != nil {
+		t.Fatalf("Click(New Server): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Password"); err != nil {
+		t.Fatalf("Click(Password): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Focus("Server password"); err != nil {
+		t.Fatalf("Focus(Server password): %v", err)
+	}
+	tt.Type("secret-that-should-not-orphan")
+	tt.Frame()
+	// Leave Address blank and click Save -> must fail validation without creating identity #3.
+	if err := tt.Click("Save"); err != nil {
+		t.Fatalf("Click(Save invalid): %v", err)
+	}
+	tt.Frame()
+	if len(app.Identities.Peek()) != 2 {
+		t.Fatalf("invalid server save leaked orphaned private identity: identities=%d, want 2", len(app.Identities.Peek()))
+	}
 	assertHealthy(t, tt)
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/backup"
 	"github.com/delete-cloud/tamio-mygo/internal/crypto"
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/syncengine"
@@ -63,6 +64,7 @@ func (s *AppState) SaveBackupProfile(profile domain.BackupProfile, secret domain
 	}
 	activeID := copyUUIDPtr(s.activeProfileID)
 	s.syncMu.Unlock()
+	_ = saveLocalUUIDPref(s.vault, localPrefActiveBackupProfileID, activeID)
 
 	profiles := s.vault.BackupProfiles()
 	s.post(func() {
@@ -97,6 +99,7 @@ func (s *AppState) DeleteBackupProfile(id uuid.UUID) error {
 	}
 	activeID := copyUUIDPtr(s.activeProfileID)
 	s.syncMu.Unlock()
+	_ = saveLocalUUIDPref(s.vault, localPrefActiveBackupProfileID, activeID)
 
 	s.post(func() {
 		s.BackupProfiles.Set(profiles)
@@ -119,6 +122,9 @@ func (s *AppState) SetActiveBackupProfile(id uuid.UUID) error {
 	cp := id
 	s.activeProfileID = &cp
 	s.syncMu.Unlock()
+	if err := saveLocalUUIDPref(s.vault, localPrefActiveBackupProfileID, &cp); err != nil {
+		return err
+	}
 
 	s.post(func() {
 		cur := s.SyncStatus.Peek()
@@ -174,12 +180,34 @@ func (s *AppState) TestBackupProfile(ctx context.Context, profile domain.BackupP
 	return nil
 }
 
-// SetSyncPassphrase validates and persists the E2EE sync passphrase in KeyStore.
+// SetSyncPassphrase validates and persists the E2EE sync passphrase in KeyStore,
+// clears any BackupStatusLocked state, and triggers auto-sync if enabled.
 func (s *AppState) SetSyncPassphrase(passphrase string) error {
 	if err := crypto.ValidatePassphrase(passphrase); err != nil {
 		return err
 	}
-	return s.vault.SetSyncPassphrase(passphrase)
+	if err := s.vault.SetSyncPassphrase(passphrase); err != nil {
+		return err
+	}
+	s.post(func() {
+		cur := s.SyncStatus.Peek()
+		if cur.Status == domain.BackupStatusLocked {
+			cur.Status = domain.BackupStatusIdle
+			cur.Message = ""
+			s.SyncStatus.Set(cur)
+		}
+	})
+	s.scheduleAutoSyncIfEnabled()
+	return nil
+}
+
+// TriggerAutoSyncNow triggers an immediate serialized sync through the scheduler
+// when an active profile has AutoSync enabled and a sync passphrase is set.
+func (s *AppState) TriggerAutoSyncNow() {
+	prof := s.ActiveBackupProfile()
+	if prof != nil && prof.AutoSync && s.HasSyncPassphrase() && s.scheduler != nil {
+		s.scheduler.TriggerNow()
+	}
 }
 
 // HasSyncPassphrase reports whether a sync passphrase is saved in KeyStore.
@@ -195,7 +223,12 @@ func (s *AppState) GenerateSyncPassphrase() (string, error) {
 
 // TriggerSync executes an OpenDAL E2EE v3 sync round against the active BackupProfile,
 // applies remote changes atomically to VaultStore, and updates SyncStatus + entity signals.
+// Overlapping calls are serialized via syncRunMu, and if the local vault generation
+// advances during remote I/O the reconciliation retries once to avoid clobbering concurrent edits.
 func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, error) {
+	s.syncRunMu.Lock()
+	defer s.syncRunMu.Unlock()
+
 	profile := s.ActiveBackupProfile()
 	if profile == nil {
 		return syncengine.SyncResult{}, ErrNoActiveBackupProfile
@@ -234,22 +267,33 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		return syncengine.SyncResult{}, err
 	}
 
-	local := s.localSnapshot()
-	state := s.vault.SyncState()
-	toggles := s.vault.Preferences().SyncKinds
+	var res syncengine.SyncResult
+	for attempt := 0; attempt < 2; attempt++ {
+		genBefore := s.vault.Generation()
+		local := s.localSnapshot()
+		syncState := s.vault.SyncState()
+		toggles := s.vault.Preferences().SyncKinds
 
-	res, err := eng.SyncOnce(ctx, passphrase, local, state, toggles)
-	if err != nil {
-		status := domain.BackupStatusFailed
-		switch {
-		case errors.Is(err, syncengine.ErrWrongPassphrase), errors.Is(err, crypto.ErrWrongPassphrase):
-			status = domain.BackupStatusLocked
-		case errors.Is(err, syncengine.ErrCorruptSnapshot), errors.Is(err, syncengine.ErrTamperedHead):
-			status = domain.BackupStatusUnreadable
+		res, err = eng.SyncOnce(ctx, passphrase, local, syncState, toggles)
+		if err != nil {
+			status := domain.BackupStatusFailed
+			switch {
+			case errors.Is(err, syncengine.ErrWrongPassphrase), errors.Is(err, crypto.ErrWrongPassphrase):
+				status = domain.BackupStatusLocked
+			case errors.Is(err, syncengine.ErrCorruptSnapshot), errors.Is(err, syncengine.ErrTamperedHead):
+				status = domain.BackupStatusUnreadable
+			}
+			msg := backup.ScrubString(err.Error(), secret)
+			s.setSyncStatus(status, &profile.ID, msg, "", nil)
+			return syncengine.SyncResult{}, fmt.Errorf("%w: %s", err, msg)
 		}
-		msg := backup.ScrubString(err.Error(), secret)
-		s.setSyncStatus(status, &profile.ID, msg, "", nil)
-		return syncengine.SyncResult{}, fmt.Errorf("%w: %s", err, msg)
+
+		// If a concurrent local edit mutated the vault while remote I/O was in flight,
+		// retry once against the fresh local snapshot before committing the sync batch.
+		if s.vault.Generation() != genBefore && attempt == 0 {
+			continue
+		}
+		break
 	}
 
 	if err := s.applySyncResult(res); err != nil {
@@ -300,7 +344,7 @@ func (s *AppState) localSnapshot() syncengine.LocalSnapshot {
 		Snippets:     s.vault.Snippets(),
 		PortForwards: s.vault.PortForwards(),
 		KnownHosts:   s.vault.KnownHosts(),
-		Preferences:  s.vault.PreferenceItems(),
+		Preferences:  filterSyncedPreferenceItems(s.vault.PreferenceItems()),
 		Activity:     s.vault.Activity(),
 	}
 }
@@ -318,6 +362,23 @@ func (s *AppState) applySyncResult(res syncengine.SyncResult) error {
 	}
 	if err := s.vault.ApplySyncBatch(batch); err != nil {
 		return err
+	}
+	if len(res.Changes.Preferences) > 0 {
+		prevPrefs := s.vault.Preferences()
+		merged, changed := applySyncItemsToPreferences(prevPrefs, s.vault.PreferenceItems())
+		if changed {
+			if err := s.vault.SetPreferences(merged); err != nil {
+				return err
+			}
+			if loc, err := i18n.ParseLocale(merged.Locale); err == nil {
+				if err := s.catalog.SetLocale(loc); err == nil {
+					s.post(func() { s.Locale.Set(loc) })
+				}
+			}
+			if prevPrefs.LiveMonitorEnabled != merged.LiveMonitorEnabled || prevPrefs.MonitorIntervalSeconds != merged.MonitorIntervalSeconds {
+				s.ReconfigureLiveMonitor()
+			}
+		}
 	}
 	s.reloadAllSignals()
 	return nil

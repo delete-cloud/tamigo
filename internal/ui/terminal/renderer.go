@@ -19,6 +19,7 @@ type PTYConn interface {
 type RendererCallbacks struct {
 	SessionID   string
 	Prefs       domain.Preferences
+	PostFn      func(func())
 	OnDirChange func(dir string)
 	OnTitle     func(title string)
 	OnExit      func(code int)

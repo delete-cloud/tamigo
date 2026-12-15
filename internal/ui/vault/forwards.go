@@ -230,46 +230,48 @@ func (c *forwardsController) page() ui.Element {
 		return theme.IsCompact(winSize.Get().Width)
 	})
 
-	tb := theme.ToolbarSpec{
-		Trailing: func() {
-			theme.ButtonWith("Stop All", theme.IconCircleStop, theme.ButtonSecondary, theme.ButtonRegular, c.stopAll)
-		},
-		Primary: &theme.ToolbarAction{
-			Title:   "New Port Forward",
-			Icon:    theme.IconPlus,
-			Primary: true,
-			OnClick: c.openCreate,
-		},
-		Search:       c.query,
-		SearchPrompt: "Search forwards",
-	}
-
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		theme.PageScaffold("", tb, true, func() {
-			theme.PageTitle(func() string { return c.app.T(i18n.KeyNavPortForwards) }, "")
-		}, func() {
-			ui.Show(func() bool { return len(c.app.PortForwards.Get()) == 0 }, func() {
-				theme.EmptyStateIcon(
-					theme.IconArrowLeftRight,
-					"No port forwards yet",
-					"Create Local (-L) or Remote (-R) SSH tunnels to securely expose services.",
-					"New Port Forward",
-					c.openCreate,
-				)
+		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
+			tb := theme.ToolbarSpec{
+				Trailing: func() {
+					theme.ButtonWith(c.app.TLoc(loc, i18n.KeyCommonStop), theme.IconCircleStop, theme.ButtonSecondary, theme.ButtonRegular, c.stopAll)
+				},
+				Primary: &theme.ToolbarAction{
+					Title:   c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
+					Icon:    theme.IconPlus,
+					Primary: true,
+					OnClick: c.openCreate,
+				},
+				Search:       c.query,
+				SearchPrompt: c.app.TLoc(loc, i18n.KeyForwardsSearch),
+			}
+
+			theme.PageScaffold("", tb, true, func() {
+				theme.PageTitle(c.app.TLoc(loc, i18n.KeyNavPortForwards), "")
 			}, func() {
-				ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+				ui.Show(func() bool { return len(c.app.PortForwards.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
-						theme.IconSearch,
-						"No matches",
-						"Try another search query.",
-						"",
-						nil,
+						theme.IconArrowLeftRight,
+						c.app.TLoc(loc, i18n.KeyForwardsEmptyTitle),
+						c.app.TLoc(loc, i18n.KeyForwardsEmptyDesc),
+						c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
+						c.openCreate,
 					)
 				}, func() {
-					ui.Show(isCompact, func() {
-						c.compactCards(filteredMemo)
+					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+						theme.EmptyStateIcon(
+							theme.IconSearch,
+							c.app.TLoc(loc, i18n.KeyCommonNoMatches),
+							c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
+							"",
+							nil,
+						)
 					}, func() {
-						c.desktopTable(filteredMemo)
+						ui.Show(isCompact, func() {
+							c.compactCards(filteredMemo)
+						}, func() {
+							c.desktopTable(filteredMemo)
+						})
 					})
 				})
 			})
@@ -523,9 +525,27 @@ func (c *forwardsController) editorDialog() {
 			s.Background(theme.CScrim),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Padding(func() float32 {
+			s.PaddingTop(func() float32 {
 				if isCompact.Get() {
-					return 0
+					return ui.Current().SafeArea().Get().Top
+				}
+				return theme.S5
+			}),
+			s.PaddingBottom(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Bottom
+				}
+				return theme.S5
+			}),
+			s.PaddingLeft(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Left
+				}
+				return theme.S5
+			}),
+			s.PaddingRight(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Right
 				}
 				return theme.S5
 			}),
@@ -537,77 +557,102 @@ func (c *forwardsController) editorDialog() {
 				}
 				return s.Px(520)
 			}),
+			s.Height(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Auto
+			}),
+			s.MaxHeight(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Px(740)
+			}),
 			s.Overflow(s.Clip),
 			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
 			s.Enter(s.Opacity(0), s.Scale(0.96)),
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		title := "New Port Forward"
+		loc := c.app.Locale.Peek()
+		title := c.app.TLoc(loc, i18n.KeyForwardsNewTitle)
 		if c.editingID.Peek() != uuid.Nil {
-			title = "Edit Port Forward"
+			title = c.app.TLoc(loc, i18n.KeyForwardsEditTitle)
 		}
 
 		theme.Sheet(
 			title,
 			"",
 			func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-					// Dynamic route hint matching Tamio PortForwardEditorSheet lead
-					ui.Text(func() string {
-						if c.orientation.Get() == domain.ForwardRemote {
-							return "Server :port → this device → target"
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.MaxHeight(func() s.Length {
+						if isCompact.Get() {
+							return s.Fill
 						}
-						return "This device :port → server → target"
-					}).Style(theme.SubtitleStyle)
+						return s.Px(500)
+					}),
+				).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+						// Dynamic route hint matching Tamio PortForwardEditorSheet lead
+						ui.Text(func() string {
+							if c.orientation.Get() == domain.ForwardRemote {
+								return "Server :port → this device → target"
+							}
+							return "This device :port → server → target"
+						}).Style(theme.SubtitleStyle)
 
-					ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
-						ui.Row().Style(errorBannerStyle).Children(func() {
-							theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-							ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-						})
-					})
-
-					fieldBlock("Orientation", func() {
-						theme.Segmented(c.orientation, []theme.Option[domain.ForwardOrientation]{
-							{Value: domain.ForwardLocal, Label: "Local (-L)"},
-							{Value: domain.ForwardRemote, Label: "Remote (-R)"},
-						}, true)
-					})
-
-					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						ui.Column().Style(s.Width(120), s.Shrink(0)).Children(func() {
-							fieldBlock("Bind Port", func() {
-								theme.TextField(c.bindPort, "8080", true).Label("Bind Port")
+						ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
+							ui.Row().Style(errorBannerStyle).Children(func() {
+								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+								ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
 							})
 						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.DynamicOn(func() int { return len(c.app.Machines.Get()) }, func(_ int) {
-								fieldBlock("Forward Through", func() {
-									theme.Picker(c.machineID, c.machinePickerOptions()).Style(s.Width(s.Fill))
+
+						fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsOrientation), func() {
+							theme.Segmented(c.orientation, []theme.Option[domain.ForwardOrientation]{
+								{Value: domain.ForwardLocal, Label: c.app.TLoc(loc, i18n.KeyForwardsLocalL)},
+								{Value: domain.ForwardRemote, Label: c.app.TLoc(loc, i18n.KeyForwardsRemoteR)},
+							}, true)
+						})
+
+						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+							ui.Column().Style(s.Width(120), s.Shrink(0)).Children(func() {
+								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsBindPort), func() {
+									theme.TextField(c.bindPort, "8080", true).Label("Bind Port")
+								})
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.DynamicOn(c.machinesDigest, func(_ string) {
+									fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsThrough), func() {
+										theme.Picker(c.machineID, c.machinePickerOptions()).Style(s.Width(s.Fill))
+									})
 								})
 							})
 						})
-					})
 
-					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							fieldBlock("Target Host", func() {
-								theme.TextField(c.targetHost, "127.0.0.1", true).Label("Target Host")
+						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetHost), func() {
+									theme.TextField(c.targetHost, "127.0.0.1", true).Label("Target Host")
+								})
+							})
+							ui.Column().Style(s.Width(120), s.Shrink(0)).Children(func() {
+								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetPort), func() {
+									theme.TextField(c.targetPort, "80", true).Label("Target Port")
+								})
 							})
 						})
-						ui.Column().Style(s.Width(120), s.Shrink(0)).Children(func() {
-							fieldBlock("Target Port", func() {
-								theme.TextField(c.targetPort, "80", true).Label("Target Port")
-							})
-						})
-					})
 
-					// Live equivalent SSH command preview
-					ui.Show(func() bool { return c.previewCommand() != "" }, func() {
-						fieldBlock("Equivalent Command", func() {
-							theme.Box(func() {
-								ui.Text(c.previewCommand).Style(theme.FCode)
+						// Live equivalent SSH command preview
+						ui.Show(func() bool { return c.previewCommand() != "" }, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsEquivCmd), func() {
+								theme.Box(func() {
+									ui.Text(c.previewCommand).Style(theme.FCode)
+								})
 							})
 						})
 					})
@@ -620,12 +665,25 @@ func (c *forwardsController) editorDialog() {
 				theme.Button(func() string { return c.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
 					c.save(false)
 				})
-				theme.Button("Save and Start", theme.ButtonPrimary, func() {
+				theme.Button(func() string { return c.app.T(i18n.KeyForwardsSaveAndStart) }, theme.ButtonPrimary, func() {
 					c.save(true)
 				})
 			},
 		)
 	})
+}
+
+func (c *forwardsController) machinesDigest() string {
+	var b strings.Builder
+	for _, m := range c.app.Machines.Get() {
+		b.WriteString(m.ID.String())
+		b.WriteByte(':')
+		b.WriteString(m.Name)
+		b.WriteByte(':')
+		b.WriteString(m.RemoteAddress)
+		b.WriteByte(';')
+	}
+	return b.String()
 }
 
 func (c *forwardsController) machinePickerOptions() []theme.Option[string] {

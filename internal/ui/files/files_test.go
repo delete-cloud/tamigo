@@ -17,6 +17,7 @@ import (
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/sftp"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
@@ -519,4 +520,116 @@ func TestSharedAndCloseShared(t *testing.T) {
 		t.Fatal("Shared(app) after CloseShared must allocate a fresh Controller")
 	}
 	CloseShared(app)
+}
+
+func TestFilesSFTPTOFUTrustMismatchAndShowHiddenPref(t *testing.T) {
+	srv := startLoopbackSFTP(t, "TOFU Box")
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vault.Close()
+	app, err := state.NewAppState(state.Options{Vault: vault})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer app.Close()
+
+	if err := app.SaveIdentity(srv.identity); err != nil {
+		t.Fatalf("SaveIdentity: %v", err)
+	}
+	if err := app.SaveMachine(srv.machine); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+
+	// 1. Seed a different key for the loopback server -> real dial MUST surface a MITM mismatch prompt.
+	wrongKey := domain.HostKey{Type: "ssh-ed25519", Key: []byte("01234567890123456789012345678901")}
+	portNum, _ := strconv.Atoi(srv.machine.RemotePort)
+	if err := app.TrustHostKey(srv.machine.RemoteAddress, portNum, wrongKey.Line()); err != nil {
+		t.Fatalf("seed wrong host key: %v", err)
+	}
+
+	var firstUnseen = true
+	unseenKey := domain.HostKey{Type: "ssh-ed25519", Key: []byte("abcdefghijklmnopqrstuvwxyz012345")}
+	ctrl := NewController(app, WithLocalRoot(t.TempDir()))
+	tt := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			PageWithController(app, ctrl)
+		})
+	}, 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	// ShowHidden persists to AppState.Preferences.
+	ctrl.SetShowHidden(true)
+	tt.Frame()
+	if !app.Preferences.Peek().ShowHiddenFiles {
+		t.Fatal("SetShowHidden(true) did not persist to AppState.Preferences.ShowHiddenFiles")
+	}
+
+	// Connecting with a mismatched stored key MUST surface HostKeyPrompt.Mismatch=true and REFUSE auto-trust.
+	ctrl.SetPaneRemote(ctrl.Right, srv.machine.ID, srv.rootDir)
+	if !waitUntil(tt, func() bool {
+		return ctrl.Right.HostKeyPrompt.Peek() != nil
+	}) {
+		t.Fatalf("expected SFTP MITM HostKeyPrompt, err=%q", ctrl.Right.Error.Peek())
+	}
+	if !ctrl.Right.HostKeyPrompt.Peek().Mismatch {
+		t.Fatal("expected Mismatch=true for changed host key")
+	}
+	if err := ctrl.TrustHostKeyAndReconnect(ctrl.Right); err == nil {
+		t.Fatal("TrustHostKeyAndReconnect must refuse mismatched host keys")
+	}
+	ctrl.CloseAll()
+
+	// 2. Verify unseen ErrHostKeyUnknown prompt trusts key & saves KnownHost on approval.
+	ctrl2 := NewController(app, WithLocalRoot(t.TempDir()), WithRemoteOpener(func(ctx context.Context, mid uuid.UUID) (RemoteClient, error) {
+		if firstUnseen {
+			firstUnseen = false
+			return nil, &tssh.HostKeyError{
+				Err:     tssh.ErrHostKeyUnknown,
+				Host:    "new-sftp.example.com",
+				Port:    22,
+				Offered: unseenKey,
+			}
+		}
+		return app.OpenSFTPClient(ctx, mid)
+	}))
+	tt2 := ui.NewTester(func() {
+		if uiCtx := ui.Current(); uiCtx != nil {
+			app.SetPostFn(uiCtx.Post)
+		}
+		ui.Themed(theme.Dark()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			PageWithController(app, ctrl2)
+		})
+	}, 1280, 820)
+	defer tt2.Close()
+	tt2.Frame()
+
+	ctrl2.SetPaneRemote(ctrl2.Right, srv.machine.ID, srv.rootDir)
+	if !waitUntil(tt2, func() bool {
+		return ctrl2.Right.HostKeyPrompt.Peek() != nil
+	}) {
+		t.Fatalf("expected unseen HostKeyPrompt, err=%q", ctrl2.Right.Error.Peek())
+	}
+	if ctrl2.Right.HostKeyPrompt.Peek().Mismatch {
+		t.Fatal("unseen host key must not have Mismatch=true")
+	}
+	if err := ctrl2.TrustHostKeyAndReconnect(ctrl2.Right); err != nil {
+		t.Fatalf("TrustHostKeyAndReconnect(unseen): %v", err)
+	}
+	tt2.Frame()
+	foundNew := false
+	for _, kh := range app.KnownHosts.Peek() {
+		if kh.Name == domain.KnownHostName("new-sftp.example.com", 22) {
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatal("TrustHostKeyAndReconnect did not persist newly trusted SFTP host key")
+	}
+	ctrl2.CloseAll()
 }

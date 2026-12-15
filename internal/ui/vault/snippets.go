@@ -283,55 +283,57 @@ func (c *snippetsController) page() ui.Element {
 		return cols
 	})
 
-	tb := theme.ToolbarSpec{
-		Leading: func() {
-			ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && !isCompact.Get() }, func() {
-				c.groupTabs(groupsMemo, effectiveGroup)
-			})
-		},
-		Primary: &theme.ToolbarAction{
-			Title:   "New Snippet",
-			Icon:    theme.IconPlus,
-			Primary: true,
-			OnClick: c.openCreate,
-		},
-		Search:       c.query,
-		SearchPrompt: "Search snippets",
-	}
-
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		theme.PageScaffold("", tb, true, func() {
-			theme.PageTitle(func() string { return c.app.T(i18n.KeyNavSnippets) }, "")
-			ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
-				c.groupTabs(groupsMemo, effectiveGroup)
-			})
-		}, func() {
-			ui.Show(func() bool { return len(c.app.Snippets.Get()) == 0 }, func() {
-				theme.EmptyStateIcon(
-					theme.IconCodeXML,
-					"No snippets yet",
-					"Save reusable shell commands and run them in a terminal or across multiple hosts at once.",
-					"New Snippet",
-					c.openCreate,
-				)
+		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
+			tb := theme.ToolbarSpec{
+				Leading: func() {
+					ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && !isCompact.Get() }, func() {
+						c.groupTabs(groupsMemo, effectiveGroup)
+					})
+				},
+				Primary: &theme.ToolbarAction{
+					Title:   c.app.TLoc(loc, i18n.KeySnippetsNew),
+					Icon:    theme.IconPlus,
+					Primary: true,
+					OnClick: c.openCreate,
+				},
+				Search:       c.query,
+				SearchPrompt: c.app.TLoc(loc, i18n.KeySnippetsSearch),
+			}
+
+			theme.PageScaffold("", tb, true, func() {
+				theme.PageTitle(c.app.TLoc(loc, i18n.KeyNavSnippets), "")
+				ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
+					c.groupTabs(groupsMemo, effectiveGroup)
+				})
 			}, func() {
-				ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+				ui.Show(func() bool { return len(c.app.Snippets.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
-						theme.IconSearch,
-						"No matches",
-						"Try another search query or switch groups.",
-						"",
-						nil,
+						theme.IconCodeXML,
+						c.app.TLoc(loc, i18n.KeySnippetsEmptyTitle),
+						c.app.TLoc(loc, i18n.KeySnippetsEmptyDesc),
+						c.app.TLoc(loc, i18n.KeySnippetsNew),
+						c.openCreate,
 					)
 				}, func() {
-					ui.DynamicOn(gridCols.Get, func(cols int) {
-						ui.Column().Style(
-							s.Width(s.Fill),
-							s.Columns(s.Repeat(cols, s.Fr(1))),
-							s.Gap(theme.S4),
-						).Children(func() {
-							ui.For(filteredMemo, func(sn domain.Snippet) uuid.UUID { return sn.ID }, func(sn domain.Snippet) {
-								c.snippetTile(sn)
+					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+						theme.EmptyStateIcon(
+							theme.IconSearch,
+							c.app.TLoc(loc, i18n.KeyCommonNoMatches),
+							c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
+							"",
+							nil,
+						)
+					}, func() {
+						ui.DynamicOn(gridCols.Get, func(cols int) {
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.Columns(s.Repeat(cols, s.Fr(1))),
+								s.Gap(theme.S4),
+							).Children(func() {
+								ui.For(filteredMemo, func(sn domain.Snippet) uuid.UUID { return sn.ID }, func(sn domain.Snippet) {
+									c.snippetTile(sn)
+								})
 							})
 						})
 					})
@@ -426,7 +428,7 @@ func (c *snippetsController) snippetTile(sn domain.Snippet) {
 
 		// Footer actions: Batch Run + Run in Terminal + Copy + Edit + Delete
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-			theme.ButtonWith("Batch Run", theme.IconPlay, theme.ButtonSecondary, theme.ButtonSmall, func() {
+			theme.ButtonWith(func() string { return c.app.T(i18n.KeySnippetsBatchRun) }, theme.IconPlay, theme.ButtonSecondary, theme.ButtonSmall, func() {
 				c.openBatch(item)
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
@@ -491,9 +493,27 @@ func (c *snippetsController) editorDialog() {
 			s.Background(theme.CScrim),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Padding(func() float32 {
+			s.PaddingTop(func() float32 {
 				if isCompact.Get() {
-					return 0
+					return ui.Current().SafeArea().Get().Top
+				}
+				return theme.S5
+			}),
+			s.PaddingBottom(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Bottom
+				}
+				return theme.S5
+			}),
+			s.PaddingLeft(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Left
+				}
+				return theme.S5
+			}),
+			s.PaddingRight(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Right
 				}
 				return theme.S5
 			}),
@@ -504,6 +524,12 @@ func (c *snippetsController) editorDialog() {
 					return s.Fill
 				}
 				return s.Px(560)
+			}),
+			s.Height(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Auto
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
@@ -517,15 +543,26 @@ func (c *snippetsController) editorDialog() {
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		title := "New Snippet"
+		loc := c.app.Locale.Peek()
+		title := c.app.TLoc(loc, i18n.KeySnippetsNew)
 		if c.editingID.Peek() != uuid.Nil {
-			title = "Edit Snippet"
+			title = c.app.TLoc(loc, i18n.KeySnippetsEdit)
 		}
 		theme.Sheet(
 			title,
-			"Reusable shell template for terminals and multi-host batch runs.",
+			c.app.TLoc(loc, i18n.KeySnippetsLead),
 			func() {
-				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(480)).Children(func() {
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.MaxHeight(func() s.Length {
+						if isCompact.Get() {
+							return s.Fill
+						}
+						return s.Px(480)
+					}),
+				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 						ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
 							ui.Row().Style(errorBannerStyle).Children(func() {
@@ -628,9 +665,27 @@ func (c *snippetsController) batchDialog() {
 			s.Background(theme.CScrim),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Padding(func() float32 {
+			s.PaddingTop(func() float32 {
 				if isCompact.Get() {
-					return 0
+					return ui.Current().SafeArea().Get().Top
+				}
+				return theme.S5
+			}),
+			s.PaddingBottom(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Bottom
+				}
+				return theme.S5
+			}),
+			s.PaddingLeft(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Left
+				}
+				return theme.S5
+			}),
+			s.PaddingRight(func() float32 {
+				if isCompact.Get() {
+					return ui.Current().SafeArea().Get().Right
 				}
 				return theme.S5
 			}),
@@ -641,6 +696,12 @@ func (c *snippetsController) batchDialog() {
 					return s.Fill
 				}
 				return s.Px(740)
+			}),
+			s.Height(func() s.Length {
+				if isCompact.Get() {
+					return s.Fill
+				}
+				return s.Auto
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
@@ -654,12 +715,23 @@ func (c *snippetsController) batchDialog() {
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		title := "Batch Run: " + c.batchTitle.Peek()
+		loc := c.app.Locale.Peek()
+		title := c.app.TLoc(loc, i18n.KeySnippetsBatchRun) + ": " + c.batchTitle.Peek()
 		theme.Sheet(
 			title,
-			"Pick target servers and execute this snippet in parallel.",
+			c.app.TLoc(loc, i18n.KeySnippetsBatchLead),
 			func() {
-				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(500)).Children(func() {
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.MaxHeight(func() s.Length {
+						if isCompact.Get() {
+							return s.Fill
+						}
+						return s.Px(500)
+					}),
+				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 						// Command preview
 						ui.Box().Style(

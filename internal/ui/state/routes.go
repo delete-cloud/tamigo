@@ -63,20 +63,22 @@ type ToastMessage struct {
 	At   time.Time
 }
 
-// TerminalRequest instructs the Terminal view to open a new SSH tab for MachineID.
+// TerminalRequest instructs the Terminal view to open or focus an SSH tab for MachineID.
 type TerminalRequest struct {
-	ID          uint64
-	MachineID   uuid.UUID
-	SnippetCode string
-	RequestedAt time.Time
+	ID            uint64
+	MachineID     uuid.UUID
+	SnippetCode   string
+	ReuseExisting bool
+	RequestedAt   time.Time
 }
 
-// SFTPRequest instructs the Files view to open a remote SFTP pane for MachineID.
+// SFTPRequest instructs the Files view to open or focus a remote SFTP pane for MachineID.
 type SFTPRequest struct {
-	ID          uint64
-	MachineID   uuid.UUID
-	InitialPath string
-	RequestedAt time.Time
+	ID            uint64
+	MachineID     uuid.UUID
+	InitialPath   string
+	ReuseExisting bool
+	RequestedAt   time.Time
 }
 
 // MCPStatusInfo describes the current runtime state of the local MCP server.

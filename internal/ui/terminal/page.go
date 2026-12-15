@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -116,6 +117,31 @@ var (
 	}
 )
 
+func tr(app *state.AppState, key i18n.Key) string {
+	if app != nil {
+		return app.T(key)
+	}
+	return i18n.Default().T(key)
+}
+
+func trPeek(app *state.AppState, key i18n.Key) string {
+	if app != nil {
+		return app.TPeek(key)
+	}
+	return i18n.Default().T(key)
+}
+
+func trLoc(app *state.AppState, loc i18n.Locale, key i18n.Key) string {
+	if app != nil {
+		return app.TLoc(loc, key)
+	}
+	v, err := i18n.Default().Lookup(loc, key)
+	if err != nil {
+		return i18n.Default().T(key)
+	}
+	return v
+}
+
 var sharedControllers sync.Map // *state.AppState -> *Controller
 
 // Shared returns the memoized terminal Controller associated with app so the
@@ -174,10 +200,17 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			}
 			uiCtx.Post(func() {
 				for _, req := range app.ConsumeTerminalRequests() {
-					ctrl.OpenTab(req.MachineID, req.SnippetCode)
+					ctrl.OpenOrFocusTab(req.MachineID, req.SnippetCode, req.ReuseExisting)
 				}
 			})
 		}, nil)
+
+		// Keep open terminal renderers in sync when TerminalFontSize changes in Settings.
+		ui.Watch(func() int {
+			return app.Preferences.Get().TerminalFontSize
+		}, func(next, _ int) {
+			ctrl.ApplyFontSize(next)
+		})
 	}
 
 	toolSig := ui.NewSignal(state.ToolTerminal)
@@ -287,20 +320,20 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 					}
 					if active := ctrl.ActiveTab(); active != nil {
 						m.Separator()
-						m.Item("Duplicate Terminal").Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+						m.Item(trPeek(app, i18n.KeyTerminalDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
 							ctrl.DuplicateActiveTab()
 						})
-						m.Item("Reconnect").Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
+						m.Item(trPeek(app, i18n.KeyCommonReconnect)).Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
 							ctrl.ReconnectTab(active.ID)
 						})
-						m.Item("Close Session").Icon(theme.MenuIcon(theme.IconX)).Danger().OnClick(func() {
+						m.Item(trPeek(app, i18n.KeyTerminalCloseSession)).Icon(theme.MenuIcon(theme.IconX)).Danger().OnClick(func() {
 							ctrl.CloseTab(active.ID)
 						})
 					}
 					if app != nil {
 						if machines := app.Machines.Peek(); len(machines) > 0 {
 							m.Separator()
-							m.Submenu("New Session on…", func(sub *ui.Menu) {
+							m.Submenu(trPeek(app, i18n.KeyTerminalNewSessionOn), func(sub *ui.Menu) {
 								for _, mach := range machines {
 									mc := mach
 									lbl := mc.Name
@@ -321,7 +354,7 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 					ui.Text(func() string {
 						tab := activeTabReactive(ctrl)
 						if tab == nil {
-							return "Terminal"
+							return tr(app, i18n.KeyNavTerminal)
 						}
 						name := tab.Title.Get()
 						if name == "" {
@@ -342,7 +375,7 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 			}, func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 					theme.Icon(theme.IconSquareTerminal, 15, theme.CAccent)
-					ui.Text("Terminal").Style(theme.FBodyStrong, s.SingleLine(true))
+					ui.Text(func() string { return tr(app, i18n.KeyNavTerminal) }).Style(theme.FBodyStrong, s.SingleLine(true))
 				})
 			})
 		},
@@ -353,7 +386,13 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 			ui.Show(func() bool {
 				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl) != uuid.Nil
 			}, func() {
-				theme.Segmented(toolSig, serverToolOptions, false)
+				ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+					theme.Segmented(toolSig, []theme.Option[state.ServerTool]{
+						{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
+						{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
+						{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
+					}, false)
+				})
 			})
 		},
 		Trailing: func() {
@@ -531,6 +570,7 @@ func renderQuickConnectPanel(app *state.AppState, ctrl *Controller, isCompact fu
 func renderTerminalStage(app *state.AppState, ctrl *Controller, uiCtx *ui.Context, isCompact func() bool) {
 	ui.Row().Style(
 		stageRowStyle,
+		s.Position(s.Relative),
 		s.PaddingX(func() float32 {
 			if isCompact() {
 				return 0
@@ -551,7 +591,7 @@ func renderTerminalStage(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 		}),
 	).Children(func() {
 		renderTerminalViewport(app, ctrl, isCompact)
-		renderSnippetDrawer(app, ctrl, uiCtx)
+		renderSnippetDrawer(app, ctrl, uiCtx, isCompact)
 	})
 }
 
@@ -569,8 +609,8 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(480), s.Gap(theme.S4), s.Align(s.Center)).Children(func() {
 					theme.EmptyStateIcon(
 						theme.IconSquareTerminal,
-						"No Active Terminal",
-						"Choose a saved server to open an interactive SSH terminal session.",
+						func() string { return tr(app, i18n.KeyTerminalNoActive) },
+						func() string { return tr(app, i18n.KeyTerminalNoActiveDesc) },
 						"",
 						nil,
 					)
@@ -596,7 +636,7 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 								})
 							})
 						}, func() {
-							theme.ButtonWith("Go to Servers", theme.IconServer, theme.ButtonPrimary, theme.ButtonRegular, func() {
+							theme.ButtonWith(func() string { return tr(app, i18n.KeyTerminalGoToServers) }, theme.IconServer, theme.ButtonPrimary, theme.ButtonRegular, func() {
 								app.Navigate(state.RouteServers)
 							})
 						})
@@ -632,13 +672,14 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 									theme.Icon(theme.IconPlug, 13, theme.CTerminalMuted)
 									ui.Text(func() string {
+										closedLabel := tr(app, i18n.KeyTerminalConnClosed)
 										if msg := tab.StatusMessage.Get(); msg != "" {
-											return "Connection closed · " + msg
+											return closedLabel + " · " + msg
 										}
-										return "Connection closed"
+										return closedLabel
 									}).Style(s.FontSize(theme.FontBody), s.TextColor(theme.CTerminalFg), s.SingleLine(true))
 								})
-								theme.SmallButton("Reconnect", theme.ButtonPrimary, func() {
+								theme.SmallButton(func() string { return tr(app, i18n.KeyCommonReconnect) }, theme.ButtonPrimary, func() {
 									ctrl.ReconnectTab(tab.ID)
 								})
 							})
@@ -833,8 +874,8 @@ func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 						theme.Icon(theme.IconTriangleAlert, 18, theme.CDanger)
 					})
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-						theme.Tag("HOST KEY CHANGED — CONNECTION REFUSED", theme.IconTriangleAlert, theme.TagDanger)
-						ui.Text("Possible Man-in-the-Middle Attack").Style(theme.FSheetTitle, s.TextColor(theme.CDanger))
+						theme.Tag(func() string { return tr(app, i18n.KeyTerminalHostKeyChangedTag) }, theme.IconTriangleAlert, theme.TagDanger)
+						ui.Text(func() string { return tr(app, i18n.KeyTerminalMITMTitle) }).Style(theme.FSheetTitle, s.TextColor(theme.CDanger))
 					})
 				})
 
@@ -870,14 +911,14 @@ func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 					})
 				})
 
-				theme.HelpText("If the server was intentionally rebuilt, forget its saved key in Settings → Connection → Known Hosts before reconnecting.", false)
+				theme.HelpText(func() string { return tr(app, i18n.KeyTerminalMITMHelp) }, false)
 
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
-					theme.Button("Close Session", theme.ButtonSecondary, func() {
+					theme.Button(func() string { return tr(app, i18n.KeyTerminalCloseSession) }, theme.ButtonSecondary, func() {
 						ctrl.CloseTab(tab.ID)
 					})
 					if app != nil {
-						theme.ButtonWith("Open Settings", theme.IconSettings, theme.ButtonDanger, theme.ButtonRegular, func() {
+						theme.ButtonWith(func() string { return tr(app, i18n.KeyTerminalOpenSettings) }, theme.IconSettings, theme.ButtonDanger, theme.ButtonRegular, func() {
 							app.Navigate(state.RouteSettings)
 						})
 					}
@@ -887,8 +928,8 @@ func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
 					theme.SymbolTile(theme.IconShieldCheck, 36, true)
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-						theme.Tag("UNKNOWN HOST KEY", theme.IconFingerprint, theme.TagWarning)
-						ui.Text("Verify Server Fingerprint").Style(theme.FSheetTitle)
+						theme.Tag(func() string { return tr(app, i18n.KeyTerminalUnknownHostKeyTag) }, theme.IconFingerprint, theme.TagWarning)
+						ui.Text(func() string { return tr(app, i18n.KeyTerminalVerifyFP) }).Style(theme.FSheetTitle)
 					})
 				})
 
@@ -925,10 +966,10 @@ func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
-					theme.Button("Cancel", theme.ButtonSecondary, func() {
+					theme.Button(func() string { return tr(app, i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
 						ctrl.CloseTab(tab.ID)
 					})
-					theme.ButtonWith("Trust & Connect", theme.IconShieldCheck, theme.ButtonPrimary, theme.ButtonRegular, func() {
+					theme.ButtonWith(func() string { return tr(app, i18n.KeyTerminalTrustConnect) }, theme.IconShieldCheck, theme.ButtonPrimary, theme.ButtonRegular, func() {
 						if err := ctrl.TrustUnknownAndReconnect(tab.ID); err != nil && app != nil {
 							app.ShowToast(err.Error(), theme.ToneDanger)
 						}
@@ -1007,13 +1048,36 @@ func snippetFirstLine(code string) string {
 	return trimmed
 }
 
-func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Context) {
+func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Context, isCompact func() bool) {
 	if app == nil {
 		return
 	}
 	ui.Show(func() bool { return ctrl.SnippetDrawer.Get() }, func() {
-		ui.Column().Style(snippetPanelWrapStyle).Children(func() {
-			theme.CardChrome(func() {
+		ui.Show(isCompact, func() {
+			ui.Column().Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Right(0),
+				s.Bottom(0),
+				s.Left(0),
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				s.ZIndex(30),
+				s.Padding(theme.S3),
+				s.Background(s.RGBA(0, 0, 0, 0.36)),
+			).Children(func() {
+				renderSnippetCard(app, ctrl, uiCtx)
+			})
+		}, func() {
+			ui.Column().Style(snippetPanelWrapStyle).Children(func() {
+				renderSnippetCard(app, ctrl, uiCtx)
+			})
+		})
+	})
+}
+
+func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context) {
+	theme.CardChrome(func() {
 				// Header: SNIPPETS title + close icon + search field.
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -1023,7 +1087,7 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 					s.Gap(theme.S2),
 				).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text("SNIPPETS").Style(
+						ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsHeader) }).Style(
 							s.FontSize(theme.FontBody),
 							s.FontWeight(s.Bold),
 							s.LetterSpacing(0.3),
@@ -1034,7 +1098,7 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 						})
 					})
 					ui.Show(func() bool { return len(app.Snippets.Get()) > 0 }, func() {
-						theme.SearchField(ctrl.SnippetQuery, "Search snippets", 0)
+						theme.SearchField(ctrl.SnippetQuery, trPeek(app, i18n.KeySnippetsSearch), 0)
 					})
 				})
 
@@ -1043,8 +1107,8 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 					ui.Show(func() bool { return len(app.Snippets.Get()) == 0 }, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							theme.Icon(theme.IconCodeXML, 26, theme.CInkTertiary)
-							ui.Text("No snippets yet").Style(theme.FBodyStrong, s.MarginTop(theme.S2))
-							ui.Text("Save a command you run often; it runs in this terminal with one click.").Style(theme.FHelp, s.TextAlign(s.Center), s.MarginTop(theme.S1))
+							ui.Text(func() string { return tr(app, i18n.KeySnippetsEmptyTitle) }).Style(theme.FBodyStrong, s.MarginTop(theme.S2))
+							ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsEmptyDesc) }).Style(theme.FHelp, s.TextAlign(s.Center), s.MarginTop(theme.S1))
 						})
 					}, func() {
 						rowsFn := func() []snippetRowItem {
@@ -1053,7 +1117,7 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 						ui.Show(func() bool { return len(rowsFn()) == 0 }, func() {
 							ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
 								theme.Icon(theme.IconSearch, 24, theme.CInkTertiary)
-								ui.Text("No matches").Style(theme.FBodyStrong)
+								ui.Text(func() string { return tr(app, i18n.KeyCommonNoMatches) }).Style(theme.FBodyStrong)
 							})
 						}, func() {
 							ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
@@ -1122,15 +1186,13 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 				).Children(func() {
 					ui.Text(func() string {
 						if tab := activeTabReactive(ctrl); tab != nil && tab.Status.Get() != StatusConnected {
-							return "Reconnect to run snippets."
+							return tr(app, i18n.KeyTerminalReconnectToRun)
 						}
-						return fmt.Sprintf("%d saved", len(app.Snippets.Get()))
+						return app.Tf(i18n.KeyCommonSavedCount, len(app.Snippets.Get()))
 					}).Style(theme.FHelp)
-					theme.SmallButton("New Snippet…", theme.ButtonSecondary, func() {
+					theme.SmallButton(func() string { return tr(app, i18n.KeyTerminalNewSnippetEllipsis) }, theme.ButtonSecondary, func() {
 						app.Navigate(state.RouteSnippets)
 					})
 				})
 			}, s.Height(s.Fill))
-		})
-	})
 }

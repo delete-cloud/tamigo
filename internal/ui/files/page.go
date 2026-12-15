@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/sftp"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
@@ -162,6 +163,20 @@ var (
 	}
 )
 
+func tr(app *state.AppState, key i18n.Key) string {
+	if app != nil {
+		return app.T(key)
+	}
+	return i18n.Default().T(key)
+}
+
+func trPeek(app *state.AppState, key i18n.Key) string {
+	if app != nil {
+		return app.TPeek(key)
+	}
+	return i18n.Default().T(key)
+}
+
 var sharedControllers sync.Map // *state.AppState -> *Controller
 
 // Shared returns the memoized SFTP Controller associated with app so the
@@ -219,11 +234,30 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			}
 			uiCtx.Post(func() {
 				for _, req := range app.ConsumeSFTPRequests() {
+					if req.ReuseExisting && req.InitialPath == "" {
+						if ctrl.Right.Kind.Peek() == PaneRemote && ctrl.Right.MachineID.Peek() == req.MachineID {
+							ctrl.CompactPane.Set("right")
+							continue
+						}
+						if ctrl.Left.Kind.Peek() == PaneRemote && ctrl.Left.MachineID.Peek() == req.MachineID {
+							ctrl.CompactPane.Set("left")
+							continue
+						}
+					}
 					ctrl.SetPaneRemote(ctrl.Right, req.MachineID, req.InitialPath)
 					ctrl.CompactPane.Set("right")
 				}
 			})
 		}, nil)
+
+		// Keep ShowHidden reactive with Settings -> Preferences.ShowHiddenFiles.
+		ui.Watch(func() bool {
+			return app.Preferences.Get().ShowHiddenFiles
+		}, func(next, _ bool) {
+			if ctrl.ShowHidden.Peek() != next {
+				ctrl.ShowHidden.Set(next)
+			}
+		})
 	}
 
 	toolSig := ui.NewSignal(state.ToolFiles)
@@ -332,7 +366,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 				ui.Text(func() string {
 					mid := resolveSessionMachineIDReactive(app, ctrl)
 					if mid == uuid.Nil {
-						return "Files"
+						return tr(app, i18n.KeyNavFiles)
 					}
 					name := ctrl.MachineName(mid)
 					if flag := theme.Flag(name); flag != "" {
@@ -349,7 +383,13 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 			ui.Show(func() bool {
 				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl) != uuid.Nil
 			}, func() {
-				theme.Segmented(toolSig, serverToolOptions, false)
+				ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+					theme.Segmented(toolSig, []theme.Option[state.ServerTool]{
+						{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
+						{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
+						{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
+					}, false)
+				})
 			})
 		},
 		Trailing: func() {
@@ -377,7 +417,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 				s.Hover(s.Background(theme.CFill7)),
 				s.Pressed(s.Background(theme.CFill12)),
 			).OnClick(func() {
-				ctrl.ShowHidden.Set(!ctrl.ShowHidden.Peek())
+				ctrl.SetShowHidden(!ctrl.ShowHidden.Peek())
 			}).Children(func() {
 				ui.Show(func() bool { return ctrl.ShowHidden.Get() }, func() {
 					theme.Icon(theme.IconEye, 14, s.Color{})
@@ -429,7 +469,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 				ctrl.QueueOpen.Set(!ctrl.QueueOpen.Peek())
 			}).Children(func() {
 				theme.Icon(theme.IconArrowUpDown, 13, s.Color{})
-				ui.Text("Transfers").Style(s.FontSize(theme.FontCode), s.FontWeight(s.Medium), s.SingleLine(true))
+				ui.Text(func() string { return tr(app, i18n.KeyFilesTransfers) }).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Medium), s.SingleLine(true))
 				ui.Show(func() bool { return len(ctrl.QueueJobs.Get()) > 0 }, func() {
 					theme.Tag(func() string {
 						return fmt.Sprintf("%d", len(ctrl.QueueJobs.Get()))
@@ -481,8 +521,8 @@ func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, u
 				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(400), s.Gap(theme.S3), s.Align(s.Center)).Children(func() {
 					theme.EmptyStateIcon(
 						theme.IconFolder,
-						"Connect to host",
-						"Choose a saved server to browse and transfer files with SFTP.",
+						func() string { return tr(app, i18n.KeyFilesConnectHost) },
+						func() string { return tr(app, i18n.KeyFilesConnectHostDesc) },
 						"",
 						nil,
 					)
@@ -583,11 +623,11 @@ func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
 			})
 			ui.Text(func() string {
 				if pane.Kind.Get() == PaneLocal {
-					return "Local"
+					return tr(ctrl.app, i18n.KeyFilesLocal)
 				}
 				mid := pane.MachineID.Get()
 				if mid == uuid.Nil {
-					return "No server"
+					return tr(ctrl.app, i18n.KeyFilesNoServer)
 				}
 				name := ctrl.MachineName(mid)
 				if flag := theme.Flag(name); flag != "" {
@@ -626,7 +666,7 @@ func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane *PaneStat
 			})
 			m.Separator()
 			m.Item("Show Hidden Files").Checked(ctrl.ShowHidden.Peek()).OnClick(func() {
-				ctrl.ShowHidden.Set(!ctrl.ShowHidden.Peek())
+				ctrl.SetShowHidden(!ctrl.ShowHidden.Peek())
 			})
 			m.Item("Copy Path").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
 				if uiCtx != nil {
@@ -765,10 +805,10 @@ func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 			theme.TextField(pane.NewFolderName, "New folder name…", false).OnSubmit(func() {
 				ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
 			}).Style(s.Grow(1))
-			theme.SmallButton("Create", theme.ButtonPrimary, func() {
+			theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCreate) }, theme.ButtonPrimary, func() {
 				ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
 			})
-			theme.SmallButton("Cancel", theme.ButtonGhost, func() {
+			theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonGhost, func() {
 				pane.NewFolderOpen.Set(false)
 				pane.NewFolderName.Set("")
 			})
@@ -790,10 +830,10 @@ func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 			theme.TextField(pane.RenameName, "New name…", false).OnSubmit(func() {
 				ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
 			}).Style(s.Grow(1))
-			theme.SmallButton("Apply Rename", theme.ButtonPrimary, func() {
+			theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyFilesApplyRename) }, theme.ButtonPrimary, func() {
 				ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
 			})
-			theme.SmallButton("Cancel", theme.ButtonGhost, func() {
+			theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonGhost, func() {
 				pane.RenameTarget.Set("")
 				pane.RenameName.Set("")
 			})
@@ -819,11 +859,75 @@ func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 				}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger), s.SingleLine(true))
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Shrink(0)).Children(func() {
-				theme.SmallButton("Confirm Delete", theme.ButtonDanger, func() {
+				delBtn := theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyFilesConfirmDelete) }, theme.ButtonDanger, func() {
+					if pane.Loading.Peek() {
+						return
+					}
 					ctrl.DeleteEntry(pane, pane.ConfirmDelete.Peek())
 				})
-				theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
+				delBtn.Disabled(pane.Loading.Get)
+				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
 					pane.ConfirmDelete.Set("")
+				})
+			})
+		})
+		theme.Hairline(false)
+	})
+
+	// Strict TOFU host-key verification / MITM refusal strip for SFTP connections.
+	ui.Show(func() bool { return pane.HostKeyPrompt.Get() != nil }, func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(theme.S3),
+			s.Gap(theme.S2),
+			s.Background(func() s.Color {
+				if p := pane.HostKeyPrompt.Get(); p != nil && p.Mismatch {
+					return theme.CDangerFill
+				}
+				return theme.CSurfaceSunken
+			}),
+		).Children(func() {
+			ui.Show(func() bool {
+				p := pane.HostKeyPrompt.Get()
+				return p != nil && p.Mismatch
+			}, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					theme.Icon(theme.IconTriangleAlert, 15, theme.CDanger)
+					ui.Text(func() string { return tr(ctrl.app, i18n.KeyFilesHostKeyChanged) }).Style(theme.FBodyStrong, s.TextColor(theme.CDanger), s.Grow(1))
+				})
+				ui.Text(func() string {
+					p := pane.HostKeyPrompt.Get()
+					if p == nil {
+						return ""
+					}
+					return fmt.Sprintf("Offered %s %s for %s:%d does not match the saved host key. Forget the saved key in Settings → Known Hosts if rebuilt.", p.Offered.Type, p.Offered.Fingerprint(), p.Host, p.Port)
+				}).Style(theme.FHelp)
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonDisconnect) }, theme.ButtonSecondary, func() {
+						ctrl.DisconnectPane(pane)
+					})
+				})
+			}, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					theme.Icon(theme.IconShieldCheck, 15, theme.CAccent)
+					ui.Text(func() string { return tr(ctrl.app, i18n.KeyFilesVerifySFTPHostKey) }).Style(theme.FBodyStrong, s.Grow(1))
+				})
+				ui.Text(func() string {
+					p := pane.HostKeyPrompt.Get()
+					if p == nil {
+						return ""
+					}
+					return fmt.Sprintf("%s:%d · %s %s", p.Host, p.Port, p.Offered.Type, p.Offered.Fingerprint())
+				}).Style(theme.FCode)
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
+						ctrl.DisconnectPane(pane)
+					})
+					theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyTerminalTrustConnect) }, theme.ButtonPrimary, func() {
+						if err := ctrl.TrustHostKeyAndReconnect(pane); err != nil {
+							pane.Error.Set(err.Error())
+						}
+					})
 				})
 			})
 		})
@@ -874,7 +978,7 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 			ui.Show(func() bool { return len(ctrl.VisibleEntriesFor(pane)) == 0 && !pane.Loading.Get() }, func() {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S6), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 					theme.Icon(theme.IconFolderOpen, 24, theme.CInkTertiary)
-					ui.Text("Empty directory").Style(theme.FHelp)
+					ui.Text(func() string { return tr(app, i18n.KeyFilesEmptyDir) }).Style(theme.FHelp)
 				})
 			}, func() {
 				ui.For(func() []sftp.FileEntry { return ctrl.VisibleEntriesFor(pane) }, func(e sftp.FileEntry) string {

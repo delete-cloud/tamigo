@@ -12,12 +12,17 @@ import (
 	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/app"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/home"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/servers"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/settings"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/terminal"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/delete-cloud/tamio-mygo/internal/ui/vault"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -374,18 +379,22 @@ func TestShellMCPApprovalModalApproveAndDeny(t *testing.T) {
 func TestShellBiometricLockOverlayGating(t *testing.T) {
 	st := newTestAppState(t)
 	pages := stubPages()
+	st.OpenServerEditor(nil) // verify open modal/editor state is preserved across lock/unlock
 	st.SetLocked(true)
 
-	var shouldFail atomic.Bool
-	shouldFail.Store(true)
-	authDone := make(chan struct{}, 2)
+	var mode atomic.Int32 // 0 = fail biometric, 1 = ErrUnsupported, 2 = succeed
+	authDone := make(chan struct{}, 4)
 
 	authFn := func(_ context.Context, _ string) error {
 		defer func() { authDone <- struct{}{} }()
-		if shouldFail.Load() {
+		switch mode.Load() {
+		case 0:
 			return errors.New("biometric mismatch")
+		case 1:
+			return errors.ErrUnsupported
+		default:
+			return nil
 		}
-		return nil
 	}
 
 	tt := ui.NewTester(func() { app.ShellWithAuth(st, pages, authFn) }, 390, 844)
@@ -396,10 +405,12 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 	if !slices.Contains(texts, "Tamigo Locked") {
 		t.Fatalf("expected Tamigo Locked overlay, got %v", texts)
 	}
-	if slices.Contains(texts, "PAGE_HOME_MARKER") {
-		t.Fatal("locked shell leaked underlying page content!")
+	// Modal lock cover must block clicking underlying navigation tabs.
+	if err := tt.Click("Servers"); err == nil && st.ActiveRoute.Peek() == state.RouteServers {
+		t.Fatal("locked shell allowed clicking underlying Servers tab!")
 	}
 
+	// Attempt 1: biometric mismatch keeps app locked.
 	if err := tt.Click("Unlock"); err != nil {
 		t.Fatalf("Click(Unlock) fail attempt: %v", err)
 	}
@@ -418,7 +429,25 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 		t.Fatalf("expected failure badge in %v", tt.Texts())
 	}
 
-	shouldFail.Store(false)
+	// Attempt 2: errors.ErrUnsupported must NEVER silently unlock the app.
+	mode.Store(1)
+	if err := tt.Click("Unlock"); err != nil {
+		t.Fatalf("Click(Unlock) unsupported attempt: %v", err)
+	}
+	<-authDone
+	for range 10 {
+		tt.Frame()
+		if slices.Contains(tt.Texts(), "Biometric authentication is not supported on this device") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !st.Locked.Peek() {
+		t.Fatal("errors.ErrUnsupported must NOT unlock the app")
+	}
+
+	// Attempt 3: valid authentication unlocks and preserves open EditorHost.
+	mode.Store(2)
 	if err := tt.Click("Unlock"); err != nil {
 		t.Fatalf("Click(Unlock) success attempt: %v", err)
 	}
@@ -434,12 +463,67 @@ func TestShellBiometricLockOverlayGating(t *testing.T) {
 	if st.Locked.Peek() {
 		t.Fatal("expected app to unlock after successful authentication")
 	}
-	if !slices.Contains(tt.Texts(), "PAGE_HOME_MARKER") {
-		t.Fatalf("expected Home page to appear after unlock, got %v", tt.Texts())
+	if !slices.Contains(tt.Texts(), "PAGE_HOME_MARKER") || !slices.Contains(tt.Texts(), "EDITOR_HOST_OPEN_MARKER") {
+		t.Fatalf("expected Home page + preserved EditorHost after unlock, got %v", tt.Texts())
 	}
 
 	if app.BuildLockSupport() {
 		t.Fatal("BuildLockSupport() must be false on desktop macOS")
+	}
+}
+
+func TestShellZHCNLiveTranslationAcrossPages(t *testing.T) {
+	st := newTestAppState(t)
+	if err := st.SetLocale(i18n.LocaleZHCN); err != nil {
+		t.Fatalf("SetLocale(zh-CN): %v", err)
+	}
+	pages := app.Pages{
+		Home:        home.Page,
+		Servers:     servers.Page,
+		Identities:  vault.IdentitiesPage,
+		Snippets:    vault.SnippetsPage,
+		PortForward: vault.ForwardsPage,
+		Terminal:    terminal.Page,
+		Files:       files.Page,
+		Monitor:     home.MonitorPage,
+		Vault:       vault.Page,
+		Settings:    settings.Page,
+		EditorHost:  servers.EditorHost,
+	}
+
+	tt := ui.NewTester(func() {
+		st.SetPostFn(ui.Current().Post)
+		app.Shell(st, pages)
+	}, 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	// Home page + Sidebar in zh-CN.
+	for _, want := range []string{"概览", "服务器", "设置", "新建服务器"} {
+		if !slices.Contains(tt.Texts(), want) {
+			t.Fatalf("expected zh-CN Home/Sidebar text %q, got %v", want, tt.Texts())
+		}
+	}
+
+	// Switch to Servers page in zh-CN.
+	st.Navigate(state.RouteServers)
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "导入 SSH 配置") {
+		t.Fatalf("expected zh-CN Servers page text '导入 SSH 配置', got %v", tt.Texts())
+	}
+
+	// Switch to Settings page in zh-CN.
+	st.Navigate(state.RouteSettings)
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "OpenDAL 加密备份") || !slices.Contains(tt.Texts(), "外观与语言") || !slices.Contains(tt.Texts(), "MCP 与审批") {
+		t.Fatalf("expected zh-CN Settings text, got %v", tt.Texts())
+	}
+
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("zh-CN shell untracked reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("zh-CN shell static effects: %v", static)
 	}
 }
 

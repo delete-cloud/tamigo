@@ -5,13 +5,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/monitor"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -59,6 +61,10 @@ type inspectorState struct {
 	containersErr     *ui.Signal[string]
 	containerLogs     *ui.Signal[string]
 	containerLogsName *ui.Signal[string]
+
+	selectionSeq atomic.Uint64
+	fetchMu      sync.Mutex
+	fetchCancel  context.CancelFunc
 }
 
 func newInspectorState() *inspectorState {
@@ -80,13 +86,36 @@ func newInspectorState() *inspectorState {
 	}
 }
 
+func (is *inspectorState) startFetchContext(timeout time.Duration) (uint64, context.Context, context.CancelFunc) {
+	seq := is.selectionSeq.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	is.fetchMu.Lock()
+	prev := is.fetchCancel
+	is.fetchCancel = cancel
+	is.fetchMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return seq, ctx, cancel
+}
+
 func (is *inspectorState) resetTransient() {
+	is.selectionSeq.Add(1)
+	is.fetchMu.Lock()
+	cancel := is.fetchCancel
+	is.fetchCancel = nil
+	is.fetchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	is.virtualExpanded.Set(false)
 	is.processes.Set([]domain.ProcessInfo{})
+	is.processesLoading.Set(false)
 	is.processesErr.Set("")
 	is.confirmKillPID.Set(0)
 	is.containers.Set([]domain.ContainerInfo{})
 	is.containerRuntime.Set("")
+	is.containersLoading.Set(false)
 	is.containersErr.Set("")
 	is.containerLogs.Set("")
 	is.containerLogsName.Set("")
@@ -194,7 +223,7 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 				s.Gap(theme.S2),
 			).Children(func() {
 				if compact {
-					theme.ButtonWith("Back", theme.IconChevronLeft, theme.ButtonGhost, theme.ButtonRegular, closeInspector)
+					theme.ButtonWith(func() string { return app.T(i18n.KeyCommonBack) }, theme.IconChevronLeft, theme.ButtonGhost, theme.ButtonRegular, closeInspector)
 				}
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 					ui.Text(func() string {
@@ -241,12 +270,14 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 				s.PaddingTop(theme.S2),
 				s.PaddingBottom(theme.S3),
 			).Children(func() {
-				theme.Segmented(is.tab, []theme.Option[string]{
-					{Value: tabOverview, Label: "Overview"},
-					{Value: tabProcesses, Label: "Processes"},
-					{Value: tabContainers, Label: "Containers"},
-					{Value: tabActivity, Label: "Activity"},
-				}, compact)
+				ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+					theme.Segmented(is.tab, []theme.Option[string]{
+						{Value: tabOverview, Label: app.TLoc(loc, i18n.KeyInspectorOverview)},
+						{Value: tabProcesses, Label: app.TLoc(loc, i18n.KeyInspectorProcesses)},
+						{Value: tabContainers, Label: app.TLoc(loc, i18n.KeyInspectorContainers)},
+						{Value: tabActivity, Label: app.TLoc(loc, i18n.KeyInspectorActivity)},
+					}, compact)
+				})
 			})
 
 			// Scrollable tab body.
@@ -1055,15 +1086,24 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 							})
 						})
 						row.ContextMenu(func(m *ui.Menu) {
-							m.Item("Copy PID").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-								mygo.Clipboard.WriteText(fmt.Sprintf("%d", proc.PID))
+							m.Item(app.TPeek(i18n.KeyInspectorCopyPID)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+								pidText := fmt.Sprintf("%d", proc.PID)
+								if uiCtx := ui.Current(); uiCtx != nil {
+									uiCtx.WriteClipboardThen(pidText, func(err error) {
+										if err != nil {
+											app.ShowToast("Copy PID failed: "+err.Error(), theme.ToneDanger)
+											return
+										}
+										app.ShowToast("Copied PID "+pidText, theme.ToneOK)
+									})
+								}
 							})
 							m.Separator()
-							m.Item("Kill (SIGTERM)…").Danger().OnClick(func() {
+							m.Item(app.TPeek(i18n.KeyInspectorKillTerm)).Danger().OnClick(func() {
 								is.confirmKillSignal.Set("TERM")
 								is.confirmKillPID.Set(proc.PID)
 							})
-							m.Item("Kill -9 (SIGKILL)…").Danger().OnClick(func() {
+							m.Item(app.TPeek(i18n.KeyInspectorKillKill)).Danger().OnClick(func() {
 								is.confirmKillSignal.Set("KILL")
 								is.confirmKillPID.Set(proc.PID)
 							})
@@ -1072,13 +1112,15 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 				})
 			})
 		}, func() {
-			theme.EmptyStateIcon(
-				theme.IconCPU,
-				"No process snapshot",
-				"Click Refresh to inspect active processes on this server.",
-				"Refresh Processes",
-				func() { refreshProcesses(app, is, machineID) },
-			)
+			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+				theme.EmptyStateIcon(
+					theme.IconCPU,
+					app.TLoc(loc, i18n.KeyInspectorNoProcesses),
+					app.TLoc(loc, i18n.KeyInspectorNoProcessesDesc),
+					app.TLoc(loc, i18n.KeyInspectorRefreshProcesses),
+					func() { refreshProcesses(app, is, machineID) },
+				)
+			})
 		})
 	})
 }
@@ -1127,9 +1169,9 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 			ui.Row().Style(s.Gap(theme.S2), s.Align(s.Center)).Children(func() {
 				ui.Text(func() string {
 					if is.containersLoading.Get() {
-						return "Loading containers…"
+						return app.T(i18n.KeyInspectorLoadingContainers)
 					}
-					return fmt.Sprintf("Containers (%d)", len(is.containers.Get()))
+					return app.Tf(i18n.KeyInspectorContainersCount, len(is.containers.Get()))
 				}).Style(theme.FBodyStrong)
 				ui.Show(func() bool { return is.containerRuntime.Get() != "" }, func() {
 					theme.Tag(is.containerRuntime.Get, theme.IconContainer, theme.TagAccent)
@@ -1217,13 +1259,15 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 				})
 			})
 		}, func() {
-			theme.EmptyStateIcon(
-				theme.IconPackage,
-				"No containers",
-				"Docker or Podman containers on this host will appear here.",
-				"Refresh Containers",
-				func() { refreshContainers(app, is, machineID) },
-			)
+			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+				theme.EmptyStateIcon(
+					theme.IconPackage,
+					app.TLoc(loc, i18n.KeyInspectorNoContainers),
+					app.TLoc(loc, i18n.KeyInspectorNoContainersDesc),
+					app.TLoc(loc, i18n.KeyInspectorRefreshContainers),
+					func() { refreshContainers(app, is, machineID) },
+				)
+			})
 		})
 	})
 }
@@ -1313,8 +1357,8 @@ func renderActivityTab(app *state.AppState, machineID uuid.UUID) {
 	}, func() {
 		theme.EmptyStateIcon(
 			theme.IconSparkles,
-			"No agent activity",
-			"Commands and changes performed by MCP agents on this server will appear here.",
+			func() string { return app.T(i18n.KeyInspectorNoActivity) },
+			func() string { return app.T(i18n.KeyInspectorNoActivityDesc) },
 			"",
 			nil,
 		)
@@ -1323,13 +1367,16 @@ func renderActivityTab(app *state.AppState, machineID uuid.UUID) {
 
 func refreshProcesses(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
 	uiCtx := ui.Current()
+	seq, ctx, cancel := is.startFetchContext(15 * time.Second)
 	is.processesLoading.Set(true)
 	is.processesErr.Set("")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		procs, err := app.FetchProcesses(ctx, machineID)
 		uiCtx.Post(func() {
+			if is.selectionSeq.Load() != seq {
+				return
+			}
 			is.processesLoading.Set(false)
 			if err != nil {
 				is.processesErr.Set(err.Error())
@@ -1347,6 +1394,7 @@ func executeKillProcess(app *state.AppState, is *inspectorState, machineID uuid.
 		return
 	}
 	uiCtx := ui.Current()
+	seq := is.selectionSeq.Load()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1361,20 +1409,25 @@ func executeKillProcess(app *state.AppState, is *inspectorState, machineID uuid.
 				return
 			}
 			app.ShowToast(fmt.Sprintf("Sent SIG%s to PID %d", sig, pid), theme.ToneOK)
-			refreshProcesses(app, is, machineID)
+			if is.selectionSeq.Load() == seq {
+				refreshProcesses(app, is, machineID)
+			}
 		})
 	}()
 }
 
 func refreshContainers(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
 	uiCtx := ui.Current()
+	seq, ctx, cancel := is.startFetchContext(15 * time.Second)
 	is.containersLoading.Set(true)
 	is.containersErr.Set("")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		list, rt, err := app.FetchContainers(ctx, machineID)
 		uiCtx.Post(func() {
+			if is.selectionSeq.Load() != seq {
+				return
+			}
 			is.containersLoading.Set(false)
 			if err != nil {
 				is.containersErr.Set(err.Error())
@@ -1397,6 +1450,7 @@ func runContainerAction(app *state.AppState, is *inspectorState, machineID uuid.
 		return
 	}
 	uiCtx := ui.Current()
+	seq := is.selectionSeq.Load()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -1411,7 +1465,9 @@ func runContainerAction(app *state.AppState, is *inspectorState, machineID uuid.
 				return
 			}
 			app.ShowToast(fmt.Sprintf("Container %s: %s succeeded", containerName, action), theme.ToneOK)
-			refreshContainers(app, is, machineID)
+			if is.selectionSeq.Load() == seq {
+				refreshContainers(app, is, machineID)
+			}
 		})
 	}()
 }
@@ -1427,11 +1483,15 @@ func fetchContainerLogs(app *state.AppState, is *inspectorState, machineID uuid.
 		return
 	}
 	uiCtx := ui.Current()
+	seq := is.selectionSeq.Load()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		stdout, stderr, _, runErr := app.RunRemoteCommand(ctx, machineID, cmd)
 		uiCtx.Post(func() {
+			if is.selectionSeq.Load() != seq {
+				return
+			}
 			if runErr != nil {
 				app.ShowToast("Fetch logs failed: "+runErr.Error(), theme.ToneDanger)
 				return

@@ -13,6 +13,7 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/i18n"
 	"github.com/delete-cloud/tamio-mygo/internal/mcp"
+	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
 	"github.com/delete-cloud/tamio-mygo/internal/store"
 	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
 	"github.com/google/uuid"
@@ -376,5 +377,240 @@ func TestAppStateMCPBackendRedactionAndApprovals(t *testing.T) {
 	}
 	if len(st.MCPApprovals()) != 0 {
 		t.Fatalf("expected 0 approvals after revoke, got %+v", st.MCPApprovals())
+	}
+}
+
+func TestLiveMonitorPollerLifecycleAndSkipsUnauthenticated(t *testing.T) {
+	dialDone := make(chan string, 4)
+
+	vault, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore(), store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	st, err := NewAppState(Options{
+		Vault: vault,
+		Dial: func(ctx context.Context, opts tssh.DialOptions) (*tssh.Client, error) {
+			select {
+			case dialDone <- opts.Machine.RemoteAddress:
+			default:
+			}
+			return nil, errors.New("mock unreachable")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	// Machine A has no credentials and SignsInWithoutCredentials == false -> must be skipped.
+	mNoAuth := domain.Machine{ID: uuid.New(), Name: "no-auth", RemoteAddress: "10.0.0.1", RemotePort: "22"}
+	if err := st.SaveMachine(mNoAuth); err != nil {
+		t.Fatalf("SaveMachine no-auth: %v", err)
+	}
+
+	// Machine B has an associated identity -> must be polled.
+	ident := domain.Identity{ID: uuid.New(), Username: "ops", Password: "pw"}
+	if err := st.SaveIdentity(ident); err != nil {
+		t.Fatalf("SaveIdentity: %v", err)
+	}
+	idStr := ident.ID.String()
+	mWithAuth := domain.Machine{
+		ID:                 uuid.New(),
+		Name:               "with-auth",
+		RemoteAddress:      "10.0.0.2",
+		RemotePort:         "22",
+		AssociatedIdentity: &idStr,
+	}
+	if err := st.SaveMachine(mWithAuth); err != nil {
+		t.Fatalf("SaveMachine with-auth: %v", err)
+	}
+
+	if err := st.UpdatePreferences(func(p *domain.Preferences) {
+		p.LiveMonitorEnabled = true
+		p.MonitorIntervalSeconds = 5
+	}); err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+
+	st.StartLiveMonitor()
+	var dialed []string
+	select {
+	case host := <-dialDone:
+		dialed = append(dialed, host)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected live monitor poller to dial authenticated machine")
+	}
+	if len(dialed) != 1 || dialed[0] != mWithAuth.RemoteAddress {
+		t.Fatalf("dialed = %v, want only %s (must skip unauthenticated %s)", dialed, mWithAuth.RemoteAddress, mNoAuth.RemoteAddress)
+	}
+	st.StopLiveMonitor()
+}
+
+func TestMCPApprovalQueueFIFO(t *testing.T) {
+	st := newTestAppState(t, nil)
+	sess1 := mcp.NewSession()
+	sess2 := mcp.NewSession()
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"agent-a","version":"1.0"}}}`
+	initReq2 := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"agent-b","version":"1.0"}}}`
+	_, _ = st.MCPServer().HandleLine(context.Background(), initReq, sess1)
+	_, _ = st.MCPServer().HandleLine(context.Background(), initReq2, sess2)
+
+	addReq1 := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_host","arguments":{"name":"fifo-1","address":"10.0.1.1","port":22,"username":"ops"}}}`
+	addReq2 := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_host","arguments":{"name":"fifo-2","address":"10.0.1.2","port":22,"username":"ops"}}}`
+
+	res1 := make(chan string, 1)
+	res2 := make(chan string, 1)
+	go func() {
+		out, _ := st.MCPServer().HandleLine(context.Background(), addReq1, sess1)
+		res1 <- out
+	}()
+
+	// Wait until first request is queued.
+	deadline := time.Now().Add(2 * time.Second)
+	var first *domain.MCPApprovalRequest
+	for time.Now().Before(deadline) {
+		if p := st.CurrentPendingApproval(); p != nil {
+			first = p
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if first == nil {
+		t.Fatal("first MCP request did not arrive")
+	}
+
+	// Enqueue second request while first is still pending: must NOT overwrite first!
+	go func() {
+		out, _ := st.MCPServer().HandleLine(context.Background(), addReq2, sess2)
+		res2 <- out
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if head := st.CurrentPendingApproval(); head == nil || head.ID != first.ID {
+		t.Fatalf("second concurrent request overwrote queue head: got %+v, want %s", head, first.ID)
+	}
+
+	// Approve first -> second must be promoted automatically.
+	if err := st.ResolveMCPApproval(domain.MCPApprovalDecision{
+		RequestID: first.ID,
+		Approved:  true,
+		Scope:     domain.ApprovalOnce,
+	}); err != nil {
+		t.Fatalf("Resolve first: %v", err)
+	}
+	if out := <-res1; !strings.Contains(out, "fifo-1") {
+		t.Fatalf("first response unexpected: %s", out)
+	}
+
+	var second *domain.MCPApprovalRequest
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := st.CurrentPendingApproval(); p != nil && p.ID != first.ID {
+			second = p
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if second == nil {
+		t.Fatal("second queued MCP request was dropped instead of promoted")
+	}
+	if err := st.ResolveMCPApproval(domain.MCPApprovalDecision{
+		RequestID: second.ID,
+		Approved:  true,
+		Scope:     domain.ApprovalOnce,
+	}); err != nil {
+		t.Fatalf("Resolve second: %v", err)
+	}
+	if out := <-res2; !strings.Contains(out, "fifo-2") {
+		t.Fatalf("second response unexpected: %s", out)
+	}
+}
+
+func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
+	sharedMem := backup.NewMemStore()
+	openFn := func(profile domain.BackupProfile, secret domain.BackupSecret) (backup.ObjectStore, error) {
+		return nonClosingStore{sharedMem}, nil
+	}
+
+	// Verify local flags persist across vault reopen (and do NOT sync across devices).
+	dirA := t.TempDir()
+	ksA := store.NewMemoryKeyStore()
+	vaultA1, err := store.OpenVault(dirA, ksA, store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault A1: %v", err)
+	}
+	stA1, err := NewAppState(Options{Vault: vaultA1, OpenStore: openFn})
+	if err != nil {
+		t.Fatalf("NewAppState A1: %v", err)
+	}
+	if err := stA1.SetMCPEnabled(false); err != nil {
+		t.Fatalf("SetMCPEnabled: %v", err)
+	}
+	if err := stA1.SetBiometricLockEnabled(true); err != nil {
+		t.Fatalf("SetBiometricLockEnabled: %v", err)
+	}
+	if err := stA1.SetLocale(i18n.LocaleZHCN); err != nil {
+		t.Fatalf("SetLocale: %v", err)
+	}
+	if err := stA1.UpdatePreferences(func(p *domain.Preferences) {
+		p.TerminalFontSize = 16
+		p.ShowHiddenFiles = true
+	}); err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+
+	prof := domain.BackupProfile{ID: uuid.New(), Name: "Shared", Scheme: "s3", Bucket: "b", Endpoint: "https://s3.example.com", Region: "auto", AccessKeyID: "ak"}
+	sec := domain.BackupSecret{ProfileID: prof.ID, SecretAccessKey: "sk"}
+	if err := stA1.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile: %v", err)
+	}
+	if err := stA1.SetSyncPassphrase("sync-pass-123456"); err != nil {
+		t.Fatalf("SetSyncPassphrase: %v", err)
+	}
+	if _, err := stA1.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync A1: %v", err)
+	}
+	_ = stA1.Close()
+
+	// Reopen Device A: local flags & active backup profile must persist.
+	vaultA2, err := store.OpenVault(dirA, ksA, store.WithDebounce(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault A2: %v", err)
+	}
+	stA2, err := NewAppState(Options{Vault: vaultA2, OpenStore: openFn})
+	if err != nil {
+		t.Fatalf("NewAppState A2: %v", err)
+	}
+	defer stA2.Close()
+	if stA2.MCPEnabled() {
+		t.Fatal("MCPEnabled=false did not persist across restart")
+	}
+	if !stA2.BiometricLockEnabled() {
+		t.Fatal("BiometricLockEnabled=true did not persist across restart")
+	}
+	activeID := stA2.SyncStatus.Peek().ActiveProfileID
+	if activeID == nil || *activeID != prof.ID {
+		t.Fatalf("ActiveProfileID = %v, want %s", activeID, prof.ID)
+	}
+
+	// Device B syncs: receives synced Preferences (zh-CN, fontSize 16, showHidden), NOT device-local biometric flag.
+	devB := newTestAppState(t, openFn)
+	if err := devB.SaveBackupProfile(prof, sec); err != nil {
+		t.Fatalf("SaveBackupProfile B: %v", err)
+	}
+	if err := devB.SetSyncPassphrase("sync-pass-123456"); err != nil {
+		t.Fatalf("SetSyncPassphrase B: %v", err)
+	}
+	if _, err := devB.TriggerSync(context.Background()); err != nil {
+		t.Fatalf("TriggerSync B: %v", err)
+	}
+	gotPrefs := devB.Preferences.Peek()
+	if gotPrefs.Locale != "zh-CN" || devB.Locale.Peek() != i18n.LocaleZHCN {
+		t.Fatalf("synced locale not applied on Device B: prefs=%q signal=%q", gotPrefs.Locale, devB.Locale.Peek())
+	}
+	if gotPrefs.TerminalFontSize != 16 || !gotPrefs.ShowHiddenFiles {
+		t.Fatalf("synced preferences not applied on Device B: %+v", gotPrefs)
+	}
+	if devB.BiometricLockEnabled() {
+		t.Fatal("device-local BiometricLock must not leak across devices via sync")
 	}
 }

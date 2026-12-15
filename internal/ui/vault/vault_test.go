@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -479,5 +480,61 @@ func TestVaultLegacyPageBackwardCompat(t *testing.T) {
 		t.Fatalf("expected Port Forwards tab content, got: %v", tt.Texts())
 	}
 
+	assertHealthy(t, tt)
+}
+
+func TestKeygenEncryptsWithPassphraseAndRejectsInvalidPEM(t *testing.T) {
+	app := newTestApp(t, nil)
+	rawPEM, rawPub, err := app.GenerateEd25519Key("initial@test")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	privPEM, err := encryptPEMWithPassphrase(rawPEM, "alice@prod", "my-passphrase-123")
+	if err != nil {
+		t.Fatalf("encryptPEMWithPassphrase: %v", err)
+	}
+	pubAuth := formatPublicKeyWithComment(rawPub, "alice@prod")
+	if !strings.Contains(pubAuth, "alice@prod") {
+		t.Fatalf("public key did not honor comment: %q", pubAuth)
+	}
+	// Parsing without passphrase MUST fail with PassphraseMissingError.
+	if _, err := gossh.ParsePrivateKey([]byte(privPEM)); err == nil {
+		t.Fatal("expected ParsePrivateKey without passphrase to fail on encrypted PEM")
+	} else {
+		var missing *gossh.PassphraseMissingError
+		if !errors.As(err, &missing) {
+			t.Fatalf("expected PassphraseMissingError, got %T: %v", err, err)
+		}
+	}
+	// Parsing with the configured passphrase MUST succeed.
+	if _, err := gossh.ParsePrivateKeyWithPassphrase([]byte(privPEM), []byte("my-passphrase-123")); err != nil {
+		t.Fatalf("ParsePrivateKeyWithPassphrase failed: %v", err)
+	}
+
+	// Verify Identity Editor rejects invalid PEM material before saving.
+	tt := ui.NewTester(mountPage(app, IdentitiesPage), 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	if err := tt.Click("New Key"); err != nil {
+		t.Fatalf("Click(New Key): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Focus("Sheet Identity Name"); err != nil {
+		t.Fatalf("Focus(Sheet Identity Name): %v", err)
+	}
+	tt.Type("Broken Key")
+	if err := tt.Focus("Private Key"); err != nil {
+		t.Fatalf("Focus(Private Key): %v", err)
+	}
+	tt.Type("not-a-valid-pem-key")
+	tt.Frame()
+	if err := tt.Click("Save"); err != nil {
+		t.Fatalf("Click(Save invalid PEM): %v", err)
+	}
+	tt.Frame()
+	if len(app.Identities.Peek()) != 0 {
+		t.Fatalf("invalid PEM must not be saved, got %d identities", len(app.Identities.Peek()))
+	}
 	assertHealthy(t, tt)
 }

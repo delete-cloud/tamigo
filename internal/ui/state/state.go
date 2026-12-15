@@ -68,11 +68,15 @@ type AppState struct {
 	OpenMonitorIDs         *ui.Signal[[]uuid.UUID]
 	EditorTarget           *ui.Signal[*EditorRequest]
 	MetricsByMachine       *ui.Signal[map[uuid.UUID]*domain.ServerStatusInfo]
-	PendingApproval   *ui.Signal[*domain.MCPApprovalRequest]
-	Toast             *ui.Signal[*ToastMessage]
-	Locked            *ui.Signal[bool]
-	TerminalRequests  *ui.Signal[[]TerminalRequest]
-	SFTPRequests      *ui.Signal[[]SFTPRequest]
+	MonitorPolling         *ui.Signal[map[uuid.UUID]bool]
+	PendingApproval        *ui.Signal[*domain.MCPApprovalRequest]
+	MCPRunning             *ui.Signal[bool]
+	MCPApprovalsSig        *ui.Signal[[]domain.MCPApproval]
+	BiometricLock          *ui.Signal[bool]
+	Toast                  *ui.Signal[*ToastMessage]
+	Locked                 *ui.Signal[bool]
+	TerminalRequests       *ui.Signal[[]TerminalRequest]
+	SFTPRequests           *ui.Signal[[]SFTPRequest]
 
 	vault       *store.VaultStore
 	catalog     *i18n.Catalog
@@ -94,18 +98,30 @@ type AppState struct {
 	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
 
 	syncMu          sync.Mutex
+	syncRunMu       sync.Mutex
 	activeProfileID *uuid.UUID
 	syncEngines     map[uuid.UUID]*syncengine.Engine
 
-	collectorsMu sync.Mutex
-	collectors   map[uuid.UUID]*monitor.Collector
-	metricsCache map[uuid.UUID]*domain.ServerStatusInfo
+	reqMu           sync.Mutex
+	pendingTermReqs []TerminalRequest
+	pendingSFTPReqs []SFTPRequest
+
+	collectorsMu  sync.Mutex
+	collectors    map[uuid.UUID]*monitor.Collector
+	metricsCache  map[uuid.UUID]*domain.ServerStatusInfo
+	pollingActive map[uuid.UUID]bool
+
+	monitorMu      sync.Mutex
+	monitorStarted bool
+	monitorCancel  context.CancelFunc
+	monitorWG      sync.WaitGroup
 
 	mcpMu        sync.Mutex
 	mcpTransport *mcp.Transport
 	mcpLastErr   string
 	pendingMu    sync.Mutex
 	pendingWait  map[uuid.UUID]chan domain.MCPApprovalDecision
+	pendingQueue []pendingApprovalItem
 
 	seq atomic.Uint64
 }
@@ -172,25 +188,30 @@ func NewAppState(opts Options) (*AppState, error) {
 		OpenMonitorIDs:         ui.NewSignalFunc([]uuid.UUID{}, nil),
 		EditorTarget:           ui.NewSignalFunc[*EditorRequest](nil, nil),
 		MetricsByMachine:       ui.NewSignalFunc(map[uuid.UUID]*domain.ServerStatusInfo{}, nil),
-		PendingApproval:   ui.NewSignal[*domain.MCPApprovalRequest](nil),
-		Toast:             ui.NewSignal[*ToastMessage](nil),
-		Locked:            ui.NewSignal(false),
-		TerminalRequests:  ui.NewSignalFunc([]TerminalRequest{}, nil),
-		SFTPRequests:      ui.NewSignalFunc([]SFTPRequest{}, nil),
+		MonitorPolling:         ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
+		PendingApproval:        ui.NewSignal[*domain.MCPApprovalRequest](nil),
+		MCPRunning:             ui.NewSignal(false),
+		MCPApprovalsSig:        ui.NewSignalFunc([]domain.MCPApproval{}, nil),
+		BiometricLock:          ui.NewSignal(loadLocalBoolPref(opts.Vault, localPrefBiometricLock, false)),
+		Toast:                  ui.NewSignal[*ToastMessage](nil),
+		Locked:                 ui.NewSignal(false),
+		TerminalRequests:       ui.NewSignalFunc([]TerminalRequest{}, nil),
+		SFTPRequests:           ui.NewSignalFunc([]SFTPRequest{}, nil),
 
-		vault:        opts.Vault,
-		catalog:      cat,
-		codec:        crypto.NewSyncCodec(),
-		openStore:    openStore,
-		dialFn:       dialFn,
-		postFn:       postFn,
-		serverVer:    serverVer,
-		deviceName:   deviceName,
-		approvalTO:   approvalTO,
-		syncEngines:  make(map[uuid.UUID]*syncengine.Engine),
-		collectors:   make(map[uuid.UUID]*monitor.Collector),
-		metricsCache: make(map[uuid.UUID]*domain.ServerStatusInfo),
-		pendingWait:  make(map[uuid.UUID]chan domain.MCPApprovalDecision),
+		vault:         opts.Vault,
+		catalog:       cat,
+		codec:         crypto.NewSyncCodec(),
+		openStore:     openStore,
+		dialFn:        dialFn,
+		postFn:        postFn,
+		serverVer:     serverVer,
+		deviceName:    deviceName,
+		approvalTO:    approvalTO,
+		syncEngines:   make(map[uuid.UUID]*syncengine.Engine),
+		collectors:    make(map[uuid.UUID]*monitor.Collector),
+		metricsCache:  make(map[uuid.UUID]*domain.ServerStatusInfo),
+		pollingActive: make(map[uuid.UUID]bool),
+		pendingWait:   make(map[uuid.UUID]chan domain.MCPApprovalDecision),
 	}
 	if opts.PostFn == nil {
 		st.postFn = func(fn func()) {
@@ -200,7 +221,13 @@ func NewAppState(opts Options) (*AppState, error) {
 		}
 	}
 
-	tofu, err := tssh.NewTOFUChecker(&vaultKnownHostStore{vault: opts.Vault, onMutate: st.refreshKnownHosts}, true)
+	tofu, err := tssh.NewTOFUChecker(&vaultKnownHostStore{
+		vault: opts.Vault,
+		onMutate: func() {
+			st.refreshKnownHosts()
+			st.scheduleAutoSyncIfEnabled()
+		},
+	}, true)
 	if err != nil {
 		return nil, fmt.Errorf("state: init TOFU checker: %w", err)
 	}
@@ -251,13 +278,22 @@ func NewAppState(opts Options) (*AppState, error) {
 
 	// Initial hydrate from vault.
 	st.reloadAllSignals()
+	st.refreshMCPApprovals()
 	profiles := opts.Vault.BackupProfiles()
 	if len(profiles) > 0 {
-		id := profiles[0].ID
-		st.activeProfileID = &id
+		selectedID := profiles[0].ID
+		if savedID := loadLocalUUIDPref(opts.Vault, localPrefActiveBackupProfileID); savedID != nil {
+			for _, p := range profiles {
+				if p.ID == *savedID {
+					selectedID = p.ID
+					break
+				}
+			}
+		}
+		st.activeProfileID = &selectedID
 		st.SyncStatus.Set(SyncStatusInfo{
 			Status:          domain.BackupStatusIdle,
-			ActiveProfileID: &id,
+			ActiveProfileID: &selectedID,
 		})
 	}
 	return st, nil
@@ -286,9 +322,10 @@ func (s *AppState) post(fn func()) {
 	p(fn)
 }
 
-// Close shuts down MCP transport, sync scheduler, tunnels, transfer queue, and flushes the vault.
+// Close shuts down live monitor, MCP transport, sync scheduler, tunnels, transfer queue, and flushes the vault.
 func (s *AppState) Close() error {
 	var errs []error
+	s.StopLiveMonitor()
 	if err := s.StopMCPServer(); err != nil {
 		errs = append(errs, err)
 	}
@@ -335,6 +372,44 @@ func (s *AppState) SelectMachine(id *uuid.UUID) {
 // SetLocked controls the biometrics/passcode lock overlay state.
 func (s *AppState) SetLocked(locked bool) {
 	s.post(func() { s.Locked.Set(locked) })
+}
+
+// BiometricLockEnabled reports whether biometric app lock is persisted as enabled.
+func (s *AppState) BiometricLockEnabled() bool {
+	return loadLocalBoolPref(s.vault, localPrefBiometricLock, false)
+}
+
+// SetBiometricLockEnabled persists the device-local biometric app lock setting.
+func (s *AppState) SetBiometricLockEnabled(enabled bool) error {
+	if err := saveLocalBoolPref(s.vault, localPrefBiometricLock, enabled); err != nil {
+		return err
+	}
+	s.post(func() { s.BiometricLock.Set(enabled) })
+	return nil
+}
+
+// MCPEnabled reports whether desktop auto-start for the local MCP server is enabled.
+// Defaults to true until the user explicitly stops the server in Settings.
+func (s *AppState) MCPEnabled() bool {
+	return loadLocalBoolPref(s.vault, localPrefMCPEnabled, true)
+}
+
+// SetMCPEnabled persists whether the local MCP server should auto-start on desktop launch.
+func (s *AppState) SetMCPEnabled(enabled bool) error {
+	return saveLocalBoolPref(s.vault, localPrefMCPEnabled, enabled)
+}
+
+// TrustHostKey records an explicitly approved TOFU host key line, updates the
+// KnownHosts signal, and schedules auto-sync when enabled.
+func (s *AppState) TrustHostKey(host string, port int, hostKeyLine string) error {
+	name := domain.KnownHostName(host, port)
+	entry := domain.NewKnownHost(name, hostKeyLine)
+	if err := s.vault.UpsertKnownHost(entry); err != nil {
+		return err
+	}
+	s.refreshKnownHosts()
+	s.scheduleAutoSyncIfEnabled()
+	return nil
 }
 
 // ShowToast emits a transient toast notification.
@@ -487,7 +562,25 @@ func (s *AppState) DialMachine(ctx context.Context, machineID uuid.UUID) (*tssh.
 	if err != nil {
 		return nil, err
 	}
+	s.recordSuccessfulConnection(m.ID, client)
 	return client, nil
+}
+
+func (s *AppState) recordSuccessfulConnection(machineID uuid.UUID, client *tssh.Client) {
+	m, err := s.vault.Machine(machineID)
+	if err != nil {
+		return
+	}
+	m.LastConnection = time.Now().UTC()
+	if client != nil && client.RawClient() != nil {
+		if banner := strings.TrimSpace(client.ServerVersion()); banner != "" {
+			m.LastBanner = banner
+		}
+	}
+	if err := s.vault.UpsertMachine(m); err == nil {
+		machines := s.vault.Machines()
+		s.post(func() { s.Machines.Set(machines) })
+	}
 }
 
 // OpenSFTPClient opens an SFTP session for machineID.
@@ -506,6 +599,9 @@ func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sf
 
 // RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.
 func (s *AppState) RefreshMetrics(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
+	s.setMachinePolling(machineID, true)
+	defer s.setMachinePolling(machineID, false)
+
 	client, err := s.DialMachine(ctx, machineID)
 	if err != nil {
 		return nil, err
@@ -755,21 +851,29 @@ func (s *AppState) ForgetKnownHostByID(id uuid.UUID) error {
 
 // OpenTerminalForMachine queues a terminal launch request and switches to RouteTerminal.
 func (s *AppState) OpenTerminalForMachine(machineID uuid.UUID) {
-	s.OpenTerminalWithSnippet(machineID, "")
+	s.enqueueTerminalRequest(machineID, "", false)
 }
 
 // OpenTerminalWithSnippet queues a terminal launch request (optionally running code) and navigates to RouteTerminal.
 func (s *AppState) OpenTerminalWithSnippet(machineID uuid.UUID, snippetCode string) {
+	s.enqueueTerminalRequest(machineID, snippetCode, false)
+}
+
+func (s *AppState) enqueueTerminalRequest(machineID uuid.UUID, snippetCode string, reuseExisting bool) {
 	req := TerminalRequest{
-		ID:          s.seq.Add(1),
-		MachineID:   machineID,
-		SnippetCode: snippetCode,
-		RequestedAt: time.Now().UTC(),
+		ID:            s.seq.Add(1),
+		MachineID:     machineID,
+		SnippetCode:   snippetCode,
+		ReuseExisting: reuseExisting,
+		RequestedAt:   time.Now().UTC(),
 	}
+	s.reqMu.Lock()
+	s.pendingTermReqs = append(s.pendingTermReqs, req)
+	snap := append([]TerminalRequest(nil), s.pendingTermReqs...)
+	s.reqMu.Unlock()
+
 	s.post(func() {
-		cur := append([]TerminalRequest(nil), s.TerminalRequests.Peek()...)
-		cur = append(cur, req)
-		s.TerminalRequests.Set(cur)
+		s.TerminalRequests.Set(snap)
 		id := machineID
 		s.ActiveSessionMachineID.Set(&id)
 		s.ActiveRoute.Set(RouteTerminal)
@@ -778,32 +882,49 @@ func (s *AppState) OpenTerminalWithSnippet(machineID uuid.UUID, snippetCode stri
 
 // ConsumeTerminalRequests atomically pops and returns pending terminal launch requests.
 func (s *AppState) ConsumeTerminalRequests() []TerminalRequest {
-	cur := s.TerminalRequests.Peek()
-	if len(cur) == 0 {
+	s.reqMu.Lock()
+	if len(s.pendingTermReqs) == 0 {
+		s.reqMu.Unlock()
 		return nil
 	}
-	out := append([]TerminalRequest(nil), cur...)
-	s.post(func() { s.TerminalRequests.Set([]TerminalRequest{}) })
+	out := append([]TerminalRequest(nil), s.pendingTermReqs...)
+	s.pendingTermReqs = nil
+	s.reqMu.Unlock()
+
+	s.post(func() {
+		s.reqMu.Lock()
+		snap := append([]TerminalRequest(nil), s.pendingTermReqs...)
+		s.reqMu.Unlock()
+		s.TerminalRequests.Set(snap)
+	})
 	return out
 }
 
 // OpenSFTPForMachine queues an SFTP pane launch request and navigates to RouteFiles.
 func (s *AppState) OpenSFTPForMachine(machineID uuid.UUID) {
-	s.OpenSFTPAtPath(machineID, "")
+	s.enqueueSFTPRequest(machineID, "", false)
 }
 
 // OpenSFTPAtPath queues an SFTP pane launch request at initialPath and navigates to RouteFiles.
 func (s *AppState) OpenSFTPAtPath(machineID uuid.UUID, initialPath string) {
+	s.enqueueSFTPRequest(machineID, initialPath, false)
+}
+
+func (s *AppState) enqueueSFTPRequest(machineID uuid.UUID, initialPath string, reuseExisting bool) {
 	req := SFTPRequest{
-		ID:          s.seq.Add(1),
-		MachineID:   machineID,
-		InitialPath: initialPath,
-		RequestedAt: time.Now().UTC(),
+		ID:            s.seq.Add(1),
+		MachineID:     machineID,
+		InitialPath:   initialPath,
+		ReuseExisting: reuseExisting,
+		RequestedAt:   time.Now().UTC(),
 	}
+	s.reqMu.Lock()
+	s.pendingSFTPReqs = append(s.pendingSFTPReqs, req)
+	snap := append([]SFTPRequest(nil), s.pendingSFTPReqs...)
+	s.reqMu.Unlock()
+
 	s.post(func() {
-		cur := append([]SFTPRequest(nil), s.SFTPRequests.Peek()...)
-		cur = append(cur, req)
-		s.SFTPRequests.Set(cur)
+		s.SFTPRequests.Set(snap)
 		id := machineID
 		s.ActiveSessionMachineID.Set(&id)
 		s.ActiveRoute.Set(RouteFiles)
@@ -812,12 +933,21 @@ func (s *AppState) OpenSFTPAtPath(machineID uuid.UUID, initialPath string) {
 
 // ConsumeSFTPRequests atomically pops and returns pending SFTP launch requests.
 func (s *AppState) ConsumeSFTPRequests() []SFTPRequest {
-	cur := s.SFTPRequests.Peek()
-	if len(cur) == 0 {
+	s.reqMu.Lock()
+	if len(s.pendingSFTPReqs) == 0 {
+		s.reqMu.Unlock()
 		return nil
 	}
-	out := append([]SFTPRequest(nil), cur...)
-	s.post(func() { s.SFTPRequests.Set([]SFTPRequest{}) })
+	out := append([]SFTPRequest(nil), s.pendingSFTPReqs...)
+	s.pendingSFTPReqs = nil
+	s.reqMu.Unlock()
+
+	s.post(func() {
+		s.reqMu.Lock()
+		snap := append([]SFTPRequest(nil), s.pendingSFTPReqs...)
+		s.reqMu.Unlock()
+		s.SFTPRequests.Set(snap)
+	})
 	return out
 }
 
@@ -873,13 +1003,14 @@ func (s *AppState) SetActiveSessionMachine(machineID *uuid.UUID) {
 	s.post(func() { s.ActiveSessionMachineID.Set(cp) })
 }
 
-// SwitchServerTool switches between Terminal, Files, and Monitor for machineID.
+// SwitchServerTool switches between Terminal, Files, and Monitor for machineID,
+// reusing an existing session tab/pane for that machine when already open.
 func (s *AppState) SwitchServerTool(machineID uuid.UUID, tool ServerTool) {
 	switch tool {
 	case ToolTerminal:
-		s.OpenTerminalForMachine(machineID)
+		s.enqueueTerminalRequest(machineID, "", true)
 	case ToolFiles:
-		s.OpenSFTPForMachine(machineID)
+		s.enqueueSFTPRequest(machineID, "", true)
 	case ToolMonitor:
 		s.OpenMonitorForMachine(machineID)
 	}
@@ -902,14 +1033,19 @@ func (s *AppState) CloseServerEditor() {
 
 // --- Preferences & i18n ---
 
-// UpdatePreferences mutates a copy of Preferences, validates and persists it, and updates the signal.
+// UpdatePreferences mutates a copy of Preferences, validates and persists it,
+// mirrors synced preference keys to PreferenceItems, and updates the signal.
 func (s *AppState) UpdatePreferences(fn func(*domain.Preferences)) error {
 	if fn == nil {
 		return errors.New("state: UpdatePreferences callback must not be nil")
 	}
-	prefs := s.vault.Preferences()
+	prev := s.vault.Preferences()
+	prefs := prev
 	fn(&prefs)
 	if err := s.vault.SetPreferences(prefs); err != nil {
+		return err
+	}
+	if err := persistSyncedPreferenceItems(s.vault, prefs); err != nil {
 		return err
 	}
 	if loc, err := i18n.ParseLocale(prefs.Locale); err == nil {
@@ -918,6 +1054,9 @@ func (s *AppState) UpdatePreferences(fn func(*domain.Preferences)) error {
 		}
 	}
 	s.post(func() { s.Preferences.Set(prefs) })
+	if prev.LiveMonitorEnabled != prefs.LiveMonitorEnabled || prev.MonitorIntervalSeconds != prefs.MonitorIntervalSeconds {
+		s.ReconfigureLiveMonitor()
+	}
 	s.scheduleAutoSyncIfEnabled()
 	return nil
 }
@@ -932,10 +1071,14 @@ func (s *AppState) SetLocale(loc i18n.Locale) error {
 	if err := s.vault.SetPreferences(prefs); err != nil {
 		return err
 	}
+	if err := persistSyncedPreferenceItems(s.vault, prefs); err != nil {
+		return err
+	}
 	s.post(func() {
 		s.Locale.Set(loc)
 		s.Preferences.Set(prefs)
 	})
+	s.scheduleAutoSyncIfEnabled()
 	return nil
 }
 
@@ -952,6 +1095,31 @@ func (s *AppState) T(key i18n.Key) string {
 // Tf formats a localized string template using the reactive Locale signal.
 func (s *AppState) Tf(key i18n.Key, args ...any) string {
 	return fmt.Sprintf(s.T(key), args...)
+}
+
+// TLoc resolves a localized string for an explicit locale (safe inside DynamicOn(Locale.Get) builders).
+func (s *AppState) TLoc(loc i18n.Locale, key i18n.Key) string {
+	val, err := s.catalog.Lookup(loc, key)
+	if err != nil {
+		panic(err.Error())
+	}
+	return val
+}
+
+// TfLoc formats a localized string template for an explicit locale.
+func (s *AppState) TfLoc(loc i18n.Locale, key i18n.Key, args ...any) string {
+	return fmt.Sprintf(s.TLoc(loc, key), args...)
+}
+
+// TPeek resolves a localized string without subscribing to the Locale signal
+// (use inside event handlers, context menus, and background callbacks).
+func (s *AppState) TPeek(key i18n.Key) string {
+	return s.TLoc(s.Locale.Peek(), key)
+}
+
+// TfPeek formats a localized string template without subscribing to Locale.
+func (s *AppState) TfPeek(key i18n.Key, args ...any) string {
+	return fmt.Sprintf(s.TPeek(key), args...)
 }
 
 // vaultKnownHostStore adapts store.VaultStore to ssh.KnownHostStore.
