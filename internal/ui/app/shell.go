@@ -36,6 +36,36 @@ type Pages struct {
 // LockAuthFunc authenticates an unlock attempt (defaults to AuthenticateLock).
 type LockAuthFunc func(ctx context.Context, reason string) error
 
+// LockAvailableFunc reports whether native biometric authentication is available at runtime.
+type LockAvailableFunc func(ctx context.Context) bool
+
+// ApplyBiometricLockIfAvailable engages the lock overlay on startup/resume ONLY when
+// biometric lock is enabled AND native biometrics are currently available on the device.
+// If BiometricLock was persisted as enabled but biometrics are no longer available
+// (e.g. Android API 26/27 or user removed screen lock), it safely disables BiometricLock
+// and shows a clear recovery notice instead of permanently locking out the user.
+func ApplyBiometricLockIfAvailable(ctx context.Context, st *state.AppState) bool {
+	return ApplyBiometricLockWithCheck(ctx, st, BuildLockSupport(), BiometricsAvailable)
+}
+
+// ApplyBiometricLockWithCheck is the testable core of ApplyBiometricLockIfAvailable.
+func ApplyBiometricLockWithCheck(ctx context.Context, st *state.AppState, buildSupported bool, availFn LockAvailableFunc) bool {
+	if st == nil || !st.BiometricLockEnabled() {
+		return false
+	}
+	if !buildSupported {
+		return false
+	}
+	if availFn == nil || !availFn(ctx) {
+		_ = st.SetBiometricLockEnabled(false)
+		st.SetLocked(false)
+		st.ShowToast(st.TPeek(i18n.KeyShellLockRecoveryNotice), theme.ToneWarn)
+		return false
+	}
+	st.SetLocked(true)
+	return true
+}
+
 type sidebarItemSpec struct {
 	route state.Route
 	icon  theme.IconName
@@ -1288,6 +1318,12 @@ func renderMCPApprovalModal(app *state.AppState) {
 }
 
 func renderLockOverlay(app *state.AppState, open *ui.Signal[bool], authFn LockAuthFunc, lockErr *ui.Signal[string], unlocking *ui.Signal[bool]) {
+	unsupportedErr := ui.NewSignal(false)
+	ui.Watch(app.Locked.Get, func(locked, _ bool) {
+		if !locked {
+			unsupportedErr.Set(false)
+		}
+	})
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		backdrop.Style(
 			s.Background(theme.CWindow),
@@ -1311,6 +1347,19 @@ func renderLockOverlay(app *state.AppState, open *ui.Signal[bool], authFn LockAu
 					theme.Tag(lockErr.Get, theme.IconTriangleAlert, theme.TagDanger)
 				})
 
+				ui.Show(unsupportedErr.Get, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						ui.Text(func() string { return app.T(i18n.KeyShellLockRecoveryNotice) }).
+							Style(theme.FHelp, s.TextAlign(s.Center))
+						theme.Button(func() string { return app.T(i18n.KeyShellLockDisableContinue) }, theme.ButtonSecondary, func() {
+							_ = app.SetBiometricLockEnabled(false)
+							lockErr.Set("")
+							unsupportedErr.Set(false)
+							app.SetLocked(false)
+						})
+					})
+				})
+
 				theme.ButtonWith(func() string {
 					if unlocking.Get() {
 						return app.T(i18n.KeyShellLockUnlocking)
@@ -1331,13 +1380,16 @@ func renderLockOverlay(app *state.AppState, open *ui.Signal[bool], authFn LockAu
 							unlocking.Set(false)
 							if err != nil {
 								if errors.Is(err, errors.ErrUnsupported) {
+									unsupportedErr.Set(true)
 									lockErr.Set(app.TPeek(i18n.KeyShellLockUnsupported))
 								} else {
+									unsupportedErr.Set(false)
 									lockErr.Set(app.TfPeek(i18n.KeyShellLockFailed, err.Error()))
 								}
 								return
 							}
 							lockErr.Set("")
+							unsupportedErr.Set(false)
 							app.SetLocked(false)
 						})
 					}()

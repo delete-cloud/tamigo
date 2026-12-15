@@ -18,9 +18,10 @@ import (
 const groupAll = "All"
 
 type importCandidate struct {
-	Machine  domain.Machine
-	Selected *ui.Signal[bool]
-	Exists   bool
+	Machine       domain.Machine
+	Selected      *ui.Signal[bool]
+	Exists        bool
+	EncryptedKeys []string
 }
 
 type controller struct {

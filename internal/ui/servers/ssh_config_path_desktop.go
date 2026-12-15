@@ -29,8 +29,12 @@ func expandHomePath(p string) (string, error) {
 	return p, nil
 }
 
+func defaultLocalSSHConfigPath() (string, error) {
+	return expandHomePath("~/.ssh/config")
+}
+
 func readLocalSSHConfig() (string, error) {
-	path, err := expandHomePath("~/.ssh/config")
+	path, err := defaultLocalSSHConfigPath()
 	if err != nil {
 		return "", err
 	}

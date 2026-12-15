@@ -84,6 +84,7 @@ type AppState struct {
 	openStore   OpenStoreFunc
 	dialFn      DialFunc
 	tofu        *tssh.TOFUChecker
+	bgTOFU      *tssh.TOFUChecker
 	tunnels     *tunnel.Manager
 	transfers   *sftp.TransferQueue
 	scheduler   *syncengine.Scheduler
@@ -99,6 +100,7 @@ type AppState struct {
 
 	syncMu          sync.Mutex
 	syncRunMu       sync.Mutex
+	backupCredMu    sync.Mutex
 	activeProfileID *uuid.UUID
 	syncEngines     map[uuid.UUID]*syncengine.Engine
 
@@ -221,17 +223,23 @@ func NewAppState(opts Options) (*AppState, error) {
 		}
 	}
 
-	tofu, err := tssh.NewTOFUChecker(&vaultKnownHostStore{
+	khStore := &vaultKnownHostStore{
 		vault: opts.Vault,
 		onMutate: func() {
 			st.refreshKnownHosts()
 			st.scheduleAutoSyncIfEnabled()
 		},
-	}, true)
+	}
+	tofu, err := tssh.NewTOFUChecker(khStore, true)
 	if err != nil {
 		return nil, fmt.Errorf("state: init TOFU checker: %w", err)
 	}
+	bgTOFU, err := tssh.NewTOFUChecker(khStore, false)
+	if err != nil {
+		return nil, fmt.Errorf("state: init background TOFU checker: %w", err)
+	}
 	st.tofu = tofu
+	st.bgTOFU = bgTOFU
 
 	tunMgr, err := tunnel.NewManager(st.DialMachine)
 	if err != nil {
@@ -544,9 +552,25 @@ func (s *AppState) MachineByID(id uuid.UUID) (domain.Machine, bool) {
 // DialMachine establishes a live SSH connection for machineID using its saved
 // Identity (if any) and Tamio's strict TOFU host-key checker.
 func (s *AppState) DialMachine(ctx context.Context, machineID uuid.UUID) (*tssh.Client, error) {
+	return s.dialMachine(ctx, machineID, s.tofu, true)
+}
+
+// DialMachineBackground establishes an SSH connection exclusively for automatic
+// background monitoring. Unlike DialMachine:
+//  1. It uses trustOnFirstUse=false so unknown host keys are NEVER silently saved.
+//  2. It refuses machines with a non-empty ProxyCommand so imported/synced proxy
+//     commands NEVER execute local shells without explicit user action.
+func (s *AppState) DialMachineBackground(ctx context.Context, machineID uuid.UUID) (*tssh.Client, error) {
+	return s.dialMachine(ctx, machineID, s.bgTOFU, false)
+}
+
+func (s *AppState) dialMachine(ctx context.Context, machineID uuid.UUID, checker tssh.HostKeyChecker, allowProxyCommand bool) (*tssh.Client, error) {
 	m, err := s.vault.Machine(machineID)
 	if err != nil {
 		return nil, err
+	}
+	if !allowProxyCommand && strings.TrimSpace(m.ProxyCommand()) != "" {
+		return nil, ErrBackgroundProxyCommandRefused
 	}
 	var ident *domain.Identity
 	if !m.SignsInWithoutCredentials() {
@@ -567,7 +591,7 @@ func (s *AppState) DialMachine(ctx context.Context, machineID uuid.UUID) (*tssh.
 	client, err := s.dialFn(ctx, tssh.DialOptions{
 		Machine:        m,
 		Identity:       ident,
-		HostKeyChecker: s.tofu,
+		HostKeyChecker: checker,
 		Timeout:        timeout,
 	})
 	if err != nil {
@@ -578,20 +602,31 @@ func (s *AppState) DialMachine(ctx context.Context, machineID uuid.UUID) (*tssh.
 }
 
 func (s *AppState) recordSuccessfulConnection(machineID uuid.UUID, client *tssh.Client) {
-	m, err := s.vault.Machine(machineID)
-	if err != nil {
-		return
-	}
-	m.LastConnection = time.Now().UTC()
+	when := time.Now().UTC()
+	banner := ""
 	if client != nil && client.RawClient() != nil {
-		if banner := strings.TrimSpace(client.ServerVersion()); banner != "" {
-			m.LastBanner = banner
-		}
+		banner = strings.TrimSpace(client.ServerVersion())
 	}
-	if err := s.vault.UpsertMachine(m); err == nil {
+	if err := s.recordMachineConnectionInVault(machineID, when, banner); err == nil {
 		machines := s.vault.Machines()
 		s.post(func() { s.Machines.Set(machines) })
 	}
+}
+
+// recordMachineConnectionInVault persists connection telemetry for machineID.
+// TODO(fix2-integrator): swap body to s.vault.RecordMachineConnection(machineID, when, banner)
+// once fix2/sync-store lands so telemetry updates atomically without bumping SyncGeneration
+// or resurrecting deleted machines.
+func (s *AppState) recordMachineConnectionInVault(machineID uuid.UUID, when time.Time, banner string) error {
+	m, err := s.vault.Machine(machineID)
+	if err != nil {
+		return err
+	}
+	m.LastConnection = when
+	if banner != "" {
+		m.LastBanner = banner
+	}
+	return s.vault.UpsertMachine(m)
 }
 
 // OpenSFTPClient opens an owned SFTP session for machineID whose Close() also
@@ -606,10 +641,23 @@ func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sf
 
 // RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.
 func (s *AppState) RefreshMetrics(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
+	return s.refreshMetricsWithDial(ctx, machineID, scope, s.DialMachine)
+}
+
+func (s *AppState) refreshMetricsBackground(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
+	return s.refreshMetricsWithDial(ctx, machineID, scope, s.DialMachineBackground)
+}
+
+func (s *AppState) refreshMetricsWithDial(
+	ctx context.Context,
+	machineID uuid.UUID,
+	scope domain.MonitorScope,
+	dial func(context.Context, uuid.UUID) (*tssh.Client, error),
+) (*domain.ServerStatusInfo, error) {
 	s.setMachinePolling(machineID, true)
 	defer s.setMachinePolling(machineID, false)
 
-	client, err := s.DialMachine(ctx, machineID)
+	client, err := dial(ctx, machineID)
 	if err != nil {
 		return nil, err
 	}

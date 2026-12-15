@@ -512,3 +512,107 @@ func TestSSHImportLinksAuthAndEditorDoesNotLeakOrphanedIdentityOnInvalidSave(t *
 	}
 	assertHealthy(t, tt)
 }
+
+func TestSSHImportExpandsIncludeIteratesCandidateKeysRejectsGarbageAndNotesEncrypted(t *testing.T) {
+	app := newTestApp(t)
+	tmp := t.TempDir()
+
+	// Create 3 key files: garbage, passphrase-encrypted, and valid unencrypted.
+	garbageKey := filepath.Join(tmp, "id_garbage")
+	if err := os.WriteFile(garbageKey, []byte("THIS IS NOT A PEM KEY AT ALL"), 0o600); err != nil {
+		t.Fatalf("write garbageKey: %v", err)
+	}
+	encPEM, _, err := app.GenerateEd25519KeyWithPassphrase("enc@test", "secret-passphrase")
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyWithPassphrase: %v", err)
+	}
+	encKey := filepath.Join(tmp, "id_encrypted")
+	if err := os.WriteFile(encKey, []byte(encPEM), 0o600); err != nil {
+		t.Fatalf("write encKey: %v", err)
+	}
+	plainPEM, _, err := app.GenerateEd25519Key("plain@test")
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	plainKey := filepath.Join(tmp, "id_plain")
+	if err := os.WriteFile(plainKey, []byte(plainPEM), 0o600); err != nil {
+		t.Fatalf("write plainKey: %v", err)
+	}
+
+	// Build ~/.ssh/config with an Include directive pointing to conf.d/*.conf.
+	confDir := filepath.Join(tmp, "conf.d")
+	if err := os.MkdirAll(confDir, 0o700); err != nil {
+		t.Fatalf("mkdir conf.d: %v", err)
+	}
+	includedCfg := "" +
+		"Host inc-fallback\n" +
+		"  HostName 198.51.100.51\n" +
+		"  User ops\n" +
+		"  IdentityFile " + filepath.Join(tmp, "does_not_exist") + "\n" +
+		"  IdentityFile " + garbageKey + "\n" +
+		"  IdentityFile " + plainKey + "\n" +
+		"\n" +
+		"Host inc-encrypted\n" +
+		"  HostName 198.51.100.52\n" +
+		"  User ops\n" +
+		"  IdentityFile " + encKey + "\n" +
+		"\n" +
+		"Host inc-garbage\n" +
+		"  HostName 198.51.100.53\n" +
+		"  User ops\n" +
+		"  IdentityFile " + garbageKey + "\n"
+	if err := os.WriteFile(filepath.Join(confDir, "fleet.conf"), []byte(includedCfg), 0o600); err != nil {
+		t.Fatalf("write included config: %v", err)
+	}
+	mainCfgPath := filepath.Join(tmp, "config")
+	if err := os.WriteFile(mainCfgPath, []byte("Include conf.d/*.conf\n"), 0o600); err != nil {
+		t.Fatalf("write main config: %v", err)
+	}
+
+	ctrl := newController(app)
+	ctrl.loadSSHConfigFile(mainCfgPath)
+
+	if errMsg := ctrl.importErr.Peek(); errMsg != "" {
+		t.Fatalf("loadSSHConfigFile error: %s", errMsg)
+	}
+	cands := ctrl.importCandidates.Peek()
+	if len(cands) != 3 {
+		t.Fatalf("expected 3 hosts expanded from Include, got %d", len(cands))
+	}
+
+	// Verify preview flagged inc-encrypted with EncryptedKeys = ["id_encrypted"].
+	foundEncryptedBadge := false
+	for _, cand := range cands {
+		if cand.Machine.Name == "inc-encrypted" {
+			foundEncryptedBadge = slices.Contains(cand.EncryptedKeys, "id_encrypted")
+		}
+		if cand.Machine.Name == "inc-fallback" && len(cand.EncryptedKeys) != 0 {
+			t.Fatalf("inc-fallback has usable plain key, should not have EncryptedKeys: %v", cand.EncryptedKeys)
+		}
+	}
+	if !foundEncryptedBadge {
+		t.Fatal("expected inc-encrypted candidate to flag id_encrypted as passphrase-protected")
+	}
+
+	// Commit import:
+	// - inc-fallback must skip missing + garbage keys and link id_plain!
+	// - inc-garbage must NOT write raw garbage PEM into vault!
+	// - inc-encrypted must surface a clear toast mentioning id_encrypted!
+	ctrl.commitImport()
+
+	if len(app.Machines.Peek()) != 3 {
+		t.Fatalf("expected 3 imported machines, got %d", len(app.Machines.Peek()))
+	}
+	idents := app.Identities.Peek()
+	if len(idents) != 1 || idents[0].Name != "id_plain" {
+		t.Fatalf("expected only valid id_plain saved to vault (garbage/encrypted excluded), got %+v", idents)
+	}
+	storedPlain, err := app.Vault().Identity(idents[0].ID)
+	if err != nil || strings.Contains(storedPlain.PrivateKey, "NOT A PEM KEY") {
+		t.Fatalf("stored identity invalid or leaked garbage PEM: err=%v", err)
+	}
+	toast := app.Toast.Peek()
+	if toast == nil || !strings.Contains(toast.Text, "id_encrypted") {
+		t.Fatalf("expected post-import toast mentioning passphrase-encrypted key id_encrypted, got %+v", toast)
+	}
+}

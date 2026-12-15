@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"slices"
@@ -693,5 +694,58 @@ func TestBackupSecretReuseGuardOnEndpointChange(t *testing.T) {
 	}
 	if changedSec.SecretAccessKey != "" {
 		t.Fatalf("stored secret leaked to changed endpoint: %q", changedSec.SecretAccessKey)
+	}
+}
+
+func TestEnableBiometricLockRequiresAvailabilityAndLiveAuth(t *testing.T) {
+	app := newTestApp(t, backup.NewMemStore())
+
+	// 1. Unavailable biometrics (e.g. Android API 26/27 or no screen lock): must fail without calling auth or persisting.
+	authCalled := false
+	err := enableBiometricLockWithVerification(
+		context.Background(),
+		app,
+		func(context.Context) bool { return false },
+		func(context.Context, string) error {
+			authCalled = true
+			return nil
+		},
+	)
+	if !errors.Is(err, errBiometricsUnavailable) {
+		t.Fatalf("expected errBiometricsUnavailable, got %v", err)
+	}
+	if authCalled {
+		t.Fatal("authFn must not be called when biometrics are unavailable")
+	}
+	if app.BiometricLockEnabled() {
+		t.Fatal("BiometricLock must stay disabled when biometrics are unavailable")
+	}
+
+	// 2. Available biometrics, but live auth fails/cancels: must NOT persist BiometricLock.
+	err = enableBiometricLockWithVerification(
+		context.Background(),
+		app,
+		func(context.Context) bool { return true },
+		func(context.Context, string) error { return errors.New("user canceled") },
+	)
+	if err == nil {
+		t.Fatal("expected error when live biometric authentication fails")
+	}
+	if app.BiometricLockEnabled() {
+		t.Fatal("BiometricLock must stay disabled when live biometric auth fails")
+	}
+
+	// 3. Available biometrics + live auth succeeds: persists BiometricLock=true.
+	err = enableBiometricLockWithVerification(
+		context.Background(),
+		app,
+		func(context.Context) bool { return true },
+		func(context.Context, string) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("expected enableBiometricLockWithVerification to succeed: %v", err)
+	}
+	if !app.BiometricLockEnabled() {
+		t.Fatal("BiometricLock must be persisted true after availability + live auth succeed")
 	}
 }

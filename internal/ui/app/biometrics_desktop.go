@@ -14,6 +14,11 @@ func BuildLockSupport() bool {
 	return false
 }
 
+// BiometricsAvailable reports false on desktop targets where plugins/biometrics is unsupported.
+func BiometricsAvailable(_ context.Context) bool {
+	return false
+}
+
 // AuthenticateLock returns errors.ErrUnsupported on desktop targets where
 // native biometric prompts are not provided by plugins/biometrics.
 func AuthenticateLock(_ context.Context, _ string) error {

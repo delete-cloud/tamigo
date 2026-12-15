@@ -3,7 +3,7 @@ package state
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strings"
 	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/backup"
@@ -15,6 +15,118 @@ import (
 	"github.com/delete-cloud/tamio-mygo/internal/syncengine"
 	"github.com/google/uuid"
 )
+
+// scrubbedError exposes ONLY a secret-scrubbed message via Error() while
+// optionally allowing errors.Is() checks against a known safe sentinel error.
+// It NEVER wraps or retains the raw underlying error text.
+type scrubbedError struct {
+	msg      string
+	sentinel error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.sentinel }
+
+func safeSyncSentinel(err error) error {
+	switch {
+	case errors.Is(err, syncengine.ErrWrongPassphrase):
+		return syncengine.ErrWrongPassphrase
+	case errors.Is(err, crypto.ErrWrongPassphrase):
+		return crypto.ErrWrongPassphrase
+	case errors.Is(err, syncengine.ErrCorruptSnapshot):
+		return syncengine.ErrCorruptSnapshot
+	case errors.Is(err, syncengine.ErrTamperedHead):
+		return syncengine.ErrTamperedHead
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func scrubSyncError(err error, secret domain.BackupSecret, passphrase string) error {
+	if err == nil {
+		return nil
+	}
+	msg := backup.ScrubString(err.Error(), secret)
+	if passphrase != "" {
+		msg = strings.ReplaceAll(msg, passphrase, "[REDACTED]")
+	}
+	return &scrubbedError{
+		msg:      msg,
+		sentinel: safeSyncSentinel(err),
+	}
+}
+
+// syncGeneration returns the vault generation token checked by sync/import CAS.
+// TODO(fix2-integrator): swap to s.vault.SyncGeneration() once fix2/sync-store lands.
+func (s *AppState) syncGeneration() uint64 {
+	return s.vault.Generation()
+}
+
+// saveBackupProfileAndSecret persists a BackupProfile and its BackupSecret atomically.
+// TODO(fix2-integrator): swap vault writes to s.vault.SaveBackupProfileAndSecret(profile, &secret)
+// once fix2/sync-store lands.
+func (s *AppState) saveBackupProfileAndSecret(profile domain.BackupProfile, secret domain.BackupSecret) error {
+	s.backupCredMu.Lock()
+	defer s.backupCredMu.Unlock()
+	if err := s.vault.UpsertBackupProfile(profile); err != nil {
+		return err
+	}
+	secret.ProfileID = profile.ID
+	return s.vault.SetBackupSecret(secret)
+}
+
+// activeBackupProfileWithSecret atomically reads the active BackupProfile paired with its BackupSecret.
+// TODO(fix2-integrator): swap to s.vault.ActiveBackupProfileWithSecret() once fix2/sync-store lands.
+func (s *AppState) activeBackupProfileWithSecret() (domain.BackupProfile, domain.BackupSecret, bool, error) {
+	s.backupCredMu.Lock()
+	defer s.backupCredMu.Unlock()
+
+	s.syncMu.Lock()
+	activeID := copyUUIDPtr(s.activeProfileID)
+	s.syncMu.Unlock()
+	if activeID == nil {
+		return domain.BackupProfile{}, domain.BackupSecret{}, false, nil
+	}
+	prof, err := s.vault.BackupProfile(*activeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.BackupProfile{}, domain.BackupSecret{}, false, nil
+		}
+		return domain.BackupProfile{}, domain.BackupSecret{}, false, err
+	}
+	sec, err := s.vault.BackupSecret(prof.ID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return domain.BackupProfile{}, domain.BackupSecret{}, false, err
+		}
+		sec = domain.BackupSecret{ProfileID: prof.ID}
+	}
+	return prof, sec, true, nil
+}
+
+// BackupProfileWithSecret atomically reads a BackupProfile paired with its BackupSecret
+// for safe target-change secret preservation in Settings.
+func (s *AppState) BackupProfileWithSecret(profileID uuid.UUID) (domain.BackupProfile, domain.BackupSecret, error) {
+	s.backupCredMu.Lock()
+	defer s.backupCredMu.Unlock()
+
+	prof, err := s.vault.BackupProfile(profileID)
+	if err != nil {
+		return domain.BackupProfile{}, domain.BackupSecret{}, err
+	}
+	sec, err := s.vault.BackupSecret(profileID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return domain.BackupProfile{}, domain.BackupSecret{}, err
+		}
+		sec = domain.BackupSecret{ProfileID: profileID}
+	}
+	return prof, sec, nil
+}
 
 // DefaultOpenStore opens an Apache OpenDAL ObjectStore via internal/opendalnative.
 // When the native OpenDAL library is unavailable on a dev host AND scheme is "fs",
@@ -61,12 +173,9 @@ func (s *AppState) SaveBackupProfile(profile domain.BackupProfile, secret domain
 	if _, err := backup.ValidateProfile(profile); err != nil {
 		return err
 	}
-	if err := s.vault.UpsertBackupProfile(profile); err != nil {
-		return err
-	}
 	secret.ProfileID = profile.ID
-	if err := s.vault.SetBackupSecret(secret); err != nil {
-		return err
+	if err := s.saveBackupProfileAndSecret(profile, secret); err != nil {
+		return scrubSyncError(err, secret, "")
 	}
 
 	s.syncMu.Lock()
@@ -94,8 +203,11 @@ func (s *AppState) SaveBackupProfile(profile domain.BackupProfile, secret domain
 
 // DeleteBackupProfile removes a BackupProfile and its associated BackupSecret.
 func (s *AppState) DeleteBackupProfile(id uuid.UUID) error {
+	s.backupCredMu.Lock()
 	_ = s.vault.DeleteBackupSecret(id)
-	if err := s.vault.DeleteBackupProfile(id); err != nil {
+	err := s.vault.DeleteBackupProfile(id)
+	s.backupCredMu.Unlock()
+	if err != nil {
 		return err
 	}
 	profiles := s.vault.BackupProfiles()
@@ -237,13 +349,16 @@ func (s *AppState) GenerateSyncPassphrase() (string, error) {
 // TriggerSync executes an OpenDAL E2EE v3 sync round against the active BackupProfile,
 // applies remote changes atomically to VaultStore, and updates SyncStatus + entity signals.
 // Overlapping calls are serialized via syncRunMu, and if the local vault generation
-// advances during remote I/O the reconciliation retries once to avoid clobbering concurrent edits.
+// advances during remote I/O the reconciliation retries to avoid clobbering concurrent edits.
 func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, error) {
 	s.syncRunMu.Lock()
 	defer s.syncRunMu.Unlock()
 
-	profile := s.ActiveBackupProfile()
-	if profile == nil {
+	profile, secret, hasProfile, err := s.activeBackupProfileWithSecret()
+	if err != nil {
+		return syncengine.SyncResult{}, scrubSyncError(err, secret, "")
+	}
+	if !hasProfile {
 		return syncengine.SyncResult{}, ErrNoActiveBackupProfile
 	}
 	passphrase, err := s.vault.SyncPassphrase()
@@ -251,21 +366,14 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		s.setSyncStatus(domain.BackupStatusLocked, &profile.ID, "sync passphrase required", "", nil)
 		return syncengine.SyncResult{}, ErrSyncPassphraseRequired
 	}
-	secret, err := s.vault.BackupSecret(profile.ID)
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			return syncengine.SyncResult{}, err
-		}
-		secret = domain.BackupSecret{ProfileID: profile.ID}
-	}
 
 	s.setSyncStatus(domain.BackupStatusSyncing, &profile.ID, "", "", nil)
 
-	objStore, err := s.openStore(*profile, secret)
+	objStore, err := s.openStore(profile, secret)
 	if err != nil {
-		msg := backup.ScrubString(err.Error(), secret)
-		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, msg, "", nil)
-		return syncengine.SyncResult{}, errors.New(msg)
+		scrubbed := scrubSyncError(err, secret, passphrase)
+		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, scrubbed.Error(), "", nil)
+		return syncengine.SyncResult{}, scrubbed
 	}
 	defer func() { _ = objStore.Close() }()
 
@@ -276,14 +384,15 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		RetentionCount: profile.RetentionCount,
 	})
 	if err != nil {
-		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, err.Error(), "", nil)
-		return syncengine.SyncResult{}, err
+		scrubbed := scrubSyncError(err, secret, passphrase)
+		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, scrubbed.Error(), "", nil)
+		return syncengine.SyncResult{}, scrubbed
 	}
 
 	const maxSyncCASAttempts = 3
 	var res syncengine.SyncResult
 	for attempt := 0; attempt < maxSyncCASAttempts; attempt++ {
-		genBefore := s.vault.Generation()
+		genBefore := s.syncGeneration()
 		local := s.localSnapshot()
 		syncState := s.vault.SyncState()
 		toggles := s.vault.Preferences().SyncKinds
@@ -297,9 +406,9 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 			case errors.Is(err, syncengine.ErrCorruptSnapshot), errors.Is(err, syncengine.ErrTamperedHead):
 				status = domain.BackupStatusUnreadable
 			}
-			msg := backup.ScrubString(err.Error(), secret)
-			s.setSyncStatus(status, &profile.ID, msg, "", nil)
-			return syncengine.SyncResult{}, fmt.Errorf("%w: %s", err, msg)
+			scrubbed := scrubSyncError(err, secret, passphrase)
+			s.setSyncStatus(status, &profile.ID, scrubbed.Error(), "", nil)
+			return syncengine.SyncResult{}, scrubbed
 		}
 
 		applyErr := s.applySyncResultCAS(genBefore, res)
@@ -311,16 +420,21 @@ func (s *AppState) TriggerSync(ctx context.Context) (syncengine.SyncResult, erro
 		if errors.Is(applyErr, store.ErrVaultGenerationMismatch) && attempt+1 < maxSyncCASAttempts {
 			continue
 		}
-		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, applyErr.Error(), "", nil)
-		return syncengine.SyncResult{}, applyErr
+		scrubbed := scrubSyncError(applyErr, secret, passphrase)
+		s.setSyncStatus(domain.BackupStatusFailed, &profile.ID, scrubbed.Error(), "", nil)
+		return syncengine.SyncResult{}, scrubbed
 	}
 
 	return res, nil
 }
 
 // ImportLegacyV2 decrypts a legacy Tamio v0.2.21 iCloud KVS SyncEnvelope v2 JSON blob,
-// merges it into VaultStore via LWW rules, and refreshes all UI signals.
+// merges it into VaultStore via LWW rules serialized with TriggerSync and guarded by
+// generation CAS, and refreshes all UI signals.
 func (s *AppState) ImportLegacyV2(ctx context.Context, passphrase string, rawEnvelopeJSON []byte) (syncengine.SyncResult, error) {
+	s.syncRunMu.Lock()
+	defer s.syncRunMu.Unlock()
+
 	if err := ctx.Err(); err != nil {
 		return syncengine.SyncResult{}, err
 	}
@@ -330,22 +444,36 @@ func (s *AppState) ImportLegacyV2(ctx context.Context, passphrase string, rawEnv
 		Codec:    s.codec,
 	})
 	if err != nil {
-		return syncengine.SyncResult{}, err
+		return syncengine.SyncResult{}, scrubSyncError(err, domain.BackupSecret{}, passphrase)
 	}
-	res, err := eng.ImportLegacyV2(
-		passphrase,
-		rawEnvelopeJSON,
-		s.localSnapshot(),
-		s.vault.SyncState(),
-		s.vault.Preferences().SyncKinds,
-	)
-	if err != nil {
-		return syncengine.SyncResult{}, err
+
+	const maxSyncCASAttempts = 3
+	var res syncengine.SyncResult
+	for attempt := 0; attempt < maxSyncCASAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return syncengine.SyncResult{}, err
+		}
+		genBefore := s.syncGeneration()
+		res, err = eng.ImportLegacyV2(
+			passphrase,
+			rawEnvelopeJSON,
+			s.localSnapshot(),
+			s.vault.SyncState(),
+			s.vault.Preferences().SyncKinds,
+		)
+		if err != nil {
+			return syncengine.SyncResult{}, scrubSyncError(err, domain.BackupSecret{}, passphrase)
+		}
+		applyErr := s.applySyncResultCAS(genBefore, res)
+		if applyErr == nil {
+			s.scheduleAutoSyncIfEnabled()
+			return res, nil
+		}
+		if errors.Is(applyErr, store.ErrVaultGenerationMismatch) && attempt+1 < maxSyncCASAttempts {
+			continue
+		}
+		return syncengine.SyncResult{}, scrubSyncError(applyErr, domain.BackupSecret{}, passphrase)
 	}
-	if err := s.applySyncResult(res); err != nil {
-		return syncengine.SyncResult{}, err
-	}
-	s.scheduleAutoSyncIfEnabled()
 	return res, nil
 }
 
@@ -388,6 +516,8 @@ func (s *AppState) applySyncResultCAS(expectedGen uint64, res syncengine.SyncRes
 	}
 	var prevPrefs, nextPrefs domain.Preferences
 	var prefsChanged bool
+	// TODO(fix2-integrator): swap to s.vault.ApplySyncBatchCASBySyncGen(expectedGen, ...)
+	// once fix2/sync-store lands.
 	err := s.vault.ApplySyncBatchCAS(expectedGen, func(d *store.VaultData) {
 		prevPrefs = d.Preferences
 		store.ApplyBatchToVaultData(d, batch)
@@ -402,38 +532,6 @@ func (s *AppState) applySyncResultCAS(expectedGen uint64, res syncengine.SyncRes
 	})
 	if err != nil {
 		return err
-	}
-	s.finalizeAppliedPreferences(prevPrefs, nextPrefs, prefsChanged)
-	s.reloadAllSignals()
-	return nil
-}
-
-func (s *AppState) applySyncResult(res syncengine.SyncResult) error {
-	batch := store.SyncApplyBatch{
-		Machines:        res.Changes.Machines,
-		Identities:      res.Changes.Identities,
-		Snippets:        res.Changes.Snippets,
-		PortForwards:    res.Changes.PortForwards,
-		KnownHosts:      res.Changes.KnownHosts,
-		PreferenceItems: res.Changes.Preferences,
-		Activity:        res.Changes.Activity,
-		NextSyncState:   res.NextState,
-	}
-	prevPrefs := s.vault.Preferences()
-	if err := s.vault.ApplySyncBatch(batch); err != nil {
-		return err
-	}
-	var nextPrefs domain.Preferences
-	var prefsChanged bool
-	if len(res.Changes.Preferences) > 0 {
-		merged, changed := applySyncItemsToPreferences(prevPrefs, s.vault.PreferenceItems())
-		if changed {
-			if err := s.vault.SetPreferences(merged); err != nil {
-				return err
-			}
-			nextPrefs = merged
-			prefsChanged = true
-		}
 	}
 	s.finalizeAppliedPreferences(prevPrefs, nextPrefs, prefsChanged)
 	s.reloadAllSignals()

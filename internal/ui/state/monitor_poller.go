@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -104,7 +105,7 @@ func (s *AppState) pollAllMachinesOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			break
 		}
-		if !machineHasDialableAuth(m) {
+		if !machineHasDialableAuth(m) || strings.TrimSpace(m.ProxyCommand()) != "" {
 			continue
 		}
 		wg.Add(1)
@@ -119,7 +120,7 @@ func (s *AppState) pollAllMachinesOnce(ctx context.Context) {
 
 			pollCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			_, _ = s.RefreshMetrics(pollCtx, machineID, domain.MonitorScopeSummary)
+			_, _ = s.refreshMetricsBackground(pollCtx, machineID, domain.MonitorScopeSummary)
 		}(m.ID)
 	}
 	wg.Wait()

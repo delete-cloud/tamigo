@@ -1,7 +1,8 @@
 package servers
 
 import (
-	"fmt"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -12,7 +13,22 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
+	xssh "golang.org/x/crypto/ssh"
 )
+
+type keyFileStatus int
+
+const (
+	keyFileInvalid keyFileStatus = iota
+	keyFileValid
+	keyFileEncrypted
+)
+
+type importAuthSummary struct {
+	Linked         int
+	EncryptedFiles []string
+	RejectedFiles  []string
+}
 
 func (c *controller) openImport() {
 	c.importErr.Set("")
@@ -139,16 +155,16 @@ func (c *controller) importDialog() {
 												selCount++
 											}
 										}
-										return fmt.Sprintf("Parsed %d host(s) · %d selected", len(cands), selCount)
+										return c.app.Tf(i18n.KeyServersImportParsedCount, len(cands), selCount)
 									}).Style(theme.FBodyStrong)
 
 									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-										theme.SmallButton("Select All", theme.ButtonGhost, func() {
+										theme.SmallButton(func() string { return c.app.T(i18n.KeyCommonSelectAll) }, theme.ButtonGhost, func() {
 											for _, ic := range c.importCandidates.Peek() {
 												ic.Selected.Set(true)
 											}
 										})
-										theme.SmallButton("Deselect All", theme.ButtonGhost, func() {
+										theme.SmallButton(func() string { return c.app.T(i18n.KeyCommonDeselectAll) }, theme.ButtonGhost, func() {
 											for _, ic := range c.importCandidates.Peek() {
 												ic.Selected.Set(false)
 											}
@@ -173,10 +189,13 @@ func (c *controller) importDialog() {
 												if cand.Machine.ProxyCommand() != "" {
 													theme.Tag("ProxyCommand", theme.IconLink, theme.TagAccent)
 												}
+												if len(cand.EncryptedKeys) > 0 {
+													theme.Tag(func() string { return c.app.T(i18n.KeyServersImportPassphraseReq) }, theme.IconLock, theme.TagWarning)
+												}
 												if cand.Exists {
-													theme.Tag("Exists", "", theme.TagWarning)
+													theme.Tag(func() string { return c.app.T(i18n.KeyServersImportExists) }, "", theme.TagWarning)
 												} else {
-													theme.Tag("Ready", theme.IconCheck, theme.TagSuccess)
+													theme.Tag(func() string { return c.app.T(i18n.KeyCommonReady) }, theme.IconCheck, theme.TagSuccess)
 												}
 											})
 										})
@@ -204,30 +223,53 @@ func (c *controller) importDialog() {
 }
 
 func (c *controller) loadLocalSSHConfig() {
-	raw, err := readLocalSSHConfig()
+	path, err := defaultLocalSSHConfigPath()
 	if err != nil {
 		c.importErr.Set(err.Error())
 		return
 	}
-	c.importText.Set(raw)
-	c.parseImportPreview()
+	c.loadSSHConfigFile(path)
+}
+
+// loadSSHConfigFile loads a desktop OpenSSH config file using ssh.ParseSSHConfigFile
+// so Include directives are expanded cleanly while displaying the primary file text.
+func (c *controller) loadSSHConfigFile(path string) {
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		c.importErr.Set(err.Error())
+		c.importCandidates.Set([]importCandidate{})
+		return
+	}
+	c.importText.Set(string(rawBytes))
+
+	parsed, err := tssh.ParseSSHConfigFile(path)
+	if err != nil {
+		c.importErr.Set(c.app.TfPeek(i18n.KeyServersImportParseFailed, err.Error()))
+		c.importCandidates.Set([]importCandidate{})
+		return
+	}
+	c.populateImportCandidates(parsed)
 }
 
 func (c *controller) parseImportPreview() {
 	raw := strings.TrimSpace(c.importText.Peek())
 	if raw == "" {
-		c.importErr.Set("SSH config text is empty")
+		c.importErr.Set(c.app.TPeek(i18n.KeyServersImportEmpty))
 		c.importCandidates.Set([]importCandidate{})
 		return
 	}
 	parsed, err := tssh.ParseSSHConfig(strings.NewReader(raw))
 	if err != nil {
-		c.importErr.Set("Parse failed: " + err.Error())
+		c.importErr.Set(c.app.TfPeek(i18n.KeyServersImportParseFailed, err.Error()))
 		c.importCandidates.Set([]importCandidate{})
 		return
 	}
+	c.populateImportCandidates(parsed)
+}
+
+func (c *controller) populateImportCandidates(parsed []domain.Machine) {
 	if len(parsed) == 0 {
-		c.importErr.Set("No concrete Host entries found in SSH config")
+		c.importErr.Set(c.app.TPeek(i18n.KeyServersImportNoHosts))
 		c.importCandidates.Set([]importCandidate{})
 		return
 	}
@@ -242,10 +284,28 @@ func (c *controller) parseImportPreview() {
 				break
 			}
 		}
+		var encKeys []string
+		if canLoadLocalSSHConfig() && strings.TrimSpace(m.Attachment[tssh.AttachmentKeyIdentityAgent]) == "" {
+			hasUsablePlain := false
+			for _, keyPath := range candidateIdentityFiles(m) {
+				status, _, _ := inspectLocalSSHKeyFile(keyPath)
+				if status == keyFileValid {
+					hasUsablePlain = true
+					break
+				}
+				if status == keyFileEncrypted {
+					encKeys = append(encKeys, filepath.Base(keyPath))
+				}
+			}
+			if hasUsablePlain {
+				encKeys = nil
+			}
+		}
 		cands[i] = importCandidate{
-			Machine:  m,
-			Selected: ui.NewSignal(!exists),
-			Exists:   exists,
+			Machine:       m,
+			Selected:      ui.NewSignal(!exists),
+			Exists:        exists,
+			EncryptedKeys: encKeys,
 		}
 	}
 	c.importErr.Set("")
@@ -261,37 +321,99 @@ func (c *controller) commitImport() {
 		}
 	}
 	if len(selected) == 0 {
-		c.importErr.Set("Select at least one host to import")
+		c.importErr.Set(c.app.TPeek(i18n.KeyServersImportSelectOne))
 		return
 	}
 
-	linkedAuth := c.linkImportedAuth(selected)
+	summary := c.linkImportedAuthDetailed(selected)
 
 	n, err := c.app.ImportMachines(selected)
 	if err != nil {
-		c.importErr.Set("Import failed: " + err.Error())
+		c.importErr.Set(c.app.TfPeek(i18n.KeyServersImportFailed, err.Error()))
 		return
 	}
 	c.importErr.Set("")
 	c.importCandidates.Set([]importCandidate{})
 	c.importText.Set("")
 	c.importOpen.Set(false)
-	if linkedAuth > 0 {
-		c.app.ShowToast(fmt.Sprintf("Imported %d server(s) (%d linked to SSH keys/agents)", n, linkedAuth), theme.ToneOK)
-	} else {
-		c.app.ShowToast(fmt.Sprintf("Imported %d server(s)", n), theme.ToneOK)
+
+	switch {
+	case len(summary.EncryptedFiles) > 0:
+		c.app.ShowToast(
+			c.app.TfPeek(i18n.KeyServersImportedEncryptedNote, n, strings.Join(summary.EncryptedFiles, ", ")),
+			theme.ToneWarn,
+		)
+	case summary.Linked > 0:
+		c.app.ShowToast(c.app.TfPeek(i18n.KeyServersImportedLinked, n, summary.Linked), theme.ToneOK)
+	default:
+		c.app.ShowToast(c.app.TfPeek(i18n.KeyServersImportedCount, n), theme.ToneOK)
 	}
 }
 
-// linkImportedAuth resolves openssh.identity_agent and desktop openssh.identity_file
-// directives into deduplicated vault Identities so imported hosts can dial cleanly.
+func candidateIdentityFiles(m domain.Machine) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.EqualFold(p, "none") {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if multi := m.Attachment[tssh.AttachmentKeyIdentityFiles]; multi != "" {
+		for _, line := range strings.Split(multi, "\n") {
+			add(line)
+		}
+	}
+	add(m.Attachment[tssh.AttachmentKeyIdentityFile])
+	return out
+}
+
+func inspectLocalSSHKeyFile(keyPath string) (status keyFileStatus, pemText string, pubKey string) {
+	raw, err := readLocalSSHKeyFile(keyPath)
+	if err != nil {
+		return keyFileInvalid, "", ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return keyFileInvalid, "", ""
+	}
+	_, parseErr := xssh.ParseRawPrivateKey([]byte(trimmed))
+	if parseErr != nil {
+		var missing *xssh.PassphraseMissingError
+		if errors.As(parseErr, &missing) {
+			return keyFileEncrypted, "", ""
+		}
+		// Reject unreadable/unrecognized/corrupt key files instead of storing garbage PEM.
+		return keyFileInvalid, "", ""
+	}
+	derived, err := tssh.PublicKeyFromPrivate(trimmed, "")
+	if err != nil {
+		return keyFileInvalid, "", ""
+	}
+	return keyFileValid, trimmed, strings.TrimSpace(derived)
+}
+
+// linkImportedAuth resolves openssh.identity_agent and desktop openssh.identity_files
+// directives into deduplicated vault Identities, returning the count linked.
 func (c *controller) linkImportedAuth(machines []domain.Machine) int {
+	return c.linkImportedAuthDetailed(machines).Linked
+}
+
+func (c *controller) linkImportedAuthDetailed(machines []domain.Machine) importAuthSummary {
+	var summary importAuthSummary
 	if c.app == nil {
-		return 0
+		return summary
 	}
 	agentBySock := make(map[string]uuid.UUID)
 	keyByPub := make(map[string]uuid.UUID)
 	keyByPath := make(map[string]uuid.UUID)
+	seenEncrypted := make(map[string]struct{})
+	seenRejected := make(map[string]struct{})
 
 	for _, existing := range c.app.Identities.Peek() {
 		if existing.UsesAgent {
@@ -306,7 +428,6 @@ func (c *controller) linkImportedAuth(machines []domain.Machine) int {
 		}
 	}
 
-	linked := 0
 	for i := range machines {
 		m := &machines[i]
 		if m.AssociatedIdentity != nil && *m.AssociatedIdentity != "" {
@@ -317,7 +438,7 @@ func (c *controller) linkImportedAuth(machines []domain.Machine) int {
 		}
 
 		// 1. Prefer IdentityAgent if explicitly configured (and not "none").
-		if rawAgent := strings.TrimSpace(m.Attachment["openssh.identity_agent"]); rawAgent != "" && !strings.EqualFold(rawAgent, "none") {
+		if rawAgent := strings.TrimSpace(m.Attachment[tssh.AttachmentKeyIdentityAgent]); rawAgent != "" && !strings.EqualFold(rawAgent, "none") {
 			sock := rawAgent
 			if strings.EqualFold(sock, "SSH_AUTH_SOCK") {
 				sock = ""
@@ -347,36 +468,44 @@ func (c *controller) linkImportedAuth(machines []domain.Machine) int {
 			if ok {
 				sID := id.String()
 				m.AssociatedIdentity = &sID
-				linked++
+				summary.Linked++
 				continue
 			}
 		}
 
-		// 2. On desktop, import readable IdentityFile private keys into deduplicated Identities.
-		if rawKeyFile := strings.TrimSpace(m.Attachment["openssh.identity_file"]); rawKeyFile != "" && canLoadLocalSSHConfig() {
+		// 2. On desktop, iterate ALL candidate IdentityFile paths, rejecting unreadable/garbage
+		// files and surfacing passphrase-encrypted keys cleanly without writing broken PEM.
+		if !canLoadLocalSSHConfig() {
+			continue
+		}
+		var hostEncrypted []string
+		var hostRejected []string
+		linkedHost := false
+		for _, rawKeyFile := range candidateIdentityFiles(*m) {
 			if id, ok := keyByPath[rawKeyFile]; ok {
 				sID := id.String()
 				m.AssociatedIdentity = &sID
-				linked++
-				continue
+				summary.Linked++
+				linkedHost = true
+				break
 			}
-			pemText, err := readLocalSSHKeyFile(rawKeyFile)
-			if err != nil || strings.TrimSpace(pemText) == "" {
+			status, pemText, pubKey := inspectLocalSSHKeyFile(rawKeyFile)
+			switch status {
+			case keyFileEncrypted:
+				hostEncrypted = append(hostEncrypted, filepath.Base(rawKeyFile))
 				continue
-			}
-			pubKey := ""
-			if derived, dErr := tssh.PublicKeyFromPrivate(pemText, ""); dErr == nil {
-				pubKey = strings.TrimSpace(derived)
-			} else if pubRaw, pErr := readLocalSSHKeyFile(rawKeyFile + ".pub"); pErr == nil {
-				pubKey = strings.TrimSpace(pubRaw)
+			case keyFileInvalid:
+				hostRejected = append(hostRejected, filepath.Base(rawKeyFile))
+				continue
 			}
 			if pubKey != "" {
 				if existingID, ok := keyByPub[pubKey]; ok {
 					keyByPath[rawKeyFile] = existingID
 					sID := existingID.String()
 					m.AssociatedIdentity = &sID
-					linked++
-					continue
+					summary.Linked++
+					linkedHost = true
+					break
 				}
 			}
 			ident := domain.Identity{
@@ -393,9 +522,25 @@ func (c *controller) linkImportedAuth(machines []domain.Machine) int {
 				}
 				sID := ident.ID.String()
 				m.AssociatedIdentity = &sID
-				linked++
+				summary.Linked++
+				linkedHost = true
+				break
+			}
+		}
+		if !linkedHost {
+			for _, f := range hostEncrypted {
+				if _, dup := seenEncrypted[f]; !dup {
+					seenEncrypted[f] = struct{}{}
+					summary.EncryptedFiles = append(summary.EncryptedFiles, f)
+				}
+			}
+			for _, f := range hostRejected {
+				if _, dup := seenRejected[f]; !dup {
+					seenRejected[f] = struct{}{}
+					summary.RejectedFiles = append(summary.RejectedFiles, f)
+				}
 			}
 		}
 	}
-	return linked
+	return summary
 }
