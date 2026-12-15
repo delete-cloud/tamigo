@@ -65,8 +65,9 @@ type BackupProfile struct {
 	ClientID       string            `json:"clientId,omitempty"`
 	TimeoutSeconds int               `json:"timeoutSeconds,omitempty"`
 	AutoSync       bool              `json:"autoSync"`
-	RetentionCount int               `json:"retentionCount,omitempty"` // snapshots kept per device (default 10)
-	Options        map[string]string `json:"options,omitempty"`        // strictly non-secret extra OpenDAL options
+	RetentionCount    int               `json:"retentionCount,omitempty"` // snapshots kept per device (default 10)
+	CredentialVersion uint64            `json:"credentialVersion,omitempty"`
+	Options           map[string]string `json:"options,omitempty"` // strictly non-secret extra OpenDAL options
 	CreatedAt      time.Time         `json:"createdAt"`
 	UpdatedAt      time.Time         `json:"updatedAt"`
 }
@@ -144,8 +145,9 @@ func endpointHasUserinfo(endpoint string) bool {
 // BackupSecret holds sensitive credentials for one BackupProfile.
 // Stored strictly inside the encrypted local vault / OS secure credential store.
 type BackupSecret struct {
-	ProfileID       uuid.UUID `json:"profileId"`
-	SecretAccessKey string    `json:"secretAccessKey,omitempty"`
+	ProfileID         uuid.UUID `json:"profileId"`
+	CredentialVersion uint64    `json:"credentialVersion,omitempty"`
+	SecretAccessKey   string    `json:"secretAccessKey,omitempty"`
 	Password        string    `json:"password,omitempty"`
 	PrivateKey      string    `json:"privateKey,omitempty"`
 	Passphrase      string    `json:"passphrase,omitempty"`

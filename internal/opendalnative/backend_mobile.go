@@ -77,6 +77,10 @@ func (m *mobileBackend) write(handle uint64, path string, data []byte) error {
 	return mapMobileErr("write", m.engine.Write(int64(handle), path, data))
 }
 
+func (m *mobileBackend) writeIfNotExists(handle uint64, path string, data []byte) error {
+	return mapMobileErr("write_if_not_exists", m.engine.WriteIfNotExists(int64(handle), path, data))
+}
+
 func (m *mobileBackend) deleteObj(handle uint64, path string) error {
 	return mapMobileErr("delete", m.engine.Delete(int64(handle), path))
 }

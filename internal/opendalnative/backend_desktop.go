@@ -20,9 +20,10 @@ type desktopFFIFns struct {
 	Open      func(scheme, configJSON string, outHandle *uint64, outErr *unsafe.Pointer) int32              `ffi:"tamio_opendal_open"`
 	Close     func(handle uint64)                                                                           `ffi:"tamio_opendal_close"`
 	Check     func(handle uint64, outErr *unsafe.Pointer) int32                                             `ffi:"tamio_opendal_check"`
-	Read      func(handle uint64, path string, outData *unsafe.Pointer, outLen *uintptr, outErr *unsafe.Pointer) int32 `ffi:"tamio_opendal_read"`
-	Write     func(handle uint64, path string, data unsafe.Pointer, length uintptr, outErr *unsafe.Pointer) int32      `ffi:"tamio_opendal_write"`
-	Delete    func(handle uint64, path string, outErr *unsafe.Pointer) int32                                `ffi:"tamio_opendal_delete"`
+	Read             func(handle uint64, path string, outData *unsafe.Pointer, outLen *uintptr, outErr *unsafe.Pointer) int32 `ffi:"tamio_opendal_read"`
+	Write            func(handle uint64, path string, data unsafe.Pointer, length uintptr, outErr *unsafe.Pointer) int32      `ffi:"tamio_opendal_write"`
+	WriteIfNotExists func(handle uint64, path string, data unsafe.Pointer, length uintptr, outErr *unsafe.Pointer) int32      `ffi:"tamio_opendal_write_if_not_exists"`
+	Delete           func(handle uint64, path string, outErr *unsafe.Pointer) int32                                           `ffi:"tamio_opendal_delete"`
 	List      func(handle uint64, prefix string, outJSON *unsafe.Pointer, outErr *unsafe.Pointer) int32     `ffi:"tamio_opendal_list"`
 	Stat      func(handle uint64, path string, outJSON *unsafe.Pointer, outErr *unsafe.Pointer) int32       `ffi:"tamio_opendal_stat"`
 	FreeBytes func(ptr unsafe.Pointer, length uintptr)                                                      `ffi:"tamio_opendal_free_bytes"`
@@ -139,6 +140,18 @@ func (b *desktopBackend) write(handle uint64, path string, data []byte) error {
 	runtime.KeepAlive(data)
 	errMsg := b.takeCString(errPtr)
 	return mapStatusError("write", rc, errMsg)
+}
+
+func (b *desktopBackend) writeIfNotExists(handle uint64, path string, data []byte) error {
+	var dataPtr unsafe.Pointer
+	if len(data) > 0 {
+		dataPtr = unsafe.Pointer(&data[0])
+	}
+	var errPtr unsafe.Pointer
+	rc := b.fns.WriteIfNotExists(handle, path, dataPtr, uintptr(len(data)), &errPtr)
+	runtime.KeepAlive(data)
+	errMsg := b.takeCString(errPtr)
+	return mapStatusError("write_if_not_exists", rc, errMsg)
 }
 
 func (b *desktopBackend) deleteObj(handle uint64, path string) error {

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -46,7 +47,7 @@ type Preferences struct {
 	Appearance                 AppearanceMode  `json:"appearance"`
 	FrostedGlass               bool            `json:"frostedGlass"`
 	TerminalFontSize           int             `json:"terminalFontSize"`
-	GhosttyConfig              []byte          `json:"ghosttyConfig,omitempty"`
+	GhosttyConfig              []byte          `json:"ghosttyConfig"`
 	OpenInterfaceAutomatically bool            `json:"openInterfaceAutomatically"`
 	DisableConfirmation        bool            `json:"disableConfirmation"`
 	ShowHiddenFiles            bool            `json:"showHiddenFiles"`
@@ -113,6 +114,23 @@ type PreferenceValue struct {
 	Int    *int                `json:"int,omitempty"`
 	String *string             `json:"string,omitempty"`
 	Data   []byte              `json:"data,omitempty"`
+}
+
+// MarshalJSON ensures PrefKindData carrying non-nil empty bytes ([]byte{}) encodes
+// an explicit empty base64 payload ("data":"") so clearing binary preferences
+// (such as GhosttyConfig) survives JSON serialization and propagates across devices.
+func (v PreferenceValue) MarshalJSON() ([]byte, error) {
+	if v.Kind == PrefKindData && v.Data != nil && len(v.Data) == 0 {
+		return json.Marshal(struct {
+			Kind PreferenceValueKind `json:"kind"`
+			Data string              `json:"data"`
+		}{
+			Kind: v.Kind,
+			Data: "",
+		})
+	}
+	type alias PreferenceValue
+	return json.Marshal(alias(v))
 }
 
 // Validate ensures PreferenceValue carries the payload matching its Kind.
@@ -185,7 +203,8 @@ func (pi PreferenceItem) SyncID() uuid.UUID { return pi.ID }
 func (pi PreferenceItem) SyncContent() PreferenceItem {
 	cp := pi
 	if pi.Value.Data != nil {
-		cp.Value.Data = append([]byte(nil), pi.Value.Data...)
+		cp.Value.Data = make([]byte, len(pi.Value.Data))
+		copy(cp.Value.Data, pi.Value.Data)
 	}
 	return cp
 }
@@ -252,7 +271,8 @@ func PreferencesToSyncItems(p Preferences) map[string]PreferenceItem {
 func ApplySyncItemsToPreferences(p Preferences, items map[string]PreferenceItem) Preferences {
 	out := p
 	if p.GhosttyConfig != nil {
-		out.GhosttyConfig = append([]byte(nil), p.GhosttyConfig...)
+		out.GhosttyConfig = make([]byte, len(p.GhosttyConfig))
+		copy(out.GhosttyConfig, p.GhosttyConfig)
 	}
 	for _, item := range items {
 		switch item.Key {
@@ -275,11 +295,8 @@ func ApplySyncItemsToPreferences(p Preferences, items map[string]PreferenceItem)
 			}
 		case PrefKeyGhosttyConfiguration:
 			if item.Value.Kind == PrefKindData && item.Value.Data != nil {
-				if len(item.Value.Data) == 0 {
-					out.GhosttyConfig = nil
-				} else {
-					out.GhosttyConfig = append([]byte(nil), item.Value.Data...)
-				}
+				out.GhosttyConfig = make([]byte, len(item.Value.Data))
+				copy(out.GhosttyConfig, item.Value.Data)
 			}
 		case PrefKeyOpenInterfaceAutomatically:
 			if item.Value.Kind == PrefKindBool && item.Value.Bool != nil {

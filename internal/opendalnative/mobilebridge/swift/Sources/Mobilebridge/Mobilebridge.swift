@@ -80,6 +80,20 @@ final class NativeEngine: Engine {
         if let errPtr { tamio_opendal_free_str(errPtr) }
     }
 
+    func writeIfNotExists(handle: Int64, path: String, data: Data) throws {
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc: Int32 = path.withCString { cPath in
+            data.withUnsafeBytes { rawBuf in
+                let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                return tamio_opendal_write_if_not_exists(UInt64(bitPattern: handle), cPath, ptr, rawBuf.count, &errPtr)
+            }
+        }
+        if rc != TAMIO_OD_OK {
+            throw failure(rc, errPtr)
+        }
+        if let errPtr { tamio_opendal_free_str(errPtr) }
+    }
+
     func delete(handle: Int64, path: String) throws {
         var errPtr: UnsafeMutablePointer<CChar>?
         let rc = path.withCString { cPath in

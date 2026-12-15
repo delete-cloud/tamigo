@@ -160,6 +160,7 @@ type VaultStore struct {
 	dirty                 bool
 	closed                bool
 	generation            uint64
+	syncGeneration        uint64
 	readOnly              bool
 	readOnlyReason        error
 	recoveredFromCorrupt  bool
@@ -445,6 +446,15 @@ func (s *VaultStore) Generation() uint64 {
 	return s.generation
 }
 
+// SyncGeneration returns the monotonically increasing counter bumped ONLY on
+// sync-relevant mutations (excluding pure device-local connection telemetry,
+// backup profile/secret updates, and MCP always-allowed client updates).
+func (s *VaultStore) SyncGeneration() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.syncGeneration
+}
+
 // LastAsyncFlushError returns the last error encountered by a debounced background flush, if any.
 func (s *VaultStore) LastAsyncFlushError() error {
 	s.mu.RLock()
@@ -567,8 +577,24 @@ func (s *VaultStore) Close() error {
 }
 
 // mutate runs fn under write lock, enforces read-only safety mode,
-// bumps generation, schedules debounced persistence, and fires change hooks.
+// bumps both generation and syncGeneration, schedules debounced persistence,
+// and fires change hooks.
 func (s *VaultStore) mutate(fn func(d *VaultData) error) error {
+	return s.mutateWithScope(true, func(d *VaultData) (bool, error) {
+		if err := fn(d); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+// mutateLocal runs a device-local mutation under write lock. When changed is true,
+// it bumps generation and schedules debounced persistence WITHOUT bumping syncGeneration.
+func (s *VaultStore) mutateLocal(fn func(d *VaultData) (bool, error)) error {
+	return s.mutateWithScope(false, fn)
+}
+
+func (s *VaultStore) mutateWithScope(syncRelevant bool, fn func(d *VaultData) (bool, error)) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -578,12 +604,20 @@ func (s *VaultStore) mutate(fn func(d *VaultData) error) error {
 		s.mu.Unlock()
 		return ErrReadOnly
 	}
-	if err := fn(&s.data); err != nil {
+	changed, err := fn(&s.data)
+	if err != nil {
 		s.mu.Unlock()
 		return err
 	}
+	if !changed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.dirty = true
 	s.generation++
+	if syncRelevant {
+		s.syncGeneration++
+	}
 	s.flushRetryDelay = 0
 	s.scheduleDebounceLocked(s.debounce)
 	hooks := append([]func(){}, s.onChangeHooks...)
@@ -688,6 +722,34 @@ func (s *VaultStore) DeleteMachine(id uuid.UUID) error {
 	return s.mutate(func(d *VaultData) error {
 		d.Machines = slices.DeleteFunc(d.Machines, func(m domain.Machine) bool { return m.ID == id })
 		return nil
+	})
+}
+
+// RecordMachineConnection atomically updates ONLY LastConnection and LastBanner
+// for machine id if it still exists. Returns nil (no-op) if the machine has been
+// deleted, never resurrects deleted machines, never clobbers concurrent edits,
+// and does NOT bump SyncGeneration().
+func (s *VaultStore) RecordMachineConnection(id uuid.UUID, when time.Time, banner string) error {
+	trimmedBanner := strings.TrimSpace(banner)
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
+		for i := range d.Machines {
+			if d.Machines[i].ID == id {
+				changed := false
+				if !when.IsZero() {
+					ts := when.UTC()
+					if !d.Machines[i].LastConnection.Equal(ts) {
+						d.Machines[i].LastConnection = ts
+						changed = true
+					}
+				}
+				if trimmedBanner != "" && d.Machines[i].LastBanner != trimmedBanner {
+					d.Machines[i].LastBanner = trimmedBanner
+					changed = true
+				}
+				return changed, nil
+			}
+		}
+		return false, nil
 	})
 }
 
@@ -1055,23 +1117,166 @@ func (s *VaultStore) UpsertBackupProfile(p domain.BackupProfile) error {
 		return err
 	}
 	cp := cloneBackupProfile(p)
-	return s.mutate(func(d *VaultData) error {
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		for i := range d.BackupProfiles {
 			if d.BackupProfiles[i].ID == cp.ID {
 				d.BackupProfiles[i] = cp
-				return nil
+				return true, nil
 			}
 		}
 		d.BackupProfiles = append(d.BackupProfiles, cp)
-		return nil
+		return true, nil
 	})
 }
 
+// SaveBackupProfileAndSecret atomically validates and saves a BackupProfile and
+// its optional paired BackupSecret under a single write lock, advancing
+// CredentialVersion identically on both so concurrent sync readers can never
+// observe a new endpoint paired with an old secret.
+func (s *VaultStore) SaveBackupProfileAndSecret(profile domain.BackupProfile, secret *domain.BackupSecret) error {
+	if err := profile.Validate(); err != nil {
+		return err
+	}
+	cp := cloneBackupProfile(profile)
+	var secCopy domain.BackupSecret
+	hasSecret := secret != nil
+	if hasSecret {
+		secCopy = *secret
+		if secCopy.ProfileID == uuid.Nil {
+			secCopy.ProfileID = cp.ID
+		}
+		if secCopy.ProfileID != cp.ID {
+			return fmt.Errorf("%w: backupSecret profileId %s does not match backupProfile id %s",
+				domain.ErrValidation, secCopy.ProfileID, cp.ID)
+		}
+		if err := secCopy.Validate(); err != nil {
+			return err
+		}
+	}
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
+		var maxVer uint64
+		profIdx := -1
+		for i := range d.BackupProfiles {
+			if d.BackupProfiles[i].ID == cp.ID {
+				profIdx = i
+				if d.BackupProfiles[i].CredentialVersion > maxVer {
+					maxVer = d.BackupProfiles[i].CredentialVersion
+				}
+				break
+			}
+		}
+		secIdx := -1
+		for i := range d.BackupSecrets {
+			if d.BackupSecrets[i].ProfileID == cp.ID {
+				secIdx = i
+				if d.BackupSecrets[i].CredentialVersion > maxVer {
+					maxVer = d.BackupSecrets[i].CredentialVersion
+				}
+				break
+			}
+		}
+		if cp.CredentialVersion > maxVer {
+			maxVer = cp.CredentialVersion
+		}
+		if hasSecret && secCopy.CredentialVersion > maxVer {
+			maxVer = secCopy.CredentialVersion
+		}
+		nextVer := maxVer + 1
+		cp.CredentialVersion = nextVer
+
+		if profIdx >= 0 {
+			d.BackupProfiles[profIdx] = cp
+		} else {
+			d.BackupProfiles = append(d.BackupProfiles, cp)
+		}
+
+		if hasSecret {
+			secCopy.CredentialVersion = nextVer
+			if secIdx >= 0 {
+				d.BackupSecrets[secIdx] = secCopy
+			} else {
+				d.BackupSecrets = append(d.BackupSecrets, secCopy)
+			}
+		} else if secIdx >= 0 {
+			d.BackupSecrets[secIdx].CredentialVersion = nextVer
+		}
+		return true, nil
+	})
+}
+
+// ActiveBackupProfileWithSecret atomically reads the active BackupProfile and
+// its version-bound BackupSecret under a single read lock. Returns false if no
+// backup profile is configured or if stored profile/secret CredentialVersions disagree.
+func (s *VaultStore) ActiveBackupProfileWithSecret() (domain.BackupProfile, domain.BackupSecret, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.data.BackupProfiles) == 0 {
+		return domain.BackupProfile{}, domain.BackupSecret{}, false
+	}
+	idx := 0
+	if rawID := strings.TrimSpace(s.data.Preferences.ActiveBackupProfileID); rawID != "" {
+		if parsed, err := uuid.Parse(rawID); err == nil && parsed != uuid.Nil {
+			for i := range s.data.BackupProfiles {
+				if s.data.BackupProfiles[i].ID == parsed {
+					idx = i
+					break
+				}
+			}
+		}
+	}
+	prof := cloneBackupProfile(s.data.BackupProfiles[idx])
+	sec := domain.BackupSecret{
+		ProfileID:         prof.ID,
+		CredentialVersion: prof.CredentialVersion,
+	}
+	for i := range s.data.BackupSecrets {
+		if s.data.BackupSecrets[i].ProfileID == prof.ID {
+			sec = s.data.BackupSecrets[i]
+			if prof.CredentialVersion != sec.CredentialVersion {
+				return domain.BackupProfile{}, domain.BackupSecret{}, false
+			}
+			break
+		}
+	}
+	return prof, sec, true
+}
+
+// BackupProfileWithSecret atomically reads BackupProfile id and its version-bound
+// BackupSecret under a single read lock.
+func (s *VaultStore) BackupProfileWithSecret(id uuid.UUID) (domain.BackupProfile, domain.BackupSecret, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.data.BackupProfiles {
+		if s.data.BackupProfiles[i].ID != id {
+			continue
+		}
+		prof := cloneBackupProfile(s.data.BackupProfiles[i])
+		sec := domain.BackupSecret{
+			ProfileID:         prof.ID,
+			CredentialVersion: prof.CredentialVersion,
+		}
+		for j := range s.data.BackupSecrets {
+			if s.data.BackupSecrets[j].ProfileID == prof.ID {
+				sec = s.data.BackupSecrets[j]
+				if prof.CredentialVersion != sec.CredentialVersion {
+					return domain.BackupProfile{}, domain.BackupSecret{}, fmt.Errorf(
+						"%w: backupProfile %s credentialVersion %d does not match backupSecret credentialVersion %d",
+						domain.ErrValidation, id, prof.CredentialVersion, sec.CredentialVersion,
+					)
+				}
+				break
+			}
+		}
+		return prof, sec, nil
+	}
+	return domain.BackupProfile{}, domain.BackupSecret{}, fmt.Errorf("%w: backupProfile %s", ErrNotFound, id)
+}
+
 func (s *VaultStore) DeleteBackupProfile(id uuid.UUID) error {
-	return s.mutate(func(d *VaultData) error {
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		d.BackupProfiles = slices.DeleteFunc(d.BackupProfiles, func(p domain.BackupProfile) bool { return p.ID == id })
 		d.BackupSecrets = slices.DeleteFunc(d.BackupSecrets, func(sec domain.BackupSecret) bool { return sec.ProfileID == id })
-		return nil
+		return true, nil
 	})
 }
 
@@ -1098,22 +1303,22 @@ func (s *VaultStore) SetBackupSecret(sec domain.BackupSecret) error {
 	if err := sec.Validate(); err != nil {
 		return err
 	}
-	return s.mutate(func(d *VaultData) error {
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		for i := range d.BackupSecrets {
 			if d.BackupSecrets[i].ProfileID == sec.ProfileID {
 				d.BackupSecrets[i] = sec
-				return nil
+				return true, nil
 			}
 		}
 		d.BackupSecrets = append(d.BackupSecrets, sec)
-		return nil
+		return true, nil
 	})
 }
 
 func (s *VaultStore) DeleteBackupSecret(profileID uuid.UUID) error {
-	return s.mutate(func(d *VaultData) error {
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		d.BackupSecrets = slices.DeleteFunc(d.BackupSecrets, func(sec domain.BackupSecret) bool { return sec.ProfileID == profileID })
-		return nil
+		return true, nil
 	})
 }
 
@@ -1132,20 +1337,20 @@ func (s *VaultStore) AllowMCPClientAlways(client string) error {
 	if trimmed == "" {
 		return fmt.Errorf("%w: mcp client name must not be empty", domain.ErrValidation)
 	}
-	return s.mutate(func(d *VaultData) error {
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		if !slices.Contains(d.MCPAlwaysAllowed, trimmed) {
 			d.MCPAlwaysAllowed = append(d.MCPAlwaysAllowed, trimmed)
 			sort.Strings(d.MCPAlwaysAllowed)
 		}
-		return nil
+		return true, nil
 	})
 }
 
 func (s *VaultStore) RevokeMCPClientAlways(client string) error {
 	trimmed := strings.TrimSpace(client)
-	return s.mutate(func(d *VaultData) error {
+	return s.mutateLocal(func(d *VaultData) (bool, error) {
 		d.MCPAlwaysAllowed = slices.DeleteFunc(d.MCPAlwaysAllowed, func(c string) bool { return c == trimmed })
-		return nil
+		return true, nil
 	})
 }
 
@@ -1187,6 +1392,23 @@ func (s *VaultStore) ApplySyncBatchCAS(expectedGen uint64, fn func(*VaultData)) 
 	})
 }
 
+// ApplySyncBatchCASBySyncGen atomically applies fn to VaultData ONLY if the
+// vault's sync-relevant generation still equals expectedSyncGen. Pure device-local
+// telemetry (e.g. RecordMachineConnection) does not bump SyncGeneration() and
+// therefore does not starve or abort concurrent sync commits.
+func (s *VaultStore) ApplySyncBatchCASBySyncGen(expectedSyncGen uint64, fn func(*VaultData)) error {
+	return s.mutate(func(d *VaultData) error {
+		if s.syncGeneration != expectedSyncGen {
+			return fmt.Errorf("%w: expected syncGeneration %d, current %d", ErrVaultGenerationMismatch, expectedSyncGen, s.syncGeneration)
+		}
+		if fn != nil {
+			fn(d)
+			normalizeVaultData(d)
+		}
+		return nil
+	})
+}
+
 // ApplyBatchToVaultData applies a SyncApplyBatch onto d in place.
 func ApplyBatchToVaultData(d *VaultData, batch SyncApplyBatch) {
 	for _, ch := range batch.Machines {
@@ -1197,6 +1419,12 @@ func ApplyBatchToVaultData(d *VaultData, batch SyncApplyBatch) {
 				replaced := false
 				for i := range d.Machines {
 					if d.Machines[i].ID == cp.ID {
+						if d.Machines[i].LastConnection.After(cp.LastConnection) {
+							cp.LastConnection = d.Machines[i].LastConnection
+						}
+						if d.Machines[i].LastBanner != "" {
+							cp.LastBanner = d.Machines[i].LastBanner
+						}
 						d.Machines[i] = cp
 						replaced = true
 						break
@@ -1417,7 +1645,8 @@ func clonePortForwards(in []domain.PortForward) []domain.PortForward {
 func clonePreferences(p domain.Preferences) domain.Preferences {
 	cp := p
 	if p.GhosttyConfig != nil {
-		cp.GhosttyConfig = append([]byte(nil), p.GhosttyConfig...)
+		cp.GhosttyConfig = make([]byte, len(p.GhosttyConfig))
+		copy(cp.GhosttyConfig, p.GhosttyConfig)
 	}
 	return cp
 }
@@ -1437,7 +1666,8 @@ func clonePreferenceItem(pi domain.PreferenceItem) domain.PreferenceItem {
 		cp.Value.String = &v
 	}
 	if pi.Value.Data != nil {
-		cp.Value.Data = append([]byte(nil), pi.Value.Data...)
+		cp.Value.Data = make([]byte, len(pi.Value.Data))
+		copy(cp.Value.Data, pi.Value.Data)
 	}
 	return cp
 }

@@ -33,19 +33,66 @@ func testObjectStoreContract(t *testing.T, store ObjectStore) {
 
 	// Write & Read round-trip.
 	payload := []byte(`{"schemaVersion":3}`)
-	if err := store.Write(ctx, "tamio-sync/v3/repo.json", payload); err != nil {
-		t.Fatalf("Write repo.json: %v", err)
+	if err := store.WriteIfNotExists(ctx, "tamio-sync/v3/repo.json", payload); err != nil {
+		t.Fatalf("WriteIfNotExists repo.json (initial): %v", err)
 	}
 	// Mutating caller slice must not corrupt stored bytes.
 	payload[0] = 'X'
+
+	// Second WriteIfNotExists on existing path must fail with ErrConflict without overwriting.
+	if err := store.WriteIfNotExists(ctx, "tamio-sync/v3/repo.json", []byte(`{"schemaVersion":999}`)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("WriteIfNotExists duplicate = %v, want ErrConflict", err)
+	}
 
 	got, err := store.Read(ctx, "tamio-sync/v3/repo.json")
 	if err != nil {
 		t.Fatalf("Read repo.json: %v", err)
 	}
 	if string(got) != `{"schemaVersion":3}` {
-		t.Fatalf("Read repo.json = %q, want original payload", got)
+		t.Fatalf("Read repo.json = %q, want original payload (WriteIfNotExists must not overwrite)", got)
 	}
+
+	// Concurrent WriteIfNotExists race: exactly one writer wins, all others get ErrConflict.
+	const racers = 12
+	var (
+		raceWG   sync.WaitGroup
+		raceMu   sync.Mutex
+		wins     int
+		conflict int
+		otherErr error
+		winner   []byte
+	)
+	for i := range racers {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			data := []byte{byte('A' + idx)}
+			werr := store.WriteIfNotExists(ctx, "tamio-sync/v3/race.json", data)
+			raceMu.Lock()
+			defer raceMu.Unlock()
+			switch {
+			case werr == nil:
+				wins++
+				winner = data
+			case errors.Is(werr, ErrConflict):
+				conflict++
+			default:
+				otherErr = werr
+			}
+		}(i)
+	}
+	raceWG.Wait()
+	if otherErr != nil {
+		t.Fatalf("WriteIfNotExists race unexpected error: %v", otherErr)
+	}
+	if wins != 1 || conflict != racers-1 {
+		t.Fatalf("WriteIfNotExists race: wins=%d conflicts=%d, want wins=1 conflicts=%d", wins, conflict, racers-1)
+	}
+	gotRace, err := store.Read(ctx, "tamio-sync/v3/race.json")
+	if err != nil || !bytes.Equal(gotRace, winner) {
+		t.Fatalf("Read race.json = (%q, %v), want winner %q", gotRace, err, winner)
+	}
+	_ = store.Delete(ctx, "tamio-sync/v3/race.json")
 
 	meta, err := store.Stat(ctx, "tamio-sync/v3/repo.json")
 	if err != nil {
@@ -110,6 +157,9 @@ func testObjectStoreContract(t *testing.T, store ObjectStore) {
 	}
 	if err := store.Write(ctx, "a.txt", []byte("1")); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Write after Close = %v, want ErrClosed", err)
+	}
+	if err := store.WriteIfNotExists(ctx, "a.txt", []byte("1")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("WriteIfNotExists after Close = %v, want ErrClosed", err)
 	}
 }
 
@@ -498,5 +548,14 @@ func TestBuildOperatorConfigStrictBackendRulesAndSFTPTempKeyFile(t *testing.T) {
 		redacted["sync_passphrase"] != "[REDACTED]" ||
 		redacted["bearer_token"] != "[REDACTED]" {
 		t.Fatalf("ScrubOptions failed unified redaction: %+v", redacted)
+	}
+
+	// 12. Mismatched non-zero CredentialVersion between profile and secret must fail-fast.
+	_, _, err = BuildOperatorConfig(
+		domain.BackupProfile{ID: pid, Name: "S3", Scheme: "s3", Bucket: "bkt", AccessKeyID: "ak", CredentialVersion: 2},
+		domain.BackupSecret{ProfileID: pid, SecretAccessKey: "sk", CredentialVersion: 1},
+	)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("mismatched CredentialVersion = %v, want ErrInvalidConfig", err)
 	}
 }

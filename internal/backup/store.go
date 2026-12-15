@@ -120,6 +120,11 @@ type ObjectStore interface {
 	Check(ctx context.Context) error
 	Read(ctx context.Context, objectPath string) ([]byte, error)
 	Write(ctx context.Context, objectPath string, data []byte) error
+	// WriteIfNotExists atomically creates objectPath with data ONLY if it does not
+	// already exist. Returns ErrConflict if the object already exists, or
+	// errors.ErrUnsupported if the underlying backend does not support atomic
+	// create-if-absent semantics.
+	WriteIfNotExists(ctx context.Context, objectPath string, data []byte) error
 	Delete(ctx context.Context, objectPath string) error
 	List(ctx context.Context, prefix string) ([]ObjectMeta, error)
 	Stat(ctx context.Context, objectPath string) (ObjectMeta, error)

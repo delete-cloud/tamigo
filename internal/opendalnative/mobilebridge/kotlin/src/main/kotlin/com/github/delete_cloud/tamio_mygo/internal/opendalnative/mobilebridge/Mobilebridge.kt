@@ -47,6 +47,12 @@ private class AndroidEngine : Engine {
         if (rc != TamioOpenDAL.OK) throw fail(rc, errBox)
     }
 
+    override fun writeIfNotExists(handle: Long, path: String, data: ByteArray) {
+        val errBox = arrayOfNulls<ByteArray>(1)
+        val rc = TamioOpenDAL.nativeWriteIfNotExists(handle, path.utf8(), data, errBox)
+        if (rc != TamioOpenDAL.OK) throw fail(rc, errBox)
+    }
+
     override fun delete(handle: Long, path: String) {
         val errBox = arrayOfNulls<ByteArray>(1)
         val rc = TamioOpenDAL.nativeDelete(handle, path.utf8(), errBox)

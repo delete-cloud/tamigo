@@ -47,16 +47,36 @@ type Config struct {
 	Now            func() time.Time // optional clock override for deterministic tests
 }
 
-// SyncResult summarizes one completed SyncOnce or ImportLegacyV2 execution.
+// SyncOptions configures optional pre-publish checks and CAS retry state for
+// Engine.SyncOnceWithOptions.
+type SyncOptions struct {
+	// BeforePublish, if non-nil, is called immediately before writing a new
+	// snapshot and device head to the remote ObjectStore. Returning a non-nil
+	// error (for example, store.ErrVaultGenerationMismatch when local sync-relevant
+	// vault state changed during remote fetch) aborts publishing so stale merges
+	// are never written to remote.
+	BeforePublish func(ctx context.Context) error
+
+	// PriorPublishedState optionally carries locally-authored SyncStamps from an
+	// earlier attempt in the same CAS retry loop whose remote publish succeeded
+	// before local VaultStore CAS commit failed. Merging these stamps into the
+	// reconciliation baseline ensures concurrent local edits/deletions to newly
+	// created items always win via monotonic timestamps instead of being clobbered
+	// by this device's own stale first-attempt snapshot.
+	PriorPublishedState *domain.SyncState
+}
+
+// SyncResult summarizes one completed SyncOnce, SyncOnceWithOptions, or ImportLegacyV2 execution.
 type SyncResult struct {
-	Merged      domain.SyncDocument
-	NextState   domain.SyncState
-	Changes     SyncChanges
-	Published   bool
-	SnapshotID  string
-	RemoteHeads int
-	PrunedCount int
-	GCErr       error
+	Merged              domain.SyncDocument
+	NextState           domain.SyncState
+	PublishedLocalState domain.SyncState
+	Changes             SyncChanges
+	Published           bool
+	SnapshotID          string
+	RemoteHeads         int
+	PrunedCount         int
+	GCErr               error
 }
 
 // Engine orchestrates race-free encrypted multi-device sync over any backup.ObjectStore.
@@ -134,6 +154,20 @@ func (e *Engine) SyncOnce(
 	local LocalSnapshot,
 	state domain.SyncState,
 	toggles domain.SyncKindToggles,
+) (SyncResult, error) {
+	return e.SyncOnceWithOptions(ctx, passphrase, local, state, toggles, SyncOptions{})
+}
+
+// SyncOnceWithOptions performs one full encrypted sync cycle with optional
+// pre-publish CAS guard (BeforePublish) and prior-attempt retry baseline
+// (PriorPublishedState).
+func (e *Engine) SyncOnceWithOptions(
+	ctx context.Context,
+	passphrase string,
+	local LocalSnapshot,
+	state domain.SyncState,
+	toggles domain.SyncKindToggles,
+	opts SyncOptions,
 ) (SyncResult, error) {
 	if passphrase == "" {
 		return SyncResult{}, ErrEmptyPassphrase
@@ -220,7 +254,11 @@ func (e *Engine) SyncOnce(
 	pinnedLive := CollectLiveRemoteIDs(remoteDocs)
 
 	// 3. Reconcile local snapshot against combined remote document.
-	outcome, err := MergeSnapshotWithPinned(local, state, combinedRemote, pinnedLive, toggles, now)
+	effectiveState := state
+	if opts.PriorPublishedState != nil {
+		effectiveState = MergeRetrySyncState(state, *opts.PriorPublishedState)
+	}
+	outcome, err := MergeSnapshotWithPinned(local, effectiveState, combinedRemote, pinnedLive, toggles, now)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -239,27 +277,36 @@ func (e *Engine) SyncOnce(
 	}
 
 	var publishedID string
+	publishedLocal := domain.NewSyncState()
 	if needPublish {
 		e.publishMu.Lock()
+		if opts.BeforePublish != nil {
+			if err := opts.BeforePublish(ctx); err != nil {
+				e.publishMu.Unlock()
+				return SyncResult{}, err
+			}
+		}
 		publishedID, err = e.publishLocked(ctx, gen, masterKey, ownPrevHead, outcome.Document, now)
 		e.publishMu.Unlock()
 		if err != nil {
 			return SyncResult{}, err
 		}
+		publishedLocal = outcome.PublishedLocalState
 	}
 
 	// 5. Run safe GC (own device only; non-fatal if GC fails after merge/publish already succeeded).
 	pruned, gcErr := e.RunGC(ctx, masterKey)
 
 	return SyncResult{
-		Merged:      outcome.Document,
-		NextState:   outcome.NextState,
-		Changes:     outcome.Changes,
-		Published:   needPublish,
-		SnapshotID:  publishedID,
-		RemoteHeads: len(heads),
-		PrunedCount: pruned,
-		GCErr:       gcErr,
+		Merged:              outcome.Document,
+		NextState:           outcome.NextState,
+		PublishedLocalState: publishedLocal,
+		Changes:             outcome.Changes,
+		Published:           needPublish,
+		SnapshotID:          publishedID,
+		RemoteHeads:         len(heads),
+		PrunedCount:         pruned,
+		GCErr:               gcErr,
 	}, nil
 }
 
@@ -483,23 +530,50 @@ func (e *Engine) ensureRepoAndMasterKey(ctx context.Context, passphrase string, 
 			clear(masterKey)
 			return nil, fmt.Errorf("syncengine: marshal repo metadata: %w", merr)
 		}
-		if werr := e.store.Write(ctx, RepoMetadataPath, metaBytes); werr != nil {
+		werr := e.store.WriteIfNotExists(ctx, RepoMetadataPath, metaBytes)
+		switch {
+		case werr == nil:
+			return masterKey, nil
+		case errors.Is(werr, backup.ErrConflict):
+			// Another device atomically bootstrapped repo.json first; discard our
+			// local salt/key and adopt the winning metadata so all devices converge.
+			clear(masterKey)
+			winningRaw, rerr := e.store.Read(ctx, RepoMetadataPath)
+			if rerr != nil {
+				return nil, fmt.Errorf("syncengine: read winning repo metadata after conflict: %w", rerr)
+			}
+			raw = winningRaw
+		case errors.Is(werr, errors.ErrUnsupported):
+			// Backend does not support conditional create-if-absent (e.g. OAuth2 drives).
+			// Re-read first so an already-created repo.json is never overwritten; only
+			// fall back to Write + verify-after-write if still absent.
+			existingRaw, rerr := e.store.Read(ctx, RepoMetadataPath)
+			if rerr == nil {
+				clear(masterKey)
+				raw = existingRaw
+			} else if !errors.Is(rerr, backup.ErrNotFound) {
+				clear(masterKey)
+				return nil, fmt.Errorf("syncengine: re-check repo metadata after unsupported if_not_exists: %w", rerr)
+			} else {
+				if ferr := e.store.Write(ctx, RepoMetadataPath, metaBytes); ferr != nil {
+					clear(masterKey)
+					return nil, fmt.Errorf("syncengine: write repo metadata (fallback): %w", ferr)
+				}
+				confirmedRaw, cerr := e.store.Read(ctx, RepoMetadataPath)
+				if cerr != nil {
+					clear(masterKey)
+					return nil, fmt.Errorf("syncengine: verify repo metadata after fallback bootstrap: %w", cerr)
+				}
+				if bytes.Equal(confirmedRaw, metaBytes) {
+					return masterKey, nil
+				}
+				clear(masterKey)
+				raw = confirmedRaw
+			}
+		default:
 			clear(masterKey)
 			return nil, fmt.Errorf("syncengine: write repo metadata: %w", werr)
 		}
-		// Verify-after-write: if another device concurrently bootstrapped repo.json
-		// with a different salt and won the race, adopt its winning metadata so all
-		// devices converge on a single masterKey instead of split-braining heads/.
-		confirmedRaw, rerr := e.store.Read(ctx, RepoMetadataPath)
-		if rerr != nil {
-			clear(masterKey)
-			return nil, fmt.Errorf("syncengine: verify repo metadata after bootstrap: %w", rerr)
-		}
-		if bytes.Equal(confirmedRaw, metaBytes) {
-			return masterKey, nil
-		}
-		clear(masterKey)
-		raw = confirmedRaw
 	}
 
 	var meta domain.SyncRepoMetadata

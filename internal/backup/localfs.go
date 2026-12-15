@@ -218,6 +218,54 @@ func (s *LocalFSStore) Write(ctx context.Context, objectPath string, data []byte
 	return nil
 }
 
+// WriteIfNotExists atomically creates objectPath using O_CREATE|O_EXCL|O_WRONLY
+// so concurrent creators never overwrite an existing file. Returns ErrConflict
+// if objectPath already exists.
+func (s *LocalFSStore) WriteIfNotExists(ctx context.Context, objectPath string, data []byte) error {
+	if err := s.checkOpen(ctx); err != nil {
+		return err
+	}
+	norm, full, err := s.resolveJailedPath(objectPath)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(full)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("backup: mkdir %s: %w", norm, err)
+	}
+	if err := verifyNoSymlinkEscape(s.root, dir); err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: %s", ErrConflict, norm)
+		}
+		return fmt.Errorf("backup: create exclusive %s: %w", norm, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(full)
+		}
+	}()
+
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("backup: write exclusive %s: %w", norm, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("backup: sync exclusive %s: %w", norm, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("backup: close exclusive %s: %w", norm, err)
+	}
+	cleanup = false
+	return nil
+}
+
 // Delete removes objectPath if it exists (idempotent, matching OpenDAL semantics).
 func (s *LocalFSStore) Delete(ctx context.Context, objectPath string) error {
 	if err := s.checkOpen(ctx); err != nil {

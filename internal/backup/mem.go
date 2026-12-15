@@ -112,6 +112,33 @@ func (m *MemStore) Write(ctx context.Context, objectPath string, data []byte) er
 	return nil
 }
 
+// WriteIfNotExists atomically writes data at objectPath only if it does not
+// already exist, returning ErrConflict otherwise.
+func (m *MemStore) WriteIfNotExists(ctx context.Context, objectPath string, data []byte) error {
+	norm, err := NormalizeObjectPath(objectPath)
+	if err != nil {
+		return err
+	}
+	if err := m.checkOp(ctx, "write_if_not_exists", norm); err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	if _, exists := m.objects[norm]; exists {
+		return fmt.Errorf("%w: %s", ErrConflict, norm)
+	}
+	m.objects[norm] = memObject{
+		data:         append([]byte(nil), data...),
+		etag:         hex.EncodeToString(sum[:]),
+		lastModified: m.now().UTC(),
+	}
+	return nil
+}
+
 // Delete removes objectPath if present (idempotent, matching OpenDAL semantics).
 func (m *MemStore) Delete(ctx context.Context, objectPath string) error {
 	norm, err := NormalizeObjectPath(objectPath)

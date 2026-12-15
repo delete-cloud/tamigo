@@ -789,45 +789,22 @@ func TestBootstrapRepoRaceAdoptsWinningMetadata(t *testing.T) {
 	devA.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "from-a", RemoteAddress: "10.0.0.1", RemotePort: "22"}}
 	devB.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "from-b", RemoteAddress: "10.0.0.2", RemotePort: "22"}}
 
-	// Pause devA right after it writes repo.json? Better: let both read ErrNotFound,
-	// let devA write repo.json, then let devB overwrite repo.json BEFORE devA proceeds past ensureRepoAndMasterKey.
-	var (
-		bStarted atomic.Bool
-		aWrote   = make(chan struct{})
-		bDone    = make(chan struct{})
-		firstWr  atomic.Bool
-	)
+	// Let devA read ErrNotFound, then let devB create repo.json BEFORE devA's
+	// WriteIfNotExists executes — proving devA receives ErrConflict and adopts devB's salt.
+	var firstWr atomic.Bool
 	store.FaultHook = func(_ context.Context, op, objectPath string) error {
-		if op == "write" && objectPath == RepoMetadataPath && firstWr.CompareAndSwap(false, true) {
-			// Wait until devB has overwritten repo.json right after this write?
-			// Signal main goroutine to trigger devB on next read of repo.json or after write.
-			go func() {
-				<-aWrote
-				if bStarted.CompareAndSwap(false, true) {
-					// Overwrite repo.json with a fresh distinct salt (simulating concurrent Device B bootstrap).
-					metaB, _, err := (testCodec{}).DeriveRepoMetadata(pass, domain.KDFParams{
-						Algorithm: "argon2id",
-						Time:      3,
-						MemoryKiB: 32 * 1024,
-						Threads:   2,
-						Salt:      []byte("bbbbbbbbbbbbbbbb"),
-					})
-					if err == nil {
-						bBytes, _ := json.Marshal(metaB)
-						_ = store.Write(context.Background(), RepoMetadataPath, bBytes)
-					}
-					close(bDone)
-				}
-			}()
-		}
-		if op == "read" && objectPath == RepoMetadataPath && firstWr.Load() {
-			// devA is re-reading repo.json after writing it; ensure devB's overwrite happened first.
-			select {
-			case <-aWrote:
-			default:
-				close(aWrote)
+		if op == "write_if_not_exists" && objectPath == RepoMetadataPath && firstWr.CompareAndSwap(false, true) {
+			metaB, _, err := (testCodec{}).DeriveRepoMetadata(pass, domain.KDFParams{
+				Algorithm: "argon2id",
+				Time:      3,
+				MemoryKiB: 32 * 1024,
+				Threads:   2,
+				Salt:      []byte("bbbbbbbbbbbbbbbb"),
+			})
+			if err == nil {
+				bBytes, _ := json.Marshal(metaB)
+				_ = store.Write(context.Background(), RepoMetadataPath, bBytes)
 			}
-			<-bDone
 		}
 		return nil
 	}
@@ -987,4 +964,384 @@ func TestPostPublishGCFailurePreservesSyncResultAndRejectsPipeDeviceID(t *testin
 	if len(r2.NextState.Machines) != 2 {
 		t.Fatalf("expected intact NextState with 2 machines, got %d", len(r2.NextState.Machines))
 	}
+}
+
+func TestGhosttyConfigClearPropagatesCrossDevice(t *testing.T) {
+	store := backup.NewMemStore()
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	pass := "ghostty-clear-passphrase"
+
+	devA := newDevice(t, "dev-a", store, &now)
+	devB := newDevice(t, "dev-b", store, &now)
+
+	prefsToSlice := func(p domain.Preferences) []domain.PreferenceItem {
+		m := domain.PreferencesToSyncItems(p)
+		out := make([]domain.PreferenceItem, 0, len(m))
+		for _, it := range m {
+			out = append(out, it)
+		}
+		return out
+	}
+	sliceToMap := func(items []domain.PreferenceItem) map[string]domain.PreferenceItem {
+		out := make(map[string]domain.PreferenceItem, len(items))
+		for _, it := range items {
+			out[it.Key] = it
+		}
+		return out
+	}
+
+	// Step 1: Device A sets GhosttyConfig and syncs.
+	prefsA := domain.DefaultPreferences()
+	prefsA.GhosttyConfig = []byte("font-family = Berkeley Mono\n")
+	devA.local.Preferences = prefsToSlice(prefsA)
+	devA.sync(t, pass)
+
+	// Step 2: Device B syncs and adopts Device A's GhosttyConfig.
+	now = now.Add(5 * time.Second)
+	prefsB := domain.DefaultPreferences()
+	devB.local.Preferences = prefsToSlice(prefsB)
+	devB.sync(t, pass)
+	prefsB = domain.ApplySyncItemsToPreferences(prefsB, sliceToMap(devB.local.Preferences))
+	if string(prefsB.GhosttyConfig) != "font-family = Berkeley Mono\n" {
+		t.Fatalf("Device B did not adopt initial GhosttyConfig: got %q", prefsB.GhosttyConfig)
+	}
+
+	// Step 3: Device A clears GhosttyConfig ([]byte{}) and syncs.
+	now = now.Add(10 * time.Second)
+	prefsA.GhosttyConfig = []byte{}
+	devA.local.Preferences = prefsToSlice(prefsA)
+	devA.sync(t, pass)
+
+	// Step 4: Device B syncs and MUST have its GhosttyConfig cleared!
+	now = now.Add(10 * time.Second)
+	devB.sync(t, pass)
+	prefsB = domain.ApplySyncItemsToPreferences(prefsB, sliceToMap(devB.local.Preferences))
+	if prefsB.GhosttyConfig == nil || len(prefsB.GhosttyConfig) != 0 {
+		t.Fatalf("Device B GhosttyConfig was NOT cleared cross-device: got %#v (%q)", prefsB.GhosttyConfig, prefsB.GhosttyConfig)
+	}
+}
+
+func TestBootstrapRaceAWriteThenReadFollowedByBWriteAttemptDoesNotOverwriteA(t *testing.T) {
+	store := backup.NewMemStore()
+	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	pass := "codex-c1-bootstrap-race-pass"
+
+	devA := newDevice(t, "dev-a", store, &now)
+	devB := newDevice(t, "dev-b", store, &now)
+	devA.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "srv-a", RemoteAddress: "10.0.0.1", RemotePort: "22"}}
+	devB.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "srv-b", RemoteAddress: "10.0.0.2", RemotePort: "22"}}
+
+	// Simulate exact Codex C1 interleaving:
+	// 1. Both B and A read repo.json -> both see ErrNotFound.
+	// 2. A finishes writing repo.json (salt A), verifies it, and publishes heads/dev-a.json.
+	// 3. ONLY AFTER A has completely finished bootstrapping, B attempts to write repo.json (salt B).
+	// With unconditional Write, B overwrites A's repo.json and split-brains the repo!
+	// With WriteIfNotExists, B MUST get ErrConflict, preserve A's salt, and adopt A's repo.json!
+	var (
+		bReadMissing = make(chan struct{})
+		aFinished    = make(chan struct{})
+		bHookArmed   atomic.Bool
+	)
+	bHookArmed.Store(true)
+
+	// Start devB on a goroutine: pause devB right after its initial Read(repo.json) returns ErrNotFound,
+	// before devB attempts to write repo.json.
+	store.FaultHook = func(_ context.Context, op, objectPath string) error {
+		if (op == "write" || op == "write_if_not_exists") && objectPath == RepoMetadataPath && bHookArmed.CompareAndSwap(true, false) {
+			close(bReadMissing)
+			<-aFinished
+		}
+		return nil
+	}
+
+	bErrCh := make(chan error, 1)
+	go func() {
+		resB, err := devB.engine.SyncOnce(context.Background(), pass, devB.local, devB.state, devB.toggles)
+		if err == nil {
+			devB.applyChanges(resB.Changes)
+			devB.state = resB.NextState
+		}
+		bErrCh <- err
+	}()
+
+	<-bReadMissing
+
+	// Now devA runs completely from empty repo -> writes repo.json with salt A and publishes head A.
+	devA.sync(t, pass)
+	rawAfterA, err := store.Read(context.Background(), RepoMetadataPath)
+	if err != nil {
+		t.Fatalf("read repo.json after A: %v", err)
+	}
+	var metaA domain.SyncRepoMetadata
+	if err := json.Unmarshal(rawAfterA, &metaA); err != nil {
+		t.Fatalf("unmarshal metaA: %v", err)
+	}
+
+	// Unblock devB so it now attempts to write repo.json with salt B.
+	close(aFinished)
+	if err := <-bErrCh; err != nil {
+		t.Fatalf("devB SyncOnce failed after conflict: %v", err)
+	}
+
+	// Verify repo.json STILL has A's exact salt (B did NOT overwrite A!).
+	rawAfterB, err := store.Read(context.Background(), RepoMetadataPath)
+	if err != nil {
+		t.Fatalf("read repo.json after B: %v", err)
+	}
+	var metaFinal domain.SyncRepoMetadata
+	if err := json.Unmarshal(rawAfterB, &metaFinal); err != nil {
+		t.Fatalf("unmarshal metaFinal: %v", err)
+	}
+	if string(metaFinal.KDF.Salt) != string(metaA.KDF.Salt) {
+		t.Fatalf("devB OVERWROTE devA's repo.json salt! A=%x final=%x", metaA.KDF.Salt, metaFinal.KDF.Salt)
+	}
+
+	// Both devices must cleanly read each other's heads without ErrTamperedHead and converge to 2 machines.
+	now = now.Add(5 * time.Second)
+	devA.sync(t, pass)
+	if len(devA.local.Machines) != 2 || len(devB.local.Machines) != 2 {
+		t.Fatalf("convergence failed: devA=%d devB=%d machines, want 2 each", len(devA.local.Machines), len(devB.local.Machines))
+	}
+}
+
+func TestBootstrapUnsupportedWriteIfNotExistsAdoptsExistingAndBootstrapsEmpty(t *testing.T) {
+	store := backup.NewMemStore()
+	now := time.Date(2026, 12, 15, 11, 30, 0, 0, time.UTC)
+	pass := "unsupported-if-not-exists-pass"
+
+	// Force WriteIfNotExists to return errors.ErrUnsupported (like OAuth2/B2 backends).
+	store.FaultHook = func(_ context.Context, op, _ string) error {
+		if op == "write_if_not_exists" {
+			return errors.ErrUnsupported
+		}
+		return nil
+	}
+
+	devA := newDevice(t, "dev-a", store, &now)
+	devA.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "srv-a", RemoteAddress: "10.0.0.1", RemotePort: "22"}}
+	devA.sync(t, pass)
+
+	// Read repo.json created by A.
+	rawA, err := store.Read(context.Background(), RepoMetadataPath)
+	if err != nil {
+		t.Fatalf("read repo.json: %v", err)
+	}
+	var metaA domain.SyncRepoMetadata
+	if err := json.Unmarshal(rawA, &metaA); err != nil {
+		t.Fatalf("unmarshal metaA: %v", err)
+	}
+
+	// Simulate devB reading ErrNotFound first, then hitting ErrUnsupported on WriteIfNotExists
+	// after A already wrote repo.json: B MUST re-read and adopt A's salt, NEVER overwrite A!
+	var injectedFirstNotFound atomic.Bool
+	store.FaultHook = func(_ context.Context, op, objectPath string) error {
+		if op == "read" && objectPath == RepoMetadataPath && injectedFirstNotFound.CompareAndSwap(false, true) {
+			return backup.ErrNotFound
+		}
+		if op == "write_if_not_exists" {
+			return errors.ErrUnsupported
+		}
+		return nil
+	}
+	devB := newDevice(t, "dev-b", store, &now)
+	devB.local.Machines = []domain.Machine{{ID: uuid.New(), Name: "srv-b", RemoteAddress: "10.0.0.2", RemotePort: "22"}}
+	devB.sync(t, pass)
+
+	rawAfterB, err := store.Read(context.Background(), RepoMetadataPath)
+	if err != nil {
+		t.Fatalf("read repo.json after B: %v", err)
+	}
+	var metaAfterB domain.SyncRepoMetadata
+	if err := json.Unmarshal(rawAfterB, &metaAfterB); err != nil {
+		t.Fatalf("unmarshal metaAfterB: %v", err)
+	}
+	if string(metaAfterB.KDF.Salt) != string(metaA.KDF.Salt) {
+		t.Fatalf("fallback overwrote existing repo.json salt! A=%x afterB=%x", metaA.KDF.Salt, metaAfterB.KDF.Salt)
+	}
+	if len(devB.local.Machines) != 2 {
+		t.Fatalf("expected devB to converge to 2 machines, got %d", len(devB.local.Machines))
+	}
+}
+
+func TestFirstSyncCASRetryDoesNotClobberConcurrentLocalEditOrDelete(t *testing.T) {
+	t.Run("BeforePublish aborts stale merge when brand-new server edited during fetch", func(t *testing.T) {
+		objStore := backup.NewMemStore()
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		pass := "codex-c2-before-publish-pass"
+
+		// Remote already has Device B's server.
+		devB := newDevice(t, "dev-b", objStore, &now)
+		mRemote := domain.Machine{ID: uuid.New(), Name: "remote-b", RemoteAddress: "10.0.0.20", RemotePort: "22"}
+		devB.local.Machines = []domain.Machine{mRemote}
+		devB.sync(t, pass)
+
+		// Device A has a brand-new server u1 with NO prior SyncStamp.
+		devA := newDevice(t, "dev-a", objStore, &now)
+		u1 := uuid.New()
+		devA.local.Machines = []domain.Machine{{
+			ID: u1, Name: "before", RemoteAddress: "10.0.0.10", RemotePort: "22",
+		}}
+
+		var localSyncGen atomic.Uint64
+		localSyncGen.Store(1)
+
+		// While attempt 1 is fetching remote heads, the user edits u1 from "before" to "after"!
+		var editedDuringFetch atomic.Bool
+		var snapshotWrites atomic.Int32
+		objStore.FaultHook = func(_ context.Context, op, objectPath string) error {
+			if op == "list" && objectPath == HeadsPrefix && editedDuringFetch.CompareAndSwap(false, true) {
+				devA.local.Machines[0].Name = "after"
+				localSyncGen.Add(1)
+			}
+			if op == "write" && strings.HasPrefix(objectPath, SnapshotsPrefix) {
+				snapshotWrites.Add(1)
+			}
+			return nil
+		}
+
+		errGenMismatch := errors.New("simulated syncGen mismatch")
+		var priorPublished *domain.SyncState
+		var finalRes SyncResult
+		for attempt := range 3 {
+			genBefore := localSyncGen.Load()
+			snap := LocalSnapshot{Machines: append([]domain.Machine(nil), devA.local.Machines...)}
+			res, err := devA.engine.SyncOnceWithOptions(
+				context.Background(), pass, snap, devA.state, devA.toggles,
+				SyncOptions{
+					BeforePublish: func(context.Context) error {
+						if localSyncGen.Load() != genBefore {
+							return errGenMismatch
+						}
+						return nil
+					},
+					PriorPublishedState: priorPublished,
+				},
+			)
+			if errors.Is(err, errGenMismatch) {
+				if attempt == 0 && snapshotWrites.Load() != 0 {
+					t.Fatalf("BeforePublish failed to prevent stale snapshot publish: writes=%d", snapshotWrites.Load())
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("attempt %d SyncOnceWithOptions: %v", attempt, err)
+			}
+			devA.applyChanges(res.Changes)
+			devA.state = res.NextState
+			finalRes = res
+			break
+		}
+
+		if !finalRes.Published {
+			t.Fatal("expected attempt 2 to publish")
+		}
+		if snapshotWrites.Load() != 1 {
+			t.Fatalf("expected exactly 1 snapshot published (only fresh attempt 2), got %d", snapshotWrites.Load())
+		}
+		gotU1, ok := findMachine(devA.local.Machines, u1)
+		if !ok || gotU1.Name != "after" {
+			t.Fatalf("user edit to brand-new server u1 was clobbered: got (%+v, ok=%v), want Name=after", gotU1, ok)
+		}
+		if _, ok := findMachine(devA.local.Machines, mRemote.ID); !ok {
+			t.Fatal("remote machine from devB was not adopted")
+		}
+	})
+
+	t.Run("Post-publish CAS retry preserves concurrent edit to brand-new server even at identical clock", func(t *testing.T) {
+		objStore := backup.NewMemStore()
+		// Keep clock completely frozen across attempt 1 and attempt 2 to prove monotonic stamp beats tie!
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		pass := "codex-c2-post-publish-pass"
+
+		// Remote already has Device B's server.
+		devB := newDevice(t, "dev-b", objStore, &now)
+		mRemote := domain.Machine{ID: uuid.New(), Name: "remote-b", RemoteAddress: "10.0.0.20", RemotePort: "22"}
+		devB.local.Machines = []domain.Machine{mRemote}
+		devB.sync(t, pass)
+
+		// Device A has brand-new server u1 (Name: "before") with EMPTY SyncState (no prior stamp).
+		devA := newDevice(t, "dev-a", objStore, &now)
+		u1 := uuid.New()
+		devA.local.Machines = []domain.Machine{{
+			ID: u1, Name: "before", RemoteAddress: "10.0.0.10", RemotePort: "22",
+		}}
+
+		// Attempt 1 publishes u1="before" to remote, THEN local edit happens BEFORE local CAS commit!
+		res1, err := devA.engine.SyncOnceWithOptions(
+			context.Background(), pass, devA.local, devA.state, devA.toggles, SyncOptions{},
+		)
+		if err != nil {
+			t.Fatalf("attempt 1 SyncOnceWithOptions: %v", err)
+		}
+		if !res1.Published {
+			t.Fatal("expected attempt 1 to publish")
+		}
+		// Simulate CAS failure: devA.state is NOT updated (still empty!), mRemote is NOT applied yet,
+		// AND the user edited u1 locally to "after" while publish was in flight!
+		devA.local.Machines[0].Name = "after"
+
+		// Attempt 2 retries with PriorPublishedState from attempt 1 (still with empty devA.state and same clock!).
+		prior := res1.PublishedLocalState
+		res2, err := devA.engine.SyncOnceWithOptions(
+			context.Background(), pass, devA.local, devA.state, devA.toggles,
+			SyncOptions{PriorPublishedState: &prior},
+		)
+		if err != nil {
+			t.Fatalf("attempt 2 SyncOnceWithOptions: %v", err)
+		}
+		devA.applyChanges(res2.Changes)
+		devA.state = res2.NextState
+
+		// User's concurrent edit "after" MUST survive locally AND on remote (Device B receives "after")!
+		gotU1, ok := findMachine(devA.local.Machines, u1)
+		if !ok || gotU1.Name != "after" {
+			t.Fatalf("post-publish CAS retry CLOBBERED user edit: got (%+v, ok=%v), want Name=after", gotU1, ok)
+		}
+		// Remote item from Device B MUST still be adopted (not falsely tombstoned)!
+		if _, ok := findMachine(devA.local.Machines, mRemote.ID); !ok {
+			t.Fatal("remote machine mRemote was lost / falsely tombstoned during retry")
+		}
+		// Verify Device B also receives "after"!
+		devB.sync(t, pass)
+		gotOnB, ok := findMachine(devB.local.Machines, u1)
+		if !ok || gotOnB.Name != "after" {
+			t.Fatalf("Device B did not receive winning edit 'after': got (%+v, ok=%v)", gotOnB, ok)
+		}
+	})
+
+	t.Run("Post-publish CAS retry preserves concurrent deletion of brand-new server", func(t *testing.T) {
+		objStore := backup.NewMemStore()
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		pass := "codex-c2-post-publish-delete-pass"
+
+		devA := newDevice(t, "dev-a", objStore, &now)
+		u1 := uuid.New()
+		devA.local.Machines = []domain.Machine{{
+			ID: u1, Name: "ephemeral", RemoteAddress: "10.0.0.99", RemotePort: "22",
+		}}
+
+		// Attempt 1 publishes u1 to remote; user DELETES u1 before local CAS commits.
+		res1, err := devA.engine.SyncOnceWithOptions(
+			context.Background(), pass, devA.local, devA.state, devA.toggles, SyncOptions{},
+		)
+		if err != nil {
+			t.Fatalf("attempt 1: %v", err)
+		}
+		devA.local.Machines = nil // deleted locally before CAS
+
+		prior := res1.PublishedLocalState
+		res2, err := devA.engine.SyncOnceWithOptions(
+			context.Background(), pass, devA.local, devA.state, devA.toggles,
+			SyncOptions{PriorPublishedState: &prior},
+		)
+		if err != nil {
+			t.Fatalf("attempt 2: %v", err)
+		}
+		devA.applyChanges(res2.Changes)
+		devA.state = res2.NextState
+
+		if _, ok := findMachine(devA.local.Machines, u1); ok {
+			t.Fatal("post-publish CAS retry resurrected deleted brand-new server u1!")
+		}
+	})
 }

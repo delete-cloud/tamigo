@@ -41,6 +41,14 @@ internal object TamioOpenDAL {
     ): Int
 
     @JvmStatic
+    external fun nativeWriteIfNotExists(
+        handle: Long,
+        pathUtf8: ByteArray,
+        data: ByteArray,
+        outErrUtf8: Array<ByteArray?>,
+    ): Int
+
+    @JvmStatic
     external fun nativeDelete(handle: Long, pathUtf8: ByteArray, outErrUtf8: Array<ByteArray?>): Int
 
     @JvmStatic

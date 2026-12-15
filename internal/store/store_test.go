@@ -3,8 +3,10 @@ package store_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -696,5 +698,286 @@ func TestVaultStoreRejectsSymlinkVaultFile(t *testing.T) {
 	ks := store.NewMemoryKeyStore()
 	if _, err := store.OpenVault(dir, ks); err == nil {
 		t.Fatal("OpenVault followed symlink vault.enc; expected error")
+	}
+}
+
+func TestVaultStoreRecordMachineConnectionAndSyncGenerationIsolation(t *testing.T) {
+	dir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+	vs, err := store.OpenVault(dir, ks, store.WithDebounce(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vs.Close()
+
+	m := domain.Machine{
+		ID:            uuid.New(),
+		RemoteAddress: "10.0.0.10",
+		RemotePort:    "22",
+		Name:          "OriginalName",
+		Comment:       "initial",
+	}
+	if err := vs.UpsertMachine(m); err != nil {
+		t.Fatalf("UpsertMachine: %v", err)
+	}
+	gen0 := vs.Generation()
+	syncGen0 := vs.SyncGeneration()
+
+	// Concurrent edit to machine Name/Comment before telemetry arrives.
+	edited := m
+	edited.Name = "EditedName"
+	edited.Comment = "user-updated"
+	if err := vs.UpsertMachine(edited); err != nil {
+		t.Fatalf("UpsertMachine edited: %v", err)
+	}
+	gen1 := vs.Generation()
+	syncGen1 := vs.SyncGeneration()
+	if syncGen1 <= syncGen0 || gen1 <= gen0 {
+		t.Fatalf("expected both Generation and SyncGeneration to advance: gen %d->%d syncGen %d->%d", gen0, gen1, syncGen0, syncGen1)
+	}
+
+	// RecordMachineConnection must update ONLY LastConnection & LastBanner,
+	// preserving EditedName/user-updated, bumping Generation (for disk flush),
+	// and NOT bumping SyncGeneration!
+	connTime := time.Date(2026, 12, 15, 12, 30, 0, 0, time.UTC)
+	if err := vs.RecordMachineConnection(m.ID, connTime, "  SSH-2.0-OpenSSH_9.9  "); err != nil {
+		t.Fatalf("RecordMachineConnection: %v", err)
+	}
+	if vs.SyncGeneration() != syncGen1 {
+		t.Fatalf("RecordMachineConnection bumped SyncGeneration: got %d, want %d", vs.SyncGeneration(), syncGen1)
+	}
+	if vs.Generation() <= gen1 {
+		t.Fatalf("RecordMachineConnection did not bump Generation for persistence: got %d, want > %d", vs.Generation(), gen1)
+	}
+
+	got, err := vs.Machine(m.ID)
+	if err != nil {
+		t.Fatalf("Machine: %v", err)
+	}
+	if got.Name != "EditedName" || got.Comment != "user-updated" {
+		t.Fatalf("RecordMachineConnection clobbered concurrent machine edits: %+v", got)
+	}
+	if !got.LastConnection.Equal(connTime) || got.LastBanner != "SSH-2.0-OpenSSH_9.9" {
+		t.Fatalf("RecordMachineConnection telemetry mismatch: lastConn=%v banner=%q", got.LastConnection, got.LastBanner)
+	}
+
+	// ApplySyncBatchCASBySyncGen MUST SUCCEED using syncGen1 despite telemetry having bumped Generation()!
+	// And applying a remote update to m MUST preserve the live local LastConnection/LastBanner!
+	remoteM := edited
+	remoteM.Comment = "from-remote"
+	remoteM.LastConnection = time.Time{}
+	remoteM.LastBanner = ""
+	if err := vs.ApplySyncBatchCASBySyncGen(syncGen1, func(d *store.VaultData) {
+		store.ApplyBatchToVaultData(d, store.SyncApplyBatch{
+			Machines: []domain.SyncChange[domain.Machine]{
+				{Kind: domain.SyncChangePut, ID: remoteM.ID, Value: &remoteM},
+			},
+			NextSyncState: d.SyncState,
+		})
+	}); err != nil {
+		t.Fatalf("ApplySyncBatchCASBySyncGen failed after pure telemetry update: %v", err)
+	}
+	gotAfterSync, err := vs.Machine(m.ID)
+	if err != nil {
+		t.Fatalf("Machine after sync: %v", err)
+	}
+	if gotAfterSync.Comment != "from-remote" {
+		t.Fatalf("remote comment not applied: %+v", gotAfterSync)
+	}
+	if !gotAfterSync.LastConnection.Equal(connTime) || gotAfterSync.LastBanner != "SSH-2.0-OpenSSH_9.9" {
+		t.Fatalf("ApplySyncBatchCASBySyncGen clobbered mid-sync telemetry: %+v", gotAfterSync)
+	}
+
+	// ApplySyncBatchCASBySyncGen with stale syncGen1 must now fail.
+	invoked := false
+	if err := vs.ApplySyncBatchCASBySyncGen(syncGen1, func(d *store.VaultData) { invoked = true }); !errors.Is(err, store.ErrVaultGenerationMismatch) {
+		t.Fatalf("ApplySyncBatchCASBySyncGen(stale) = %v, want ErrVaultGenerationMismatch", err)
+	}
+	if invoked {
+		t.Fatal("ApplySyncBatchCASBySyncGen invoked callback on mismatch")
+	}
+
+	// Delete machine -> RecordMachineConnection MUST be a no-op and NEVER resurrect it!
+	if err := vs.DeleteMachine(m.ID); err != nil {
+		t.Fatalf("DeleteMachine: %v", err)
+	}
+	genAfterDelete := vs.Generation()
+	syncGenAfterDelete := vs.SyncGeneration()
+	if err := vs.RecordMachineConnection(m.ID, connTime.Add(time.Minute), "SSH-2.0-Zombie"); err != nil {
+		t.Fatalf("RecordMachineConnection on deleted machine: %v", err)
+	}
+	if _, err := vs.Machine(m.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("RecordMachineConnection resurrected deleted machine! err=%v", err)
+	}
+	if vs.Generation() != genAfterDelete || vs.SyncGeneration() != syncGenAfterDelete {
+		t.Fatalf("no-op RecordMachineConnection bumped generations: gen %d->%d syncGen %d->%d",
+			genAfterDelete, vs.Generation(), syncGenAfterDelete, vs.SyncGeneration())
+	}
+}
+
+func TestVaultStoreAtomicBackupProfileAndSecretVersionBinding(t *testing.T) {
+	dir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+	vs, err := store.OpenVault(dir, ks, store.WithDebounce(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer vs.Close()
+
+	// Empty store returns ok=false.
+	if _, _, ok := vs.ActiveBackupProfileWithSecret(); ok {
+		t.Fatal("expected ActiveBackupProfileWithSecret() ok=false on empty vault")
+	}
+
+	pid := uuid.New()
+	p1 := domain.BackupProfile{
+		ID:          pid,
+		Name:        "Primary S3",
+		Scheme:      "s3",
+		Bucket:      "bucket-v1",
+		Endpoint:    "https://v1.s3.example.com",
+		AccessKeyID: "AK-V1",
+	}
+	s1 := domain.BackupSecret{
+		ProfileID:       pid,
+		SecretAccessKey: "SECRET-v1",
+	}
+	syncGenBefore := vs.SyncGeneration()
+	if err := vs.SaveBackupProfileAndSecret(p1, &s1); err != nil {
+		t.Fatalf("SaveBackupProfileAndSecret v1: %v", err)
+	}
+	if vs.SyncGeneration() != syncGenBefore {
+		t.Fatalf("SaveBackupProfileAndSecret should be device-local (not bump SyncGeneration)")
+	}
+
+	gotP, gotS, ok := vs.ActiveBackupProfileWithSecret()
+	if !ok {
+		t.Fatal("ActiveBackupProfileWithSecret returned ok=false after save")
+	}
+	if gotP.CredentialVersion != 1 || gotS.CredentialVersion != 1 {
+		t.Fatalf("expected CredentialVersion=1 on both, got profile=%d secret=%d", gotP.CredentialVersion, gotS.CredentialVersion)
+	}
+	if gotP.Endpoint != "https://v1.s3.example.com" || gotS.SecretAccessKey != "SECRET-v1" {
+		t.Fatalf("unexpected v1 pair: prof=%+v sec=%s", gotP, gotS)
+	}
+
+	// Concurrent writer rotating endpoint+secret atomically while reader polls:
+	// reader must NEVER observe endpoint-vN paired with secret-vM (N != M)!
+	const iterations = 100
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 2; i <= iterations; i++ {
+			tag := fmt.Sprintf("v%d", i)
+			p := domain.BackupProfile{
+				ID:          pid,
+				Name:        "Primary S3",
+				Scheme:      "s3",
+				Bucket:      "bucket-" + tag,
+				Endpoint:    "https://" + tag + ".s3.example.com",
+				AccessKeyID: "AK-" + tag,
+			}
+			sec := domain.BackupSecret{
+				ProfileID:       pid,
+				SecretAccessKey: "SECRET-" + tag,
+			}
+			if err := vs.SaveBackupProfileAndSecret(p, &sec); err != nil {
+				errCh <- fmt.Errorf("SaveBackupProfileAndSecret(%s): %w", tag, err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range iterations * 3 {
+			rp, rs, ok := vs.ActiveBackupProfileWithSecret()
+			if !ok {
+				errCh <- fmt.Errorf("ActiveBackupProfileWithSecret returned ok=false during concurrent rotation")
+				return
+			}
+			if rp.CredentialVersion != rs.CredentialVersion {
+				errCh <- fmt.Errorf("CredentialVersion mismatch: profile=%d secret=%d", rp.CredentialVersion, rs.CredentialVersion)
+				return
+			}
+			wantTag := strings.TrimPrefix(rp.Bucket, "bucket-")
+			if rs.SecretAccessKey != "SECRET-"+wantTag {
+				errCh <- fmt.Errorf("torn profile/secret pair observed: bucket=%s secret=%s", rp.Bucket, rs.SecretAccessKey)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	// ProfileID mismatch in SaveBackupProfileAndSecret must fail-fast without mutating either.
+	badSec := domain.BackupSecret{ProfileID: uuid.New(), SecretAccessKey: "WRONG"}
+	if err := vs.SaveBackupProfileAndSecret(p1, &badSec); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("mismatched profileId = %v, want ErrValidation", err)
+	}
+
+	// Version persistence across Flush + OpenVault.
+	if err := vs.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	vs2, err := store.OpenVault(dir, ks)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer vs2.Close()
+	rp2, rs2, ok := vs2.ActiveBackupProfileWithSecret()
+	if !ok || rp2.CredentialVersion != iterations || rs2.CredentialVersion != iterations {
+		t.Fatalf("reopened pair mismatch: ok=%v profVer=%d secVer=%d want %d", ok, rp2.CredentialVersion, rs2.CredentialVersion, iterations)
+	}
+}
+
+func TestVaultStorePreservesEmptyGhosttyConfigBytesAcrossFlush(t *testing.T) {
+	dir := t.TempDir()
+	ks := store.NewMemoryKeyStore()
+	vs, err := store.OpenVault(dir, ks)
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	prefs := domain.DefaultPreferences()
+	prefs.GhosttyConfig = []byte{}
+	if err := vs.SetPreferences(prefs); err != nil {
+		t.Fatalf("SetPreferences: %v", err)
+	}
+	item := domain.PreferencesToSyncItems(prefs)[domain.PrefKeyGhosttyConfiguration]
+	if err := vs.UpsertPreferenceItem(item); err != nil {
+		t.Fatalf("UpsertPreferenceItem: %v", err)
+	}
+
+	// In-memory read must preserve non-nil empty []byte{}.
+	if got := vs.Preferences().GhosttyConfig; got == nil || len(got) != 0 {
+		t.Fatalf("in-memory Preferences.GhosttyConfig = %#v, want non-nil []byte{}", got)
+	}
+	gotItems := vs.PreferenceItems()
+	if len(gotItems) != 1 || gotItems[0].Value.Data == nil || len(gotItems[0].Value.Data) != 0 {
+		t.Fatalf("in-memory PreferenceItem.Value.Data = %#v, want non-nil []byte{}", gotItems)
+	}
+
+	if err := vs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopened vault from vault.enc must ALSO preserve non-nil empty []byte{}.
+	vs2, err := store.OpenVault(dir, ks)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer vs2.Close()
+	if got := vs2.Preferences().GhosttyConfig; got == nil || len(got) != 0 {
+		t.Fatalf("persisted Preferences.GhosttyConfig = %#v, want non-nil []byte{}", got)
+	}
+	gotItems2 := vs2.PreferenceItems()
+	if len(gotItems2) != 1 || gotItems2[0].Value.Data == nil || len(gotItems2[0].Value.Data) != 0 {
+		t.Fatalf("persisted PreferenceItem.Value.Data = %#v, want non-nil []byte{}", gotItems2)
 	}
 }
