@@ -1,24 +1,49 @@
 #!/usr/bin/env bash
 # Builds libtamio_opendal (cdylib) for the host desktop platform (or explicit
-# TARGET_TRIPLE / GOOS / GOARCH) and stages it into .mygo/native/<goos>-<goarch>/
-# so `go test`, `mygo dev`, and `mygo build` find it automatically.
+# RUST_TARGET / GOOS_TARGET / GOARCH_TARGET) and stages it into
+# .mygo/native/<goos>-<goarch>/ for `go test` and `go run`.
+# Note: `go tool mygo build` compiles the crate directly via
+# internal/opendalnative/desktopffi/mygo-plugin.json.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CRATE_DIR="$ROOT_DIR/internal/opendalnative/desktopffi/rust"
 PROFILE="${PROFILE:-release}"
-RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
+EXPLICIT_TOOLCHAIN="${RUST_TOOLCHAIN:-}"
+RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-stable}"
 
-if [ -x "/opt/homebrew/opt/rustup/bin/rustup" ]; then
-  export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-  export RUSTC="$(/opt/homebrew/opt/rustup/bin/rustup which --toolchain "${RUST_TOOLCHAIN}" rustc)"
-  CARGO_CMD="/opt/homebrew/opt/rustup/bin/rustup run ${RUST_TOOLCHAIN} cargo"
-elif command -v rustup >/dev/null 2>&1; then
-  export RUSTC="$(rustup which --toolchain "${RUST_TOOLCHAIN}" rustc)"
-  CARGO_CMD="rustup run ${RUST_TOOLCHAIN} cargo"
-else
-  CARGO_CMD="cargo"
-fi
+select_cargo() {
+  local rustup_bin=""
+  if [ -x "/opt/homebrew/opt/rustup/bin/rustup" ]; then
+    export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+    rustup_bin="/opt/homebrew/opt/rustup/bin/rustup"
+  elif command -v rustup >/dev/null 2>&1; then
+    rustup_bin="$(command -v rustup)"
+  fi
+
+  if [ -n "$rustup_bin" ]; then
+    if "$rustup_bin" which --toolchain "$RUST_TOOLCHAIN" rustc >/dev/null 2>&1; then
+      export RUSTC="$("$rustup_bin" which --toolchain "$RUST_TOOLCHAIN" rustc)"
+      CARGO_CMD="$rustup_bin run $RUST_TOOLCHAIN cargo"
+      return
+    fi
+    if [ -n "$EXPLICIT_TOOLCHAIN" ]; then
+      echo "Requested RUST_TOOLCHAIN='${EXPLICIT_TOOLCHAIN}' is not installed in rustup" >&2
+      exit 1
+    fi
+  fi
+
+  if command -v cargo >/dev/null 2>&1; then
+    CARGO_CMD="cargo"
+    return
+  fi
+
+  echo "cargo is required (install Rust via https://rustup.rs)" >&2
+  exit 1
+}
+
+select_cargo
+
 HOST_OS="$(go env GOOS)"
 HOST_ARCH="$(go env GOARCH)"
 GOOS_TARGET="${GOOS_TARGET:-$HOST_OS}"
@@ -30,8 +55,20 @@ if [ -z "${RUST_TARGET:-}" ]; then
     darwin-amd64)  RUST_TARGET="x86_64-apple-darwin" ;;
     linux-amd64)   RUST_TARGET="x86_64-unknown-linux-gnu" ;;
     linux-arm64)   RUST_TARGET="aarch64-unknown-linux-gnu" ;;
-    windows-amd64) RUST_TARGET="x86_64-pc-windows-gnullvm" ;;
-    windows-arm64) RUST_TARGET="aarch64-pc-windows-gnullvm" ;;
+    windows-amd64)
+      if [ "$HOST_OS" = "windows" ]; then
+        RUST_TARGET="x86_64-pc-windows-msvc"
+      else
+        RUST_TARGET="x86_64-pc-windows-gnu"
+      fi
+      ;;
+    windows-arm64)
+      if [ "$HOST_OS" = "windows" ]; then
+        RUST_TARGET="aarch64-pc-windows-msvc"
+      else
+        RUST_TARGET="aarch64-pc-windows-gnullvm"
+      fi
+      ;;
     *)
       echo "Unsupported GOOS/GOARCH combination: ${GOOS_TARGET}/${GOARCH_TARGET}" >&2
       exit 1
@@ -52,7 +89,6 @@ fi
 
 if [ "$GOOS_TARGET" = "darwin" ]; then
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
-  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-install_name,@rpath/libtamio_opendal.dylib"
 fi
 
 echo "==> Building tamio-opendal (${RUST_TARGET}, ${PROFILE}) via ${CARGO_CMD}"
@@ -68,5 +104,9 @@ fi
 STAGE_DIR="$ROOT_DIR/.mygo/native/${GOOS_TARGET}-${GOARCH_TARGET}"
 mkdir -p "$STAGE_DIR"
 cp "$ARTIFACT" "$STAGE_DIR/$LIB_NAME"
+
+if [ "$GOOS_TARGET" = "darwin" ] && command -v install_name_tool >/dev/null 2>&1; then
+  install_name_tool -id "@rpath/${LIB_NAME}" "$STAGE_DIR/$LIB_NAME"
+fi
 
 echo "==> Staged $STAGE_DIR/$LIB_NAME ($(du -h "$STAGE_DIR/$LIB_NAME" | awk '{print $1}'))"

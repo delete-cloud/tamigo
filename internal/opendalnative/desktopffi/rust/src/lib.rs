@@ -21,6 +21,7 @@ pub const TAMIO_OD_ERR_INVALID_PATH: i32 = 5;
 pub const TAMIO_OD_ERR_AUTH_FAILED: i32 = 6;
 pub const TAMIO_OD_ERR_IO: i32 = 7;
 pub const TAMIO_OD_ERR_INTERNAL: i32 = 8;
+pub const TAMIO_OD_ERR_UNSUPPORTED_OP: i32 = 9;
 
 const SUPPORTED_SCHEMES: &[&str] = &[
     "s3", "webdav", "fs", "sftp", "oss", "cos", "b2", "gdrive", "dropbox", "onedrive",
@@ -123,7 +124,7 @@ fn map_opendal_err(err: opendal::Error) -> FfiError {
     let code = match err.kind() {
         ErrorKind::NotFound => TAMIO_OD_ERR_NOT_FOUND,
         ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch => TAMIO_OD_ERR_CONFLICT,
-        ErrorKind::Unsupported => TAMIO_OD_ERR_UNSUPPORTED_SCHEME,
+        ErrorKind::Unsupported => TAMIO_OD_ERR_UNSUPPORTED_OP,
         ErrorKind::ConfigInvalid => TAMIO_OD_ERR_INVALID_CONFIG,
         ErrorKind::IsADirectory | ErrorKind::NotADirectory | ErrorKind::IsSameFile => {
             TAMIO_OD_ERR_INVALID_PATH
@@ -132,6 +133,13 @@ fn map_opendal_err(err: opendal::Error) -> FfiError {
         _ => TAMIO_OD_ERR_IO,
     };
     FfiError::new(code, err.to_string())
+}
+
+fn map_open_err(err: opendal::Error) -> FfiError {
+    if err.kind() == ErrorKind::Unsupported {
+        return FfiError::new(TAMIO_OD_ERR_UNSUPPORTED_SCHEME, err.to_string());
+    }
+    map_opendal_err(err)
 }
 
 fn normalize_relative_path(raw: &str, allow_empty: bool) -> Result<String, FfiError> {
@@ -213,7 +221,7 @@ fn open_operator_impl(scheme: &str, config_json: &str) -> Result<u64, FfiError> 
 
     let _guard = rt.enter();
     let op = Operator::via_iter(&normalized_scheme, opts)
-        .map_err(map_opendal_err)?
+        .map_err(map_open_err)?
         .with_context(op_ctx)
         .layer(
             TimeoutLayer::new()
@@ -836,5 +844,116 @@ mod tests {
             assert_ne!(h, 0);
             close_operator_impl(h);
         }
+    }
+
+    #[test]
+    fn retry_layer_has_tokio_executor_and_retries_transient_http_503() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntry-again";
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let body = b"retry-ok-payload";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = serde_json::json!({
+            "endpoint": format!("http://{addr}"),
+            "root": "/dav",
+        })
+        .to_string();
+        let h = open_operator_impl("webdav", &cfg).expect("open webdav");
+        let res = read_impl(h, "tamio-sync/v3/repo.json");
+        close_operator_impl(h);
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        let data = res.expect("transient 503 must be retried with tokio executor, not fail");
+        assert_eq!(data, b"retry-ok-payload");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "expected RetryLayer to retry after initial 503"
+        );
+    }
+
+    #[test]
+    fn auto_simulate_enables_recursive_list_on_sftp_and_onedrive() {
+        let sftp_cfg = serde_json::json!({
+            "endpoint": "127.0.0.1:2222",
+            "user": "tamio",
+            "root": "/backups",
+        })
+        .to_string();
+        let h_sftp = open_operator_impl("sftp", &sftp_cfg).expect("open sftp");
+        let sftp_op = lookup_operator(h_sftp).expect("lookup sftp");
+        assert!(
+            sftp_op.info().capability().list_with_recursive(),
+            "sftp operator must support recursive listing via auto-simulate"
+        );
+        close_operator_impl(h_sftp);
+
+        let od_cfg = serde_json::json!({
+            "root": "/tamio",
+            "client_id": "test-client",
+            "refresh_token": "test-refresh",
+        })
+        .to_string();
+        let h_od = open_operator_impl("onedrive", &od_cfg).expect("open onedrive");
+        let od_op = lookup_operator(h_od).expect("lookup onedrive");
+        assert!(
+            od_op.info().capability().list_with_recursive(),
+            "onedrive operator must support recursive listing via auto-simulate"
+        );
+        close_operator_impl(h_od);
+    }
+
+    #[test]
+    fn map_opendal_err_does_not_misclassify_unsupported_op_as_scheme() {
+        let err = map_opendal_err(opendal::Error::new(
+            ErrorKind::Unsupported,
+            "operation not supported by backend",
+        ));
+        assert_ne!(
+            err.code, TAMIO_OD_ERR_UNSUPPORTED_SCHEME,
+            "operation-level Unsupported must not masquerade as unsupported scheme"
+        );
+        assert_eq!(err.code, TAMIO_OD_ERR_UNSUPPORTED_OP);
     }
 }

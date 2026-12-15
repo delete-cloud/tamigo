@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Existing release tag to build and publish (e.g. v0.1.1)"
         required: true
         type: string
 
@@ -19,12 +19,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Resolve Release Tag & Commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve exact tag commit SHA
+        id: resolve
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "ERROR: release tag '$TAG' must start with 'v' and follow semver (e.g. v0.1.1)" >&2
+            exit 1
+          fi
+          SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          VERSION="${TAG#v}"
+          echo "Resolved release tag ${TAG} -> ${SHA} (version ${VERSION})"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
   verify:
     name: Pre-Release Tests & Vet
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -50,7 +80,7 @@ jobs:
 
   build-desktop:
     name: Release Desktop (${{ matrix.name }})
-    needs: verify
+    needs: [prepare, verify]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -89,6 +119,8 @@ jobs:
             rust_targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -96,53 +128,72 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_targets }}
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'Linux'
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: internal/opendalnative/desktopffi/rust
           key: release-${{ matrix.id }}
 
-      - name: Resolve release version
-        id: ver
-        shell: bash
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
       - name: Build desktop application
         shell: bash
         run: |
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ steps.ver.outputs.version }}" -skip-installer
+            go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ needs.prepare.outputs.version }}" -skip-installer
           else
-            go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ steps.ver.outputs.version }}"
+            go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ needs.prepare.outputs.version }}"
           fi
 
       - name: Package desktop & tamigo-mcp release assets (macOS)
         if: runner.os == 'macOS'
         run: |
           mkdir -p release-stage
-          DMG_SRC="${{ matrix.out_dir }}/tamigo-${{ steps.ver.outputs.version }}-${{ matrix.goarch }}.dmg"
-          DMG_DST="release-stage/tamigo-${{ steps.ver.outputs.version }}-macos-${{ matrix.dmg_arch }}.dmg"
+          VER="${{ needs.prepare.outputs.version }}"
+          DMG_SRC="${{ matrix.out_dir }}/tamigo-${VER}-${{ matrix.goarch }}.dmg"
+          DMG_DST="release-stage/tamigo-${VER}-macos-${{ matrix.dmg_arch }}.dmg"
           test -f "$DMG_SRC"
-          # Verify the app bundle embeds only its target architecture.
+          # Verify the app bundle embeds only its target architecture and a relocatable install_name.
           APP_BIN="${{ matrix.out_dir }}/Tamigo.app/Contents/MacOS/Tamigo"
           APP_DYLIB="${{ matrix.out_dir }}/Tamigo.app/Contents/Resources/libtamio_opendal.dylib"
           test "$(lipo -archs "$APP_BIN")" = "${{ matrix.lipo_arch }}"
           test "$(lipo -archs "$APP_DYLIB")" = "${{ matrix.lipo_arch }}"
+          test "$(otool -D "$APP_DYLIB" | tail -n1 | tr -d '[:space:]')" = "@rpath/libtamio_opendal.dylib"
           cp "$DMG_SRC" "$DMG_DST"
           if [ "${{ matrix.id }}" = "macos-arm64" ]; then
             CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-arm64" ./cmd/tamio-mcp
             CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp-amd64" ./cmd/tamio-mcp
             lipo -create -output "$RUNNER_TEMP/tamigo-mcp" "$RUNNER_TEMP/tamigo-mcp-arm64" "$RUNNER_TEMP/tamigo-mcp-amd64"
             chmod +x "$RUNNER_TEMP/tamigo-mcp"
-            tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ steps.ver.outputs.version }}-darwin-universal.tar.gz" tamigo-mcp
+            tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${VER}-darwin-universal.tar.gz" tamigo-mcp
           fi
 
-      - name: Package desktop & tamigo-mcp release assets (Linux)
+      - name: Verify & package desktop & tamigo-mcp release assets (Linux)
         if: runner.os == 'Linux'
         run: |
+          SO_PATH="${{ matrix.out_dir }}/libtamio_opendal.so"
+          test -f "$SO_PATH"
+          MAX_GLIBC="$(readelf --version-info -W "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)"
+          echo "Max GLIBC version required by $SO_PATH: ${MAX_GLIBC:-none}"
+          if [ -n "$MAX_GLIBC" ]; then
+            HIGHER="$(printf '%s\nGLIBC_2.28\n' "$MAX_GLIBC" | sort -V | tail -n1)"
+            if [ "$HIGHER" != "GLIBC_2.28" ]; then
+              echo "ERROR: $SO_PATH requires $MAX_GLIBC (> GLIBC_2.28)" >&2
+              exit 1
+            fi
+          fi
+          DEB_FILE="$(ls "${{ matrix.out_dir }}"/*.deb | head -n1)"
+          DEPS="$(dpkg-deb -f "$DEB_FILE" Depends)"
+          echo "Debian Depends: $DEPS"
+          if grep -qi "webkitgtk" <<< "$DEPS"; then
+            echo "ERROR: Linux .deb unexpectedly depends on WebKitGTK: $DEPS" >&2
+            exit 1
+          fi
           mkdir -p release-stage
           for ext in tar.gz deb rpm; do
             for f in "${{ matrix.out_dir }}"/*."$ext"; do
@@ -150,14 +201,19 @@ jobs:
             done
           done
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp" ./cmd/tamio-mcp
-          tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ steps.ver.outputs.version }}-linux-amd64.tar.gz" tamigo-mcp
+          tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ needs.prepare.outputs.version }}-linux-amd64.tar.gz" tamigo-mcp
+
+      - name: Verify Windows DLL imports (no VC++/MinGW runtime DLLs)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go run ./scripts/check-pe-imports.go "${{ matrix.out_dir }}/tamio_opendal.dll"
 
       - name: Package desktop & tamigo-mcp release assets (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-stage | Out-Null
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = "${{ needs.prepare.outputs.version }}"
           Compress-Archive -Path "${{ matrix.out_dir }}\*" -DestinationPath "release-stage\tamigo-$ver-windows-amd64.zip" -Force
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
@@ -174,11 +230,13 @@ jobs:
 
   build-ios:
     name: Release iOS (unsigned IPA)
-    needs: verify
+    needs: [prepare, verify]
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -190,19 +248,21 @@ jobs:
         with:
           workspaces: internal/opendalnative/desktopffi/rust
           key: release-ios
-      - name: Resolve release version
-        id: ver
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Build TamioOpenDAL.xcframework
         run: ./scripts/build-opendal-ios.sh
       - name: Build unsigned iOS IPA
-        run: go tool mygo build -platform ios -version "${{ steps.ver.outputs.version }}"
-      - name: Stage unsigned IPA
+        run: go tool mygo build -platform ios -version "${{ needs.prepare.outputs.version }}"
+      - name: Verify & stage unsigned IPA
         run: |
           mkdir -p release-stage
-          cp "build/ios-arm64/tamigo-${{ steps.ver.outputs.version }}.ipa" "release-stage/tamigo-${{ steps.ver.outputs.version }}-ios-unsigned.ipa"
+          VER="${{ needs.prepare.outputs.version }}"
+          IPA_DST="release-stage/tamigo-${VER}-ios-unsigned.ipa"
+          cp "build/ios-arm64/tamigo-${VER}.ipa" "$IPA_DST"
+          TMP_PLIST="$(mktemp)"
+          trap 'rm -f "$TMP_PLIST"' EXIT
+          unzip -p "$IPA_DST" "Payload/Tamigo.app/Info.plist" > "$TMP_PLIST"
+          plutil -extract NSLocalNetworkUsageDescription raw "$TMP_PLIST"
+          plutil -extract NSFaceIDUsageDescription raw "$TMP_PLIST"
       - name: Upload staged iOS assets
         uses: actions/upload-artifact@v4
         with:
@@ -212,11 +272,13 @@ jobs:
 
   build-android:
     name: Release Android (arm64 APK + multi-ABI AAB)
-    needs: verify
+    needs: [prepare, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -248,11 +310,37 @@ jobs:
             ~/.gradle/caches/modules-2/metadata-*
           key: gradle-android-${{ hashFiles('go.mod', 'mygo.json', 'internal/opendalnative/mobilebridge/kotlin/**') }}
           restore-keys: gradle-android-
-      - name: Resolve release version
-        id: ver
+      - name: Configure persistent Android release signing (when secrets are provided)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+              echo "ERROR: ANDROID_KEYSTORE_BASE64 requires ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS" >&2
+              exit 1
+            fi
+            KS_PATH="$RUNNER_TEMP/tamigo-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            python3 - "$KS_PATH" "$ANDROID_KEY_ALIAS" <<'PY'
+          import json, sys
+          ks_path, alias = sys.argv[1], sys.argv[2]
+          with open("mygo.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          cfg.setdefault("android", {})
+          cfg["android"]["keystore"] = ks_path
+          cfg["android"]["keyAlias"] = alias
+          with open("mygo.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+            echo "Configured persistent Android release keystore for alias '$ANDROID_KEY_ALIAS'."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; Android APK/AAB will be signed with an ephemeral debug keystore (in-place upgrades and Play Store uploads require persistent signing secrets)."
+          fi
       - name: Build 16 KB aligned libtamio_opendal.so (arm64-v8a)
         env:
           ANDROID_ABIS: arm64-v8a
@@ -261,19 +349,36 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           rm -rf internal/opendalnative/mobilebridge/kotlin/src/main/jniLibs
           ./scripts/build-opendal-android.sh
-      - name: Build slim Android arm64 APK
+      - name: Build & verify slim Android arm64 APK
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          go tool mygo build -platform android/arm64 -version "${{ steps.ver.outputs.version }}"
+          VER="${{ needs.prepare.outputs.version }}"
+          go tool mygo build -platform android/arm64 -version "$VER"
           mkdir -p release-stage
-          APK_DST="release-stage/tamigo-${{ steps.ver.outputs.version }}-android-arm64.apk"
-          cp "build/android/tamigo-${{ steps.ver.outputs.version }}.apk" "$APK_DST"
+          APK_DST="release-stage/tamigo-${VER}-android-arm64.apk"
+          cp "build/android/tamigo-${VER}.apk" "$APK_DST"
           # Verify single-ABI arm64-v8a packaging (no bloated extra ABIs).
           APK_LIST="$(unzip -l "$APK_DST")"
           grep -q "lib/arm64-v8a/libtamio_opendal.so" <<< "$APK_LIST"
+          grep -q "lib/arm64-v8a/libtamio_opendal_jni.so" <<< "$APK_LIST"
           if grep -qE "lib/(armeabi-v7a|x86_64)/" <<< "$APK_LIST"; then
             echo "ERROR: arm64 APK unexpectedly contains non-arm64 native libraries" >&2
+            exit 1
+          fi
+          # Verify ELF DT_SONAME and clean DT_NEEDED (no absolute runner paths).
+          TMP_SO="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SO"' EXIT
+          unzip -q -o "$APK_DST" "lib/arm64-v8a/libtamio_opendal.so" "lib/arm64-v8a/libtamio_opendal_jni.so" -d "$TMP_SO"
+          OD_DYN="$(readelf -d "$TMP_SO/lib/arm64-v8a/libtamio_opendal.so")"
+          JNI_DYN="$(readelf -d "$TMP_SO/lib/arm64-v8a/libtamio_opendal_jni.so")"
+          grep -qE 'SONAME.*\[libtamio_opendal\.so\]' <<< "$OD_DYN"
+          grep -qE 'NEEDED.*\[libtamio_opendal\.so\]' <<< "$JNI_DYN"
+          if grep -E 'NEEDED.*\[.*/' <<< "$JNI_DYN"; then
+            echo "ERROR: arm64 APK libtamio_opendal_jni.so embeds an absolute DT_NEEDED path" >&2
             exit 1
           fi
       - name: Build 16 KB aligned libtamio_opendal.so (arm64-v8a, armeabi-v7a, x86_64)
@@ -284,18 +389,34 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           rm -rf internal/opendalnative/mobilebridge/kotlin/src/main/jniLibs
           ./scripts/build-opendal-android.sh
-      - name: Build full multi-ABI Android AAB
+      - name: Build & verify full multi-ABI Android AAB
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          go tool mygo build -platform android -version "${{ steps.ver.outputs.version }}"
+          VER="${{ needs.prepare.outputs.version }}"
+          go tool mygo build -platform android -version "$VER"
           mkdir -p release-stage
-          AAB_DST="release-stage/tamigo-${{ steps.ver.outputs.version }}-android.aab"
-          cp "build/android/tamigo-${{ steps.ver.outputs.version }}.aab" "$AAB_DST"
-          # Verify all 3 Play Store ABIs are packaged in the AAB.
+          AAB_DST="release-stage/tamigo-${VER}-android.aab"
+          cp "build/android/tamigo-${VER}.aab" "$AAB_DST"
+          # Verify all 3 Play Store ABIs and their ELF SONAME/NEEDED headers.
           AAB_LIST="$(unzip -l "$AAB_DST")"
+          TMP_SO="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SO"' EXIT
           for abi in arm64-v8a armeabi-v7a x86_64; do
             grep -q "base/lib/${abi}/libtamio_opendal.so" <<< "$AAB_LIST"
+            grep -q "base/lib/${abi}/libtamio_opendal_jni.so" <<< "$AAB_LIST"
+            unzip -q -o "$AAB_DST" "base/lib/${abi}/libtamio_opendal.so" "base/lib/${abi}/libtamio_opendal_jni.so" -d "$TMP_SO"
+            OD_DYN="$(readelf -d "$TMP_SO/base/lib/${abi}/libtamio_opendal.so")"
+            JNI_DYN="$(readelf -d "$TMP_SO/base/lib/${abi}/libtamio_opendal_jni.so")"
+            grep -qE 'SONAME.*\[libtamio_opendal\.so\]' <<< "$OD_DYN"
+            grep -qE 'NEEDED.*\[libtamio_opendal\.so\]' <<< "$JNI_DYN"
+            if grep -E 'NEEDED.*\[.*/' <<< "$JNI_DYN"; then
+              echo "ERROR: AAB ${abi} libtamio_opendal_jni.so embeds an absolute DT_NEEDED path" >&2
+              exit 1
+            fi
           done
       - name: Upload staged Android assets
         uses: actions/upload-artifact@v4
@@ -306,7 +427,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [verify, build-desktop, build-ios, build-android]
+    needs: [prepare, verify, build-desktop, build-ios, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -327,6 +448,6 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: release-assets/*

@@ -37,36 +37,34 @@
 
 ### 1. Get Tamigo
 
-Download the latest release for your platform from [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) (`tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-*-windows-amd64.zip`, `tamigo-*-linux-amd64.tar.gz`/`.deb`/`.rpm`, `tamigo-*-ios-unsigned.ipa`, `tamigo-*-android-arm64.apk`, or `tamigo-*-android.aab`) or [GitHub Actions artifacts](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) (`tamigo-macos-arm64`, `tamigo-macos-x64`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
+Download the latest release for your platform from [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) (`tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-*-windows-amd64.zip`, `tamigo-*-linux-amd64.tar.gz`, `tamigo_*_amd64.deb`, `tamigo-*-1.x86_64.rpm`, `tamigo-*-ios-unsigned.ipa`, `tamigo-*-android-arm64.apk`, or `tamigo-*-android.aab`) or [GitHub Actions artifacts](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) (`tamigo-macos-arm64`, `tamigo-macos-x64`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
+
+> **macOS note:** Release DMGs are currently ad-hoc signed and unnotarized. If macOS Gatekeeper blocks first launch, run `xattr -cr /Applications/Tamigo.app` after dragging Tamigo to `/Applications`.
 
 <details><summary>Build from source (macOS, Linux, Windows, iOS, Android)</summary>
 
-Requires **Go 1.27.3+** (runs MyGo automatically via `go tool mygo`) and **Rust stable**.
+Requires **Go 1.27.3+** (runs MyGo automatically via `go tool mygo`) and **Rust stable**. Desktop `mygo build` compiles `libtamio_opendal` automatically via `mygo-plugin.json`.
 
 ```sh
 # macOS Apple Silicon (.app + .dmg)
-RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=arm64 ./scripts/build-opendal.sh
 go tool mygo build -platform darwin/arm64
 
 # macOS Intel (.app + .dmg)
-RUST_TOOLCHAIN=stable GOOS_TARGET=darwin GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
 go tool mygo build -platform darwin/amd64
 
-# Linux x86_64 (.tar.gz + .deb + .rpm + PKGBUILD)
-RUST_TOOLCHAIN=stable GOOS_TARGET=linux GOARCH_TARGET=amd64 ./scripts/build-opendal.sh
+# Linux x86_64 (.tar.gz + .deb + .rpm + PKGBUILD; install zig + cargo-zigbuild for glibc >= 2.28)
 go tool mygo build -platform linux/amd64
 
 # Windows x86_64 (portable .zip)
-RUST_TOOLCHAIN=stable GOOS_TARGET=windows GOARCH_TARGET=amd64 RUST_TARGET=x86_64-pc-windows-gnu ./scripts/build-opendal.sh
 go tool mygo build -platform windows/amd64 -skip-installer
 
 # iOS (unsigned .ipa + Simulator .app)
-RUST_TOOLCHAIN=stable ./scripts/build-opendal-ios.sh
+./scripts/build-opendal-ios.sh
 go tool mygo build -platform ios
 go tool mygo build -platform ios/simulator
 
 # Android (16 KB ELF-aligned arm64 .apk, or omit /arm64 for multi-ABI .aab)
-RUST_TOOLCHAIN=stable ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
+ANDROID_ABIS=arm64-v8a ./scripts/build-opendal-android.sh
 go tool mygo build -platform android/arm64
 
 # Standalone MCP stdio relay binary
@@ -89,9 +87,9 @@ Enable **Settings → MCP & Approvals → MCP server** on desktop, then register
 
 | Platform | Artifact | Terminal | Secret Storage |
 | :--- | :--- | :--- | :--- |
-| **macOS** `13+` (`arm64` / `x64`) | `tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | macOS Keychain |
-| **Windows** (`amd64`) | Portable `.zip` (`Tamigo.exe`), `tamigo-mcp.exe` | Ghostty (`plugins/terminal`) | Windows Credential Manager |
-| **Linux** (`amd64`, glibc `>= 2.28`) | `.tar.gz`, `.deb`, `.rpm`, `PKGBUILD`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | Secret Service (`libsecret`) |
+| **macOS** `13+` (`arm64` / `x64`) | Ad-hoc signed `tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-mcp` | Ghostty (`plugins/terminal`) | macOS Keychain |
+| **Windows** (`amd64`) | Portable `.zip` (`Tamigo.exe`, static CRT), `tamigo-mcp.exe` | Ghostty (`plugins/terminal`) | Windows Credential Manager |
+| **Linux** (`amd64`, glibc `>= 2.28`) | `.tar.gz`, `.deb`, `.rpm`, `tamigo-mcp` (`PKGBUILD` via local build) | Ghostty (`plugins/terminal`) | Secret Service (`libsecret`) |
 | **iOS** `17+` (`arm64` + Simulator) | Unsigned `tamigo-*-ios-unsigned.ipa`, Simulator `.app` | Mobile terminal view | iOS Keychain + Face ID / Touch ID |
 | **Android** `API 26+` (`arm64-v8a` / `armeabi-v7a` / `x86_64`) | `tamigo-*-android-arm64.apk`, multi-ABI `tamigo-*-android.aab` (16 KB aligned) | Mobile terminal view | Android Keystore |
 
@@ -165,7 +163,7 @@ command = "/path/to/tamigo-mcp"
 
 ```sh
 cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
-RUST_TOOLCHAIN=stable ./scripts/build-opendal.sh
+./scripts/build-opendal.sh
 go test -race -count=1 ./... && go vet ./... && go tool mygo vet
 ```
 

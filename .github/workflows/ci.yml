@@ -101,6 +101,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_targets }}
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'Linux'
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: internal/opendalnative/desktopffi/rust
@@ -114,6 +122,42 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: go tool mygo build -platform ${{ matrix.mygo_platform }} -skip-installer
+
+      - name: Verify macOS dylib install_name
+        if: runner.os == 'macOS'
+        run: |
+          DYLIB="${{ matrix.out_dir }}/Tamigo.app/Contents/Resources/libtamio_opendal.dylib"
+          test -f "$DYLIB"
+          ID="$(otool -D "$DYLIB" | tail -n1 | tr -d '[:space:]')"
+          echo "LC_ID_DYLIB=$ID"
+          test "$ID" = "@rpath/libtamio_opendal.dylib"
+
+      - name: Verify Linux glibc <= 2.28 and no WebKitGTK dependency
+        if: runner.os == 'Linux'
+        run: |
+          SO_PATH="${{ matrix.out_dir }}/libtamio_opendal.so"
+          test -f "$SO_PATH"
+          MAX_GLIBC="$(readelf --version-info -W "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)"
+          echo "Max GLIBC version required by $SO_PATH: ${MAX_GLIBC:-none}"
+          if [ -n "$MAX_GLIBC" ]; then
+            HIGHER="$(printf '%s\nGLIBC_2.28\n' "$MAX_GLIBC" | sort -V | tail -n1)"
+            if [ "$HIGHER" != "GLIBC_2.28" ]; then
+              echo "ERROR: $SO_PATH requires $MAX_GLIBC (> GLIBC_2.28)" >&2
+              exit 1
+            fi
+          fi
+          DEB_FILE="$(ls "${{ matrix.out_dir }}"/*.deb | head -n1)"
+          DEPS="$(dpkg-deb -f "$DEB_FILE" Depends)"
+          echo "Debian Depends: $DEPS"
+          if grep -qi "webkitgtk" <<< "$DEPS"; then
+            echo "ERROR: Linux .deb unexpectedly depends on WebKitGTK: $DEPS" >&2
+            exit 1
+          fi
+
+      - name: Verify Windows DLL has no non-OS CRT or MinGW dependencies
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go run ./scripts/check-pe-imports.go "${{ matrix.out_dir }}/tamio_opendal.dll"
 
       - name: Build tamigo-mcp stdio relay (macOS)
         if: runner.os == 'macOS'
@@ -165,6 +209,11 @@ jobs:
         run: go tool mygo build -platform ios
       - name: Build iOS Simulator app
         run: go tool mygo build -platform ios/simulator
+      - name: Verify iOS Info.plist privacy keys
+        run: |
+          PLIST="build/ios-simulator/Tamigo.app/Info.plist"
+          plutil -extract NSLocalNetworkUsageDescription raw "$PLIST"
+          plutil -extract NSFaceIDUsageDescription raw "$PLIST"
       - name: Upload iOS artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -223,6 +272,22 @@ jobs:
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           go tool mygo build -platform android/arm64
+      - name: Verify Android ELF DT_SONAME and clean DT_NEEDED
+        run: |
+          APK="$(ls build/android/*.apk | head -n1)"
+          TMP_SO="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SO"' EXIT
+          unzip -q -o "$APK" "lib/arm64-v8a/libtamio_opendal.so" "lib/arm64-v8a/libtamio_opendal_jni.so" -d "$TMP_SO"
+          OD_DYN="$(readelf -d "$TMP_SO/lib/arm64-v8a/libtamio_opendal.so")"
+          JNI_DYN="$(readelf -d "$TMP_SO/lib/arm64-v8a/libtamio_opendal_jni.so")"
+          echo "$OD_DYN"
+          echo "$JNI_DYN"
+          grep -qE 'SONAME.*\[libtamio_opendal\.so\]' <<< "$OD_DYN"
+          grep -qE 'NEEDED.*\[libtamio_opendal\.so\]' <<< "$JNI_DYN"
+          if grep -E 'NEEDED.*\[.*/' <<< "$JNI_DYN"; then
+            echo "ERROR: libtamio_opendal_jni.so embeds an absolute DT_NEEDED path" >&2
+            exit 1
+          fi
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:

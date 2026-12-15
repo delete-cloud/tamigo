@@ -1,9 +1,12 @@
 package opendalnative
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/backup"
 )
@@ -40,8 +43,82 @@ func TestMapStatusErrorAllCodes(t *testing.T) {
 	if err := mapStatusError("write", codeInternal, "panic"); err == nil || !strings.Contains(err.Error(), "internal error") {
 		t.Errorf("codeInternal: got %v", err)
 	}
+	if err := mapStatusError("list", codeUnsupportedOp, "recursive list unsupported"); err == nil || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, backup.ErrUnsupportedScheme) {
+		t.Errorf("codeUnsupportedOp: got %v, want errors.ErrUnsupported and not ErrUnsupportedScheme", err)
+	}
 	if err := mapStatusError("write", 99, ""); err == nil || !strings.Contains(err.Error(), "unknown error (99)") {
 		t.Errorf("unknown code: got %v", err)
+	}
+}
+
+type blockingFakeBackend struct {
+	readStarted chan struct{}
+	releaseRead chan struct{}
+	closeCalls  atomic.Int32
+}
+
+func (f *blockingFakeBackend) open(string, string) (uint64, error) { return 42, nil }
+func (f *blockingFakeBackend) closeHandle(uint64)                  { f.closeCalls.Add(1) }
+func (f *blockingFakeBackend) check(uint64) error                  { return nil }
+func (f *blockingFakeBackend) read(uint64, string) ([]byte, error) {
+	close(f.readStarted)
+	<-f.releaseRead
+	return []byte("ok"), nil
+}
+func (f *blockingFakeBackend) write(uint64, string, []byte) error { return nil }
+func (f *blockingFakeBackend) deleteObj(uint64, string) error     { return nil }
+func (f *blockingFakeBackend) list(uint64, string) (string, error) {
+	return "[]", nil
+}
+func (f *blockingFakeBackend) stat(uint64, string) (string, error) {
+	return `{"path":"a","size":1}`, nil
+}
+
+func TestNativeStoreCloseDoesNotBlockOnStalledOp(t *testing.T) {
+	fake := &blockingFakeBackend{
+		readStarted: make(chan struct{}),
+		releaseRead: make(chan struct{}),
+	}
+	store := newNativeStore(fake, 42, backup.SchemeWebDAV)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := store.Read(context.Background(), "tamio-sync/v3/repo.json")
+		readDone <- err
+	}()
+	<-fake.readStarted
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- store.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(150 * time.Millisecond):
+		close(fake.releaseRead)
+		t.Fatal("Close blocked while an FFI Read was stalled")
+	}
+
+	if got := fake.closeCalls.Load(); got != 1 {
+		t.Fatalf("expected closeHandle to be called once, got %d", got)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("second Close returned error: %v", err)
+	}
+	if got := fake.closeCalls.Load(); got != 1 {
+		t.Fatalf("second Close must be idempotent, got %d calls", got)
+	}
+	if err := store.Check(context.Background()); !errors.Is(err, backup.ErrClosed) {
+		t.Fatalf("Check after Close: got %v, want backup.ErrClosed", err)
+	}
+
+	close(fake.releaseRead)
+	if err := <-readDone; err != nil {
+		t.Fatalf("in-flight Read failed unexpectedly: %v", err)
 	}
 }
 

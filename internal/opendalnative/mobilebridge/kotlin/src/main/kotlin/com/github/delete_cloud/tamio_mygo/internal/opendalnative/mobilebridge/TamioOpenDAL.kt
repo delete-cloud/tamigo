@@ -8,52 +8,54 @@ internal object TamioOpenDAL {
 
     const val OK = 0
 
+    // All strings cross JNI as standard UTF-8 ByteArrays to avoid JNI Modified
+    // UTF-8 (CESU-8) truncation/ART aborts on 4-byte Unicode characters.
     @JvmStatic
     external fun nativeOpen(
-        scheme: String,
-        configJSON: String,
+        schemeUtf8: ByteArray,
+        configJsonUtf8: ByteArray,
         outHandle: LongArray,
-        outErr: Array<String?>,
+        outErrUtf8: Array<ByteArray?>,
     ): Int
 
     @JvmStatic
     external fun nativeClose(handle: Long)
 
     @JvmStatic
-    external fun nativeCheck(handle: Long, outErr: Array<String?>): Int
+    external fun nativeCheck(handle: Long, outErrUtf8: Array<ByteArray?>): Int
 
     @JvmStatic
     external fun nativeRead(
         handle: Long,
-        path: String,
+        pathUtf8: ByteArray,
         outBytes: Array<ByteArray?>,
-        outErr: Array<String?>,
+        outErrUtf8: Array<ByteArray?>,
     ): Int
 
     @JvmStatic
     external fun nativeWrite(
         handle: Long,
-        path: String,
+        pathUtf8: ByteArray,
         data: ByteArray,
-        outErr: Array<String?>,
+        outErrUtf8: Array<ByteArray?>,
     ): Int
 
     @JvmStatic
-    external fun nativeDelete(handle: Long, path: String, outErr: Array<String?>): Int
+    external fun nativeDelete(handle: Long, pathUtf8: ByteArray, outErrUtf8: Array<ByteArray?>): Int
 
     @JvmStatic
     external fun nativeList(
         handle: Long,
-        prefix: String,
-        outJSON: Array<String?>,
-        outErr: Array<String?>,
+        prefixUtf8: ByteArray,
+        outJsonUtf8: Array<ByteArray?>,
+        outErrUtf8: Array<ByteArray?>,
     ): Int
 
     @JvmStatic
     external fun nativeStat(
         handle: Long,
-        path: String,
-        outJSON: Array<String?>,
-        outErr: Array<String?>,
+        pathUtf8: ByteArray,
+        outJsonUtf8: Array<ByteArray?>,
+        outErrUtf8: Array<ByteArray?>,
     ): Int
 }

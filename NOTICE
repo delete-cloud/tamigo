@@ -31,3 +31,19 @@ Third-Party Attributions & Licenses:
    - Repository: https://github.com/lucide-icons/lucide
    - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2026.
    - License: ISC License
+
+6. aws-lc-rs / AWS-LC
+   - Repository: https://github.com/aws/aws-lc-rs
+   - License: ISC License and Apache License, Version 2.0 (with OpenSSL/SSLeay portions)
+
+7. rustls
+   - Repository: https://github.com/rustls/rustls
+   - License: Apache License, Version 2.0 / ISC / MIT
+
+8. russh
+   - Repository: https://github.com/Eugeny/russh
+   - License: Apache License, Version 2.0
+
+9. purego
+   - Repository: https://github.com/ebitengine/purego
+   - License: Apache License, Version 2.0

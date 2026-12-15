@@ -18,6 +18,7 @@ extern "C" {
 #define TAMIO_OD_ERR_AUTH_FAILED 6
 #define TAMIO_OD_ERR_IO 7
 #define TAMIO_OD_ERR_INTERNAL 8
+#define TAMIO_OD_ERR_UNSUPPORTED_OP 9
 
 /*
  * Opens a new OpenDAL operator for the given scheme and JSON object of string
