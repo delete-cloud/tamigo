@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	pkgsftp "github.com/pkg/sftp"
@@ -46,15 +47,35 @@ type FileEntry struct {
 // Client wraps a github.com/pkg/sftp client with Tamio's file browser,
 // remote editor, and transfer primitives.
 type Client struct {
-	raw *pkgsftp.Client
+	raw         *pkgsftp.Client
+	ownedCloser io.Closer
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewClient opens an SFTP subsystem over a connected Tamio SSH client.
+// Close() only closes the SFTP subsystem; the caller remains responsible for sshClient.Close().
 func NewClient(sshClient *tssh.Client) (*Client, error) {
 	if sshClient == nil || sshClient.RawClient() == nil {
 		return nil, fmt.Errorf("sftp: ssh client must not be nil")
 	}
 	return NewClientFromSSH(sshClient.RawClient())
+}
+
+// NewClientOwned opens an SFTP subsystem over sshClient and takes ownership of
+// sshClient so that Client.Close() closes both the SFTP subsystem and sshClient.
+// If opening the SFTP subsystem fails, sshClient is closed before returning the error.
+func NewClientOwned(sshClient *tssh.Client) (*Client, error) {
+	if sshClient == nil || sshClient.RawClient() == nil {
+		return nil, fmt.Errorf("sftp: ssh client must not be nil")
+	}
+	sc, err := pkgsftp.NewClient(sshClient.RawClient())
+	if err != nil {
+		_ = sshClient.Close()
+		return nil, fmt.Errorf("sftp: open subsystem: %w", err)
+	}
+	return &Client{raw: sc, ownedCloser: sshClient}, nil
 }
 
 // NewClientFromSSH opens an SFTP subsystem over a raw golang.org/x/crypto/ssh client.
@@ -74,12 +95,27 @@ func (c *Client) Raw() *pkgsftp.Client {
 	return c.raw
 }
 
-// Close closes the SFTP subsystem channel.
+// Close closes the SFTP subsystem channel and, if constructed via NewClientOwned,
+// the underlying SSH connection. Safe to call multiple times.
 func (c *Client) Close() error {
-	if c == nil || c.raw == nil {
+	if c == nil {
 		return nil
 	}
-	return c.raw.Close()
+	c.closeOnce.Do(func() {
+		var errs []error
+		if c.raw != nil {
+			if err := c.raw.Close(); err != nil && !errors.Is(err, io.EOF) {
+				errs = append(errs, err)
+			}
+		}
+		if c.ownedCloser != nil {
+			if err := c.ownedCloser.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		c.closeErr = errors.Join(errs...)
+	})
+	return c.closeErr
 }
 
 // WorkingDir returns the remote session's initial working directory.
@@ -175,7 +211,16 @@ func (c *Client) Mkdir(remotePath string) error {
 
 // Remove deletes a remote file, symlink, or directory (recursively).
 func (c *Client) Remove(remotePath string) error {
-	if strings.TrimSpace(remotePath) == "" || path.Clean(remotePath) == "/" {
+	if strings.TrimSpace(remotePath) == "" || strings.ContainsRune(remotePath, 0) {
+		return fmt.Errorf("%w: refusing to remove %q", ErrInvalidPath, remotePath)
+	}
+	for _, seg := range strings.Split(remotePath, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%w: refusing to remove traversal path %q", ErrInvalidPath, remotePath)
+		}
+	}
+	cleaned := path.Clean(remotePath)
+	if cleaned == "/" || cleaned == "." || cleaned == ".." {
 		return fmt.Errorf("%w: refusing to remove %q", ErrInvalidPath, remotePath)
 	}
 	info, err := c.raw.Lstat(remotePath)

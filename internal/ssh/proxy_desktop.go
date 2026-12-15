@@ -102,6 +102,7 @@ func dialProxyCommand(ctx context.Context, command, host string, port int) (net.
 	} else {
 		cmd = exec.Command("/bin/sh", "-c", expanded)
 	}
+	configureProxyProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -112,21 +113,37 @@ func dialProxyCommand(ctx context.Context, command, host string, port int) (net.
 		_ = stdin.Close()
 		return nil, fmt.Errorf("ssh: proxy stdout pipe: %w", err)
 	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("ssh: proxy stderr pipe: %w", err)
+	}
 	var stderrBuf limitedBuffer
 	stderrBuf.max = 4096
-	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderrPipe.Close()
 		return nil, fmt.Errorf("ssh: start ProxyCommand: %w", err)
 	}
 
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		_, _ = io.Copy(&stderrBuf, stderrPipe)
+	}()
+
 	pc := &proxyConn{
-		cmd:       cmd,
-		stdin:     stdin,
-		stdout:    stdout,
-		stderrBuf: &stderrBuf,
-		localAddr: proxyAddr("proxy-local"),
-		remAddr:   proxyAddr(net.JoinHostPort(host, strconv.Itoa(port))),
+		cmd:        cmd,
+		stdin:      stdin,
+		stdout:     stdout,
+		stderr:     stderrPipe,
+		stderrDone: stderrDone,
+		stderrBuf:  &stderrBuf,
+		localAddr:  proxyAddr("proxy-local"),
+		remAddr:    proxyAddr(net.JoinHostPort(host, strconv.Itoa(port))),
 	}
 
 	// If ctx is already canceled before returning, tear down immediately.
@@ -138,12 +155,14 @@ func dialProxyCommand(ctx context.Context, command, host string, port int) (net.
 }
 
 type proxyConn struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderrBuf *limitedBuffer
-	localAddr net.Addr
-	remAddr   net.Addr
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     io.ReadCloser
+	stderr     io.ReadCloser
+	stderrDone chan struct{}
+	stderrBuf  *limitedBuffer
+	localAddr  net.Addr
+	remAddr    net.Addr
 
 	closeOnce sync.Once
 	closeErr  error
@@ -166,11 +185,22 @@ func (p *proxyConn) Write(b []byte) (int, error) {
 func (p *proxyConn) Close() error {
 	p.closeOnce.Do(func() {
 		_ = p.stdin.Close()
+		killProxyProcessGroup(p.cmd)
+		_ = p.stderr.Close()
 		_ = p.stdout.Close()
-		if p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			_ = p.cmd.Wait()
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
 		}
-		_ = p.cmd.Wait()
+		select {
+		case <-p.stderrDone:
+		case <-time.After(500 * time.Millisecond):
+		}
 	})
 	return p.closeErr
 }

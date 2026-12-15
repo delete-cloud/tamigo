@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 
 // DefaultConcurrentTransfers matches Tamio's TransferQueue.concurrent = 2.
 const DefaultConcurrentTransfers = 2
+
+const maxTransferDepth = 64
 
 // TransferDirection identifies whether a job uploads, downloads, or relays between servers.
 type TransferDirection string
@@ -401,7 +404,7 @@ func (q *TransferQueue) pumpLocked() {
 		job.progress.State = StateRunning
 		q.running++
 		q.wg.Add(1)
-		go q.runJob(ctx, job)
+		go q.runJob(ctx, cancel, job)
 	}
 }
 
@@ -416,8 +419,9 @@ func (q *TransferQueue) emitUpdate(job *transferJob, mutate func(*TransferProgre
 	}
 }
 
-func (q *TransferQueue) runJob(ctx context.Context, job *transferJob) {
+func (q *TransferQueue) runJob(ctx context.Context, cancel context.CancelFunc, job *transferJob) {
 	defer q.wg.Done()
+	defer cancel()
 
 	tracker := newProgressTracker(func(curFile string, doneBytes, totalBytes int64, bps, eta float64, finishedFiles, totalFiles int) {
 		q.emitUpdate(job, func(p *TransferProgress) {
@@ -591,7 +595,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, req TransferRequest, tra
 	var totalBytes int64
 	var totalFiles int
 	for _, src := range req.Sources {
-		b, f, err := measureLocalPath(src)
+		b, f, err := measureLocalPath(ctx, src)
 		if err != nil {
 			return err
 		}
@@ -604,13 +608,23 @@ func (q *TransferQueue) execUpload(ctx context.Context, req TransferRequest, tra
 		if err := ctx.Err(); err != nil {
 			return ErrTransferCancelled
 		}
-		info, err := os.Stat(src)
+		info, err := os.Lstat(src)
 		if err != nil {
 			return fmt.Errorf("sftp: stat local %q: %w", src, err)
 		}
-		name, needsClear, skip := ResolvePlacement(filepath.Base(src), info.IsDir(), existing, req.Collision)
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		baseName := filepath.Base(src)
+		if err := ValidateEntryName(baseName); err != nil {
+			return err
+		}
+		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
 		if skip {
 			continue
+		}
+		if err := ValidateEntryName(name); err != nil {
+			return err
 		}
 		target := path.Join(req.Destination, name)
 		if needsClear {
@@ -619,7 +633,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, req TransferRequest, tra
 			}
 		}
 		if info.IsDir() {
-			if err := uploadDir(ctx, dstClient, src, target, req.Collision, tracker); err != nil {
+			if err := uploadDir(ctx, dstClient, src, target, req.Collision, tracker, 1); err != nil {
 				return err
 			}
 		} else {
@@ -631,9 +645,12 @@ func (q *TransferQueue) execUpload(ctx context.Context, req TransferRequest, tra
 	return nil
 }
 
-func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir string, policy CollisionPolicy, tracker *progressTracker) error {
+func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir string, policy CollisionPolicy, tracker *progressTracker, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return ErrTransferCancelled
+	}
+	if depth > maxTransferDepth {
+		return fmt.Errorf("%w: directory depth exceeds limit (%d) at %q", ErrInvalidPath, maxTransferDepth, localDir)
 	}
 	if err := dstClient.Mkdir(remoteDir); err != nil {
 		return err
@@ -650,6 +667,12 @@ func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir strin
 		if err := ctx.Err(); err != nil {
 			return ErrTransferCancelled
 		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := ValidateEntryName(entry.Name()); err != nil {
+			return err
+		}
 		srcChild := filepath.Join(localDir, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
@@ -659,6 +682,9 @@ func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir strin
 		if skip {
 			continue
 		}
+		if err := ValidateEntryName(name); err != nil {
+			return err
+		}
 		dstChild := path.Join(remoteDir, name)
 		if needsClear {
 			if err := dstClient.Remove(dstChild); err != nil {
@@ -666,7 +692,7 @@ func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir strin
 			}
 		}
 		if info.IsDir() {
-			if err := uploadDir(ctx, dstClient, srcChild, dstChild, policy, tracker); err != nil {
+			if err := uploadDir(ctx, dstClient, srcChild, dstChild, policy, tracker, depth+1); err != nil {
 				return err
 			}
 		} else {
@@ -686,16 +712,23 @@ func uploadFile(ctx context.Context, dstClient *Client, localPath, remotePath st
 	}
 	defer src.Close()
 
-	dst, err := dstClient.raw.Create(remotePath)
+	tmpPath := remoteTempSibling(remotePath)
+	dst, err := dstClient.raw.Create(tmpPath)
 	if err != nil {
-		return fmt.Errorf("sftp: create remote %q: %w", remotePath, err)
+		return fmt.Errorf("sftp: create remote temp %q: %w", tmpPath, err)
 	}
 	if err := copyWithProgress(ctx, dst, src, tracker); err != nil {
 		_ = dst.Close()
+		_ = dstClient.raw.Remove(tmpPath)
 		return err
 	}
 	if err := dst.Close(); err != nil {
-		return fmt.Errorf("sftp: close remote %q: %w", remotePath, err)
+		_ = dstClient.raw.Remove(tmpPath)
+		return fmt.Errorf("sftp: close remote temp %q: %w", tmpPath, err)
+	}
+	if err := atomicRemoteRename(dstClient, tmpPath, remotePath); err != nil {
+		_ = dstClient.raw.Remove(tmpPath)
+		return fmt.Errorf("sftp: commit remote %q: %w", remotePath, err)
 	}
 	tracker.finishFile()
 	return nil
@@ -721,7 +754,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, req TransferRequest, t
 	var totalBytes int64
 	var totalFiles int
 	for _, src := range req.Sources {
-		b, f, err := measureRemotePath(srcClient, src)
+		b, f, err := measureRemotePath(ctx, srcClient, src, 0)
 		if err != nil {
 			return err
 		}
@@ -734,22 +767,39 @@ func (q *TransferQueue) execDownload(ctx context.Context, req TransferRequest, t
 		if err := ctx.Err(); err != nil {
 			return ErrTransferCancelled
 		}
-		info, err := srcClient.raw.Stat(src)
+		cleanedSrc := path.Clean(src)
+		baseName := path.Base(cleanedSrc)
+		if err := ValidateEntryName(baseName); err != nil {
+			return err
+		}
+		info, err := srcClient.raw.Lstat(src)
 		if err != nil {
 			return fmt.Errorf("sftp: stat remote %q: %w", src, err)
 		}
-		name, needsClear, skip := ResolvePlacement(path.Base(src), info.IsDir(), existing, req.Collision)
+		if info.Mode()&fs.ModeSymlink != 0 {
+			continue
+		}
+		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
 		if skip {
 			continue
 		}
+		if err := ValidateEntryName(name); err != nil {
+			return err
+		}
 		target := filepath.Join(req.Destination, name)
+		if err := EnsureContainedLocalPath(req.Destination, target); err != nil {
+			return err
+		}
+		if err := rejectLocalSymlink(target); err != nil {
+			return err
+		}
 		if needsClear {
 			if err := os.RemoveAll(target); err != nil {
 				return fmt.Errorf("sftp: clear local %q before replace: %w", target, err)
 			}
 		}
 		if info.IsDir() {
-			if err := downloadDir(ctx, srcClient, src, target, req.Collision, tracker); err != nil {
+			if err := downloadDir(ctx, srcClient, src, target, req.Collision, tracker, 1); err != nil {
 				return err
 			}
 		} else {
@@ -761,9 +811,15 @@ func (q *TransferQueue) execDownload(ctx context.Context, req TransferRequest, t
 	return nil
 }
 
-func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir string, policy CollisionPolicy, tracker *progressTracker) error {
+func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir string, policy CollisionPolicy, tracker *progressTracker, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return ErrTransferCancelled
+	}
+	if depth > maxTransferDepth {
+		return fmt.Errorf("%w: directory depth exceeds limit (%d) at %q", ErrInvalidPath, maxTransferDepth, remoteDir)
+	}
+	if err := rejectLocalSymlink(localDir); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		return fmt.Errorf("sftp: mkdir local %q: %w", localDir, err)
@@ -783,19 +839,34 @@ func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir str
 		if entry.Name() == "." || entry.Name() == ".." {
 			continue
 		}
+		if err := ValidateEntryName(entry.Name()); err != nil {
+			return err
+		}
+		if entry.Mode()&fs.ModeSymlink != 0 {
+			continue
+		}
 		srcChild := path.Join(remoteDir, entry.Name())
 		name, needsClear, skip := ResolvePlacement(entry.Name(), entry.IsDir(), existing, policy)
 		if skip {
 			continue
 		}
+		if err := ValidateEntryName(name); err != nil {
+			return err
+		}
 		dstChild := filepath.Join(localDir, name)
+		if err := EnsureContainedLocalPath(localDir, dstChild); err != nil {
+			return err
+		}
+		if err := rejectLocalSymlink(dstChild); err != nil {
+			return err
+		}
 		if needsClear {
 			if err := os.RemoveAll(dstChild); err != nil {
 				return err
 			}
 		}
 		if entry.IsDir() {
-			if err := downloadDir(ctx, srcClient, srcChild, dstChild, policy, tracker); err != nil {
+			if err := downloadDir(ctx, srcClient, srcChild, dstChild, policy, tracker, depth+1); err != nil {
 				return err
 			}
 		} else {
@@ -808,6 +879,9 @@ func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir str
 }
 
 func downloadFile(ctx context.Context, srcClient *Client, remotePath, localPath string, tracker *progressTracker) error {
+	if err := rejectLocalSymlink(localPath); err != nil {
+		return err
+	}
 	tracker.startFile(filepath.Base(localPath))
 	src, err := srcClient.raw.Open(remotePath)
 	if err != nil {
@@ -815,16 +889,27 @@ func downloadFile(ctx context.Context, srcClient *Client, remotePath, localPath 
 	}
 	defer src.Close()
 
-	dst, err := os.Create(localPath)
+	dst, err := os.CreateTemp(filepath.Dir(localPath), ".tamio-part-*")
 	if err != nil {
-		return fmt.Errorf("sftp: create local %q: %w", localPath, err)
+		return fmt.Errorf("sftp: create local temp for %q: %w", localPath, err)
 	}
+	tmpPath := dst.Name()
 	if err := copyWithProgress(ctx, dst, src, tracker); err != nil {
 		_ = dst.Close()
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := dst.Close(); err != nil {
-		return fmt.Errorf("sftp: close local %q: %w", localPath, err)
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sftp: close local temp %q: %w", tmpPath, err)
+	}
+	if err := rejectLocalSymlink(localPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sftp: commit local %q: %w", localPath, err)
 	}
 	tracker.finishFile()
 	return nil
@@ -855,10 +940,13 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		return err
 	}
 
+	isSameServer := sameMachine(*req.From, *req.To)
+	destCanon := canonicalRemotePath(dstClient, req.Destination)
+
 	var totalBytes int64
 	var totalFiles int
 	for _, src := range req.Sources {
-		b, f, err := measureRemotePath(srcClient, src)
+		b, f, err := measureRemotePath(ctx, srcClient, src, 0)
 		if err != nil {
 			return err
 		}
@@ -871,22 +959,45 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		if err := ctx.Err(); err != nil {
 			return ErrTransferCancelled
 		}
-		info, err := srcClient.raw.Stat(src)
+		baseName := path.Base(path.Clean(src))
+		if err := ValidateEntryName(baseName); err != nil {
+			return err
+		}
+		info, err := srcClient.raw.Lstat(src)
 		if err != nil {
 			return fmt.Errorf("sftp: stat relay source %q: %w", src, err)
 		}
-		name, needsClear, skip := ResolvePlacement(path.Base(src), info.IsDir(), existing, req.Collision)
+		if info.Mode()&fs.ModeSymlink != 0 {
+			continue
+		}
+		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
 		if skip {
 			continue
 		}
+		if err := ValidateEntryName(name); err != nil {
+			return err
+		}
 		target := path.Join(req.Destination, name)
+		if isSameServer {
+			srcCanon := canonicalRemotePath(srcClient, src)
+			targetCanon := path.Join(destCanon, name)
+			if targetCanon == srcCanon {
+				return fmt.Errorf("%w: refusing to relay %q onto itself", ErrInvalidPath, src)
+			}
+			if info.IsDir() {
+				srcPrefix := strings.TrimSuffix(srcCanon, "/") + "/"
+				if destCanon == srcCanon || strings.HasPrefix(destCanon+"/", srcPrefix) || strings.HasPrefix(targetCanon+"/", srcPrefix) {
+					return fmt.Errorf("%w: refusing to relay directory %q into itself (%q)", ErrInvalidPath, src, target)
+				}
+			}
+		}
 		if needsClear {
 			if err := dstClient.Remove(target); err != nil {
 				return fmt.Errorf("sftp: clear relay target %q: %w", target, err)
 			}
 		}
 		if info.IsDir() {
-			if err := relayDir(ctx, srcClient, dstClient, src, target, req.Collision, tracker); err != nil {
+			if err := relayDir(ctx, srcClient, dstClient, src, target, req.Collision, tracker, 1); err != nil {
 				return err
 			}
 		} else {
@@ -898,9 +1009,12 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 	return nil
 }
 
-func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir string, policy CollisionPolicy, tracker *progressTracker) error {
+func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir string, policy CollisionPolicy, tracker *progressTracker, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return ErrTransferCancelled
+	}
+	if depth > maxTransferDepth {
+		return fmt.Errorf("%w: directory depth exceeds limit (%d) at %q", ErrInvalidPath, maxTransferDepth, srcDir)
 	}
 	if err := dstClient.Mkdir(dstDir); err != nil {
 		return err
@@ -920,10 +1034,19 @@ func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir 
 		if entry.Name() == "." || entry.Name() == ".." {
 			continue
 		}
+		if err := ValidateEntryName(entry.Name()); err != nil {
+			return err
+		}
+		if entry.Mode()&fs.ModeSymlink != 0 {
+			continue
+		}
 		srcChild := path.Join(srcDir, entry.Name())
 		name, needsClear, skip := ResolvePlacement(entry.Name(), entry.IsDir(), existing, policy)
 		if skip {
 			continue
+		}
+		if err := ValidateEntryName(name); err != nil {
+			return err
 		}
 		dstChild := path.Join(dstDir, name)
 		if needsClear {
@@ -932,7 +1055,7 @@ func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir 
 			}
 		}
 		if entry.IsDir() {
-			if err := relayDir(ctx, srcClient, dstClient, srcChild, dstChild, policy, tracker); err != nil {
+			if err := relayDir(ctx, srcClient, dstClient, srcChild, dstChild, policy, tracker, depth+1); err != nil {
 				return err
 			}
 		} else {
@@ -952,16 +1075,23 @@ func relayFile(ctx context.Context, srcClient, dstClient *Client, srcPath, dstPa
 	}
 	defer src.Close()
 
-	dst, err := dstClient.raw.Create(dstPath)
+	tmpPath := remoteTempSibling(dstPath)
+	dst, err := dstClient.raw.Create(tmpPath)
 	if err != nil {
-		return fmt.Errorf("sftp: create relay target %q: %w", dstPath, err)
+		return fmt.Errorf("sftp: create relay temp %q: %w", tmpPath, err)
 	}
 	if err := copyWithProgress(ctx, dst, src, tracker); err != nil {
 		_ = dst.Close()
+		_ = dstClient.raw.Remove(tmpPath)
 		return err
 	}
 	if err := dst.Close(); err != nil {
-		return fmt.Errorf("sftp: close relay target %q: %w", dstPath, err)
+		_ = dstClient.raw.Remove(tmpPath)
+		return fmt.Errorf("sftp: close relay temp %q: %w", tmpPath, err)
+	}
+	if err := atomicRemoteRename(dstClient, tmpPath, dstPath); err != nil {
+		_ = dstClient.raw.Remove(tmpPath)
+		return fmt.Errorf("sftp: commit relay target %q: %w", dstPath, err)
 	}
 	tracker.finishFile()
 	return nil
@@ -1010,12 +1140,75 @@ func localNameMap(dir string) (map[string]bool, error) {
 	return names, nil
 }
 
-func measureLocalPath(root string) (int64, int, error) {
+func rejectLocalSymlink(localPath string) error {
+	info, err := os.Lstat(localPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("sftp: lstat local %q: %w", localPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to follow local symlink %q", ErrInvalidPath, localPath)
+	}
+	return nil
+}
+
+func remoteTempSibling(dstPath string) string {
+	return path.Join(path.Dir(dstPath), ".tamio-part-"+uuid.NewString())
+}
+
+func atomicRemoteRename(client *Client, tmpPath, dstPath string) error {
+	if err := client.raw.PosixRename(tmpPath, dstPath); err == nil {
+		return nil
+	}
+	renameErr := client.raw.Rename(tmpPath, dstPath)
+	if renameErr == nil {
+		return nil
+	}
+	// Standard SFTP v3 Rename fails when dstPath already exists; remove then rename.
+	if _, statErr := client.raw.Lstat(dstPath); statErr == nil {
+		if rmErr := client.raw.Remove(dstPath); rmErr != nil {
+			return rmErr
+		}
+		return client.raw.Rename(tmpPath, dstPath)
+	}
+	return renameErr
+}
+
+func sameMachine(a, b domain.Machine) bool {
+	if a.ID != uuid.Nil && b.ID != uuid.Nil && a.ID == b.ID {
+		return true
+	}
+	hostA := strings.ToLower(strings.TrimSpace(a.RemoteAddress))
+	hostB := strings.ToLower(strings.TrimSpace(b.RemoteAddress))
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	portA, errA := a.Port()
+	portB, errB := b.Port()
+	return errA == nil && errB == nil && portA == portB
+}
+
+func canonicalRemotePath(client *Client, p string) string {
+	if rp, err := client.raw.RealPath(p); err == nil && rp != "" {
+		return path.Clean(rp)
+	}
+	return path.Clean(p)
+}
+
+func measureLocalPath(ctx context.Context, root string) (int64, int, error) {
 	var totalBytes int64
 	var totalFiles int
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ErrTransferCancelled
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
 		if d.IsDir() {
 			return nil
@@ -1029,15 +1222,27 @@ func measureLocalPath(root string) (int64, int, error) {
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrTransferCancelled) {
+			return 0, 0, ErrTransferCancelled
+		}
 		return 0, 0, fmt.Errorf("sftp: measure local %q: %w", root, err)
 	}
 	return totalBytes, totalFiles, nil
 }
 
-func measureRemotePath(client *Client, root string) (int64, int, error) {
-	info, err := client.raw.Stat(root)
+func measureRemotePath(ctx context.Context, client *Client, root string, depth int) (int64, int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, ErrTransferCancelled
+	}
+	if depth > maxTransferDepth {
+		return 0, 0, fmt.Errorf("%w: directory depth exceeds limit (%d) at %q", ErrInvalidPath, maxTransferDepth, root)
+	}
+	info, err := client.raw.Lstat(root)
 	if err != nil {
-		return 0, 0, fmt.Errorf("sftp: stat remote %q: %w", root, err)
+		return 0, 0, fmt.Errorf("sftp: lstat remote %q: %w", root, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return 0, 0, nil
 	}
 	if !info.IsDir() {
 		return info.Size(), 1, nil
@@ -1049,10 +1254,16 @@ func measureRemotePath(client *Client, root string) (int64, int, error) {
 		return 0, 0, fmt.Errorf("sftp: read remote dir %q: %w", root, err)
 	}
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, ErrTransferCancelled
+		}
 		if e.Name() == "." || e.Name() == ".." {
 			continue
 		}
-		b, f, err := measureRemotePath(client, path.Join(root, e.Name()))
+		if e.Mode()&fs.ModeSymlink != 0 {
+			continue
+		}
+		b, f, err := measureRemotePath(ctx, client, path.Join(root, e.Name()), depth+1)
 		if err != nil {
 			return 0, 0, err
 		}

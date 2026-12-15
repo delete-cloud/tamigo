@@ -113,8 +113,19 @@ func NewTOFUChecker(store KnownHostStore, trustOnFirstUse bool) (*TOFUChecker, e
 	}, nil
 }
 
-// PreferredAlgorithms returns the SSH host-key algorithms matching the saved key
-// for [host]:port so multi-key servers present the previously pinned key type.
+var defaultHostKeyAlgorithms = []string{
+	ssh.KeyAlgoED25519,
+	ssh.KeyAlgoECDSA256,
+	ssh.KeyAlgoECDSA384,
+	ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA512,
+	ssh.KeyAlgoRSASHA256,
+	ssh.KeyAlgoRSA,
+}
+
+// PreferredAlgorithms returns the SSH host-key algorithms prioritizing the saved key
+// for [host]:port first, followed by remaining standard algorithms so a server that
+// rotates to a different key type still completes KEX and triggers ErrHostKeyMismatch.
 func (c *TOFUChecker) PreferredAlgorithms(host string, port int) ([]string, error) {
 	entry, ok, err := c.store.LookupKnownHost(host, port)
 	if err != nil {
@@ -127,7 +138,25 @@ func (c *TOFUChecker) PreferredAlgorithms(host string, port int) ([]string, erro
 	if err != nil {
 		return nil, fmt.Errorf("ssh: parse saved host key for %s:%d: %w", host, port, err)
 	}
-	return hk.Algorithms(), nil
+	preferred := hk.Algorithms()
+	if len(preferred) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(preferred)+len(defaultHostKeyAlgorithms))
+	out := make([]string, 0, len(preferred)+len(defaultHostKeyAlgorithms))
+	for _, a := range preferred {
+		if _, dup := seen[a]; !dup {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	for _, a := range defaultHostKeyAlgorithms {
+		if _, dup := seen[a]; !dup {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 // VerifyHostKey checks key against the stored key for [host]:port.

@@ -31,6 +31,7 @@ type priorSample struct {
 type Collector struct {
 	machineID string
 
+	collectMu   sync.Mutex
 	mu          sync.Mutex
 	hostname    string
 	releaseName string
@@ -63,6 +64,9 @@ func (c *Collector) Collect(ctx context.Context, runner CommandRunner, scope dom
 	if scope != domain.MonitorScopeSummary && scope != domain.MonitorScopeFull {
 		return domain.ServerStatusInfo{}, fmt.Errorf("monitor: invalid scope %q", scope)
 	}
+
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
 
 	c.mu.Lock()
 	includeStatic := c.hostname == "" || c.releaseName == ""

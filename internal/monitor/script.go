@@ -15,7 +15,7 @@ const (
 
 	// GraphicsScript queries NVIDIA GPU telemetry as XML on a separate channel
 	// so a slow or absent nvidia-smi never blocks core system metrics.
-	GraphicsScript = `nvidia-smi -q -x | tr -d "[\t\n]" || echo "no nvidia gpu available"`
+	GraphicsScript = `nvidia-smi -q -x | tr -d '\t\n' || echo "no nvidia gpu available"`
 )
 
 type scriptSection struct {
@@ -89,7 +89,7 @@ func MonitorScript(includeStatic bool, scope domain.MonitorScope, sampled bool) 
 	}
 
 	var b strings.Builder
-	b.WriteString(`TAMIO_KERNEL="$(/usr/bin/uname -s)"`)
+	b.WriteString(`TAMIO_KERNEL="$(uname -s 2>/dev/null || /usr/bin/uname -s 2>/dev/null || /bin/uname -s 2>/dev/null)"`)
 	for _, s := range sections {
 		b.WriteByte('\n')
 		fmt.Fprintf(&b, "echo '%s%s%s'\n%s", SectionMarkerPrefix, s.name, SectionMarkerSuffix, s.cmd)

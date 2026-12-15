@@ -36,7 +36,7 @@ func ParseDarwinCPU(raw string) (domain.CorePercentInfo, bool) {
 			continue
 		}
 		v, err := strconv.ParseFloat(strings.TrimSuffix(fields[0], "%"), 32)
-		if err != nil {
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			continue
 		}
 		pct[fields[1]] = float32(v)
@@ -75,7 +75,10 @@ func ParseDarwinTopLoad(raw string) (load1, load5, load15 float32, running, tota
 	l15, e15 := strconv.ParseFloat(strings.Trim(loads[2], ","), 32)
 	tot, eT := strconv.Atoi(procs[1])
 	run, eR := strconv.Atoi(procs[3])
-	if e1 != nil || e5 != nil || e15 != nil || eT != nil || eR != nil {
+	if e1 != nil || e5 != nil || e15 != nil || eT != nil || eR != nil ||
+		math.IsNaN(l1) || math.IsInf(l1, 0) ||
+		math.IsNaN(l5) || math.IsInf(l5, 0) ||
+		math.IsNaN(l15) || math.IsInf(l15, 0) {
 		return 0, 0, 0, 0, 0, false
 	}
 	return float32(l1), float32(l5), float32(l15), run, tot, true
@@ -155,11 +158,14 @@ func parseDarwinKilobytes(token string) float64 {
 	last := text[len(text)-1]
 	if scale, ok := scales[last]; ok {
 		v, err := strconv.ParseFloat(text[:len(text)-1], 64)
-		if err == nil {
+		if err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 			return v * scale
 		}
 	}
-	v, _ := strconv.ParseFloat(text, 64)
+	v, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
 	return v
 }
 

@@ -89,6 +89,9 @@ func ParseContainers(psOutput, statsOutput string) (containers []domain.Containe
 				continue
 			}
 			for i := range list {
+				if list[i].ID == "" {
+					continue
+				}
 				if strings.HasPrefix(sid, list[i].ID) || strings.HasPrefix(list[i].ID, sid) {
 					list[i].CPU = strings.TrimSpace(fields[1])
 					list[i].Memory = strings.TrimSpace(fields[2])

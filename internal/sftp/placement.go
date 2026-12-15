@@ -3,6 +3,7 @@ package sftp
 import (
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -57,6 +58,44 @@ func FreeName(name string, isDir bool, taken map[string]bool) string {
 			return candidate
 		}
 	}
+}
+
+// ValidateEntryName validates that name is a single, safe filename component
+// without path separators, traversal segments, NUL bytes, or Windows drive prefixes.
+func ValidateEntryName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("%w: unsafe entry name %q", ErrInvalidPath, name)
+	}
+	if strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("%w: entry name %q contains illegal separator or NUL", ErrInvalidPath, name)
+	}
+	if len(name) >= 2 && name[1] == ':' && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) {
+		return fmt.Errorf("%w: entry name %q contains drive prefix", ErrInvalidPath, name)
+	}
+	if filepath.VolumeName(name) != "" {
+		return fmt.Errorf("%w: entry name %q contains volume prefix", ErrInvalidPath, name)
+	}
+	return nil
+}
+
+// EnsureContainedLocalPath verifies that target resolves strictly inside baseDir.
+func EnsureContainedLocalPath(baseDir, target string) error {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return fmt.Errorf("%w: resolve base dir %q: %w", ErrInvalidPath, baseDir, err)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("%w: resolve target %q: %w", ErrInvalidPath, target, err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return fmt.Errorf("%w: relative path %q -> %q: %w", ErrInvalidPath, absBase, absTarget, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: target %q escapes destination %q", ErrInvalidPath, target, baseDir)
+	}
+	return nil
 }
 
 // ResolvePlacement determines the target name for an incoming item given existing

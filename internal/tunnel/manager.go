@@ -78,6 +78,7 @@ type activeTunnel struct {
 	mu       sync.Mutex
 	state    TunnelState
 	lastErr  string
+	closed   bool
 	conns    map[net.Conn]struct{}
 	stopOnce sync.Once
 	doneCh   chan struct{}
@@ -87,25 +88,33 @@ func (t *activeTunnel) snapshot() TunnelStatus {
 	t.mu.Lock()
 	state := t.state
 	lastErr := t.lastErr
+	listenAddr := t.listenAddr
+	startedAt := t.startedAt
 	t.mu.Unlock()
 	return TunnelStatus{
 		ID:          t.id,
 		Forward:     t.forward,
 		State:       state,
-		ListenAddr:  t.listenAddr,
+		ListenAddr:  listenAddr,
 		ActiveConns: t.activeConns.Load(),
 		TotalConns:  t.totalConns.Load(),
 		BytesIn:     t.bytesIn.Load(),
 		BytesOut:    t.bytesOut.Load(),
 		Error:       lastErr,
-		StartedAt:   t.startedAt,
+		StartedAt:   startedAt,
 	}
 }
 
-func (t *activeTunnel) trackConn(c net.Conn) {
+func (t *activeTunnel) trackConn(c net.Conn) bool {
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
 	t.conns[c] = struct{}{}
 	t.mu.Unlock()
+	return true
 }
 
 func (t *activeTunnel) untrackConn(c net.Conn) {
@@ -116,14 +125,30 @@ func (t *activeTunnel) untrackConn(c net.Conn) {
 
 func (t *activeTunnel) closeAllConns() {
 	t.mu.Lock()
+	t.closed = true
 	conns := make([]net.Conn, 0, len(t.conns))
 	for c := range t.conns {
 		conns = append(conns, c)
 	}
+	clear(t.conns)
 	t.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
 	}
+}
+
+func validateBindHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return defaultBindHost, nil
+	}
+	if strings.EqualFold(host, "localhost") {
+		return "localhost", nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	return "", fmt.Errorf("tunnel: invalid bind host %q (must be localhost or IP address)", raw)
 }
 
 // Manager manages the lifecycle of Local (-L) and Remote (-R) SSH port forwards.
@@ -171,6 +196,10 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 	if err := pf.Validate(); err != nil {
 		return fmt.Errorf("tunnel: invalid port forward: %w", err)
 	}
+	bindHost, err := validateBindHost(pf.Attachment[AttachmentKeyBindHost])
+	if err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -213,11 +242,11 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 	if err != nil {
 		return cleanupReservation(fmt.Errorf("tunnel: dial ssh for forward %s: %w", pf.ID, err))
 	}
-
-	bindHost := strings.TrimSpace(pf.Attachment[AttachmentKeyBindHost])
-	if bindHost == "" {
-		bindHost = defaultBindHost
+	if err := tunCtx.Err(); err != nil {
+		_ = sshClient.Close()
+		return cleanupReservation(err)
 	}
+
 	bindAddr := net.JoinHostPort(bindHost, strconv.Itoa(pf.BindPort))
 
 	var listener net.Listener
@@ -238,12 +267,17 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 		_ = sshClient.Close()
 		return cleanupReservation(fmt.Errorf("tunnel: unsupported orientation %q", pf.ForwardOrientation))
 	}
+	if err := tunCtx.Err(); err != nil {
+		_ = listener.Close()
+		_ = sshClient.Close()
+		return cleanupReservation(err)
+	}
 
+	tun.mu.Lock()
 	tun.sshClient = sshClient
 	tun.listener = listener
 	tun.listenAddr = listener.Addr().String()
 	tun.startedAt = time.Now().UTC()
-	tun.mu.Lock()
 	tun.state = StateActive
 	tun.mu.Unlock()
 	m.notify(tun.snapshot())
@@ -255,20 +289,25 @@ func (m *Manager) Start(ctx context.Context, pf domain.PortForward) error {
 func (m *Manager) serve(ctx context.Context, tun *activeTunnel) {
 	defer close(tun.doneCh)
 
-	// Shut down listener & active connections immediately when ctx is cancelled.
+	shutdownTransport := func() {
+		tun.stopOnce.Do(func() {
+			tun.mu.Lock()
+			if tun.state == StateActive {
+				tun.state = StateStopping
+			}
+			tun.mu.Unlock()
+			_ = tun.listener.Close()
+			tun.closeAllConns()
+			_ = tun.sshClient.Close()
+		})
+	}
+
+	// Shut down listener, active connections, and SSH transport immediately when ctx is cancelled.
 	stopWatch := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			tun.stopOnce.Do(func() {
-				tun.mu.Lock()
-				if tun.state == StateActive {
-					tun.state = StateStopping
-				}
-				tun.mu.Unlock()
-				_ = tun.listener.Close()
-				tun.closeAllConns()
-			})
+			shutdownTransport()
 		case <-stopWatch:
 		}
 	}()
@@ -286,9 +325,11 @@ func (m *Manager) serve(ctx context.Context, tun *activeTunnel) {
 			break
 		}
 
+		if !tun.trackConn(incoming) {
+			break
+		}
 		tun.totalConns.Add(1)
 		tun.activeConns.Add(1)
-		tun.trackConn(incoming)
 		connWG.Add(1)
 
 		go func(src net.Conn) {
@@ -301,17 +342,21 @@ func (m *Manager) serve(ctx context.Context, tun *activeTunnel) {
 
 			var dst net.Conn
 			var dialErr error
+			dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
 			switch tun.forward.ForwardOrientation {
 			case domain.ForwardLocal:
-				dst, dialErr = tun.sshClient.RawClient().Dial("tcp", targetAddr)
+				dst, dialErr = tun.sshClient.RawClient().DialContext(dialCtx, "tcp", targetAddr)
 			case domain.ForwardRemote:
 				d := net.Dialer{Timeout: 10 * time.Second}
-				dst, dialErr = d.DialContext(ctx, "tcp", targetAddr)
+				dst, dialErr = d.DialContext(dialCtx, "tcp", targetAddr)
 			}
+			dialCancel()
 			if dialErr != nil {
 				return
 			}
-			tun.trackConn(dst)
+			if !tun.trackConn(dst) {
+				return
+			}
 			defer func() {
 				tun.untrackConn(dst)
 				_ = dst.Close()
@@ -322,12 +367,8 @@ func (m *Manager) serve(ctx context.Context, tun *activeTunnel) {
 	}
 
 	close(stopWatch)
-	tun.stopOnce.Do(func() {
-		_ = tun.listener.Close()
-		tun.closeAllConns()
-	})
+	shutdownTransport()
 	connWG.Wait()
-	_ = tun.sshClient.Close()
 
 	tun.mu.Lock()
 	if acceptErr != nil && ctx.Err() == nil {
