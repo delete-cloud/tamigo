@@ -373,7 +373,7 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           rm -rf internal/opendalnative/mobilebridge/kotlin/src/main/jniLibs
           ./scripts/build-opendal-android.sh
-      - name: Build & verify slim Android arm64 APK
+      - name: Build & verify slim Android arm64 APK (compressed native libs)
         env:
           MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -381,11 +381,27 @@ jobs:
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.1.12297006"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           VER="${{ needs.prepare.outputs.version }}"
+          # Enable extractNativeLibs=true ONLY for the direct-download APK so .so
+          # libraries are Deflate-compressed inside the APK (~15 MiB instead of ~36 MiB).
+          # Restore mygo.json afterward so the Play Store multi-ABI AAB keeps the
+          # default extractNativeLibs=false (16 KB direct-mmap) packaging.
+          cp mygo.json "$RUNNER_TEMP/mygo.json.pre-apk"
+          trap 'mv -f "$RUNNER_TEMP/mygo.json.pre-apk" mygo.json' EXIT
+          python3 - <<'PY'
+          import json
+          with open("mygo.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          cfg.setdefault("android", {})["extractNativeLibs"] = True
+          with open("mygo.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
           go tool mygo build -platform android/arm64 -version "$VER"
           mkdir -p release-stage
           APK_DST="release-stage/tamigo-${VER}-android-arm64.apk"
           cp "build/android/tamigo-${VER}.apk" "$APK_DST"
-          # Verify single-ABI arm64-v8a packaging (no bloated extra ABIs).
+          ls -lh "$APK_DST"
+          # Verify single-ABI arm64-v8a packaging, no unused libcrc_fast.so, and compressed .so entries.
           APK_LIST="$(unzip -l "$APK_DST")"
           grep -q "lib/arm64-v8a/libtamio_opendal.so" <<< "$APK_LIST"
           grep -q "lib/arm64-v8a/libtamio_opendal_jni.so" <<< "$APK_LIST"
@@ -393,9 +409,22 @@ jobs:
             echo "ERROR: arm64 APK unexpectedly contains non-arm64 native libraries" >&2
             exit 1
           fi
+          if grep -q "libcrc_fast\.so" <<< "$APK_LIST"; then
+            echo "ERROR: arm64 APK unexpectedly contains unused libcrc_fast.so" >&2
+            exit 1
+          fi
+          python3 - "$APK_DST" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for name in ("lib/arm64-v8a/libmygoapp.so", "lib/arm64-v8a/libtamio_opendal.so"):
+                  info = z.getinfo(name)
+                  print(f"APK entry {name}: compress_type={info.compress_type} compressed={info.compress_size} uncompressed={info.file_size}")
+                  if info.compress_type == zipfile.ZIP_STORED:
+                      raise SystemExit(f"ERROR: {name} is still Stored (uncompressed) in direct-download APK")
+          PY
           # Verify ELF DT_SONAME and clean DT_NEEDED (no absolute runner paths).
           TMP_SO="$(mktemp -d)"
-          trap 'rm -rf "$TMP_SO"' EXIT
+          trap 'rm -rf "$TMP_SO"; [ -f "$RUNNER_TEMP/mygo.json.pre-apk" ] && mv -f "$RUNNER_TEMP/mygo.json.pre-apk" mygo.json || true' EXIT
           unzip -q -o "$APK_DST" "lib/arm64-v8a/libtamio_opendal.so" "lib/arm64-v8a/libtamio_opendal_jni.so" -d "$TMP_SO"
           OD_DYN="$(readelf -d "$TMP_SO/lib/arm64-v8a/libtamio_opendal.so")"
           JNI_DYN="$(readelf -d "$TMP_SO/lib/arm64-v8a/libtamio_opendal_jni.so")"
@@ -425,8 +454,13 @@ jobs:
           mkdir -p release-stage
           AAB_DST="release-stage/tamigo-${VER}-android.aab"
           cp "build/android/tamigo-${VER}.aab" "$AAB_DST"
-          # Verify all 3 Play Store ABIs and their ELF SONAME/NEEDED headers.
+          ls -lh "$AAB_DST"
+          # Verify all 3 Play Store ABIs, no unused libcrc_fast.so, and ELF SONAME/NEEDED headers.
           AAB_LIST="$(unzip -l "$AAB_DST")"
+          if grep -q "libcrc_fast\.so" <<< "$AAB_LIST"; then
+            echo "ERROR: multi-ABI AAB unexpectedly contains unused libcrc_fast.so" >&2
+            exit 1
+          fi
           TMP_SO="$(mktemp -d)"
           trap 'rm -rf "$TMP_SO"' EXIT
           for abi in arm64-v8a armeabi-v7a x86_64; do

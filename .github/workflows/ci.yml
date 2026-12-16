@@ -312,6 +312,10 @@ jobs:
       - name: Verify Android ELF DT_SONAME and clean DT_NEEDED
         run: |
           APK="$(ls build/android/*.apk | head -n1)"
+          if unzip -l "$APK" | grep -q "libcrc_fast\.so"; then
+            echo "ERROR: APK unexpectedly contains unused transitive library libcrc_fast.so" >&2
+            exit 1
+          fi
           TMP_SO="$(mktemp -d)"
           trap 'rm -rf "$TMP_SO"' EXIT
           unzip -q -o "$APK" "lib/arm64-v8a/libtamio_opendal.so" "lib/arm64-v8a/libtamio_opendal_jni.so" -d "$TMP_SO"

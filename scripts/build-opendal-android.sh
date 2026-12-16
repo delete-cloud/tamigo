@@ -82,5 +82,9 @@ echo "==> Building libtamio_opendal.so for Android ABIs (${ABIS}, minSdk=${MIN_S
     build "${PROFILE_ARGS[@]}"
 )
 
+# Remove transitive cdylib side-effects (e.g. libcrc_fast.so from crc-fast)
+# that cargo-ndk copies into jniLibs even though nothing links against them.
+find "$JNILIBS_DIR" -type f -name '*.so' ! -name 'libtamio_opendal.so' -print -delete
+
 echo "==> Staged Android shared libraries under $JNILIBS_DIR"
-find "$JNILIBS_DIR" -name "libtamio_opendal.so" -exec ls -lh {} +
+find "$JNILIBS_DIR" -name "*.so" -exec ls -lh {} +
