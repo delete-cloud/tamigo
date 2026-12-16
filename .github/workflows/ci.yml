@@ -60,7 +60,10 @@ jobs:
 
   build-desktop:
     name: Desktop Build (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+    # Security: only route trusted upstream pushes (delete-cloud/tamio-mygo) to
+    # the self-hosted kinadeAir macOS runner; pull_request events (including
+    # external forks) always stay on ephemeral GitHub-hosted macos-latest.
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -197,6 +200,7 @@ jobs:
           path: |
             ${{ matrix.out_dir }}/*.dmg
             ${{ matrix.out_dir }}/tamigo-mcp
+          compression-level: 0
           if-no-files-found: error
 
       - name: Upload desktop build artifacts (Linux & Windows)
@@ -205,6 +209,7 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.out_dir }}
+          compression-level: 0
           if-no-files-found: error
 
   build-ios:
@@ -252,6 +257,7 @@ jobs:
           path: |
             build/ios-arm64
             build/ios-simulator
+          compression-level: 0
           if-no-files-found: error
 
   build-android:
@@ -324,4 +330,5 @@ jobs:
         with:
           name: tamigo-android-arm64
           path: build/android
+          compression-level: 0
           if-no-files-found: error

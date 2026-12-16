@@ -81,7 +81,9 @@ jobs:
   build-desktop:
     name: Release Desktop (${{ matrix.name }})
     needs: [prepare, verify]
-    runs-on: ${{ matrix.os }}
+    # Release workflow only runs on maintainer tag pushes (v*) or workflow_dispatch.
+    # Route upstream macOS builds to kinadeAir and fall back to macos-latest on forks.
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -236,6 +238,7 @@ jobs:
         with:
           name: release-${{ matrix.id }}
           path: release-stage/*
+          compression-level: 0
           if-no-files-found: error
 
   build-ios:
@@ -288,6 +291,7 @@ jobs:
         with:
           name: release-ios
           path: release-stage/*
+          compression-level: 0
           if-no-files-found: error
 
   build-android:
@@ -443,6 +447,7 @@ jobs:
         with:
           name: release-android
           path: release-stage/*
+          compression-level: 0
           if-no-files-found: error
 
   publish-release:
