@@ -307,10 +307,16 @@ func (s *AppState) TriggerAutoSyncNow() {
 	}
 }
 
+// SyncPassphraseStatus distinguishes a missing passphrase from a KeyStore error.
+// It may block on OS credential storage, so keep it out of view construction.
+func (s *AppState) SyncPassphraseStatus() (bool, error) {
+	return s.vault.HasSyncPassphrase()
+}
+
 // HasSyncPassphrase reports whether a sync passphrase is saved in KeyStore.
 func (s *AppState) HasSyncPassphrase() bool {
-	p, err := s.vault.SyncPassphrase()
-	return err == nil && p != ""
+	saved, _ := s.SyncPassphraseStatus()
+	return saved
 }
 
 // GenerateSyncPassphrase generates a Tamio 6×4 ~119-bit random passphrase.

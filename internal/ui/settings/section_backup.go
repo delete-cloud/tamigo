@@ -766,16 +766,36 @@ func renderSchemeField(
 	})
 }
 
+// A synchronous KeyStore read can pump a native frame in the middle of a
+// DynamicOn rebuild. Scope the async read to this page and save generation
+// so a late reply cannot replace a newer status.
+func renderPassphraseStatus(app *state.AppState, loc i18n.Locale) {
+	saved := ui.NewAsync(nil, func(context.Context, int) (bool, error) {
+		return app.SyncPassphraseStatus()
+	})
+	ui.Errored(func(error, func()) {
+		theme.Tag(trLoc(loc, "Status unavailable", "状态不可用"), theme.IconLock, theme.TagDanger)
+	}, func() {
+		ui.Loading(func() {
+			theme.Tag(trLoc(loc, "Checking…", "检查中…"), theme.IconClock, theme.TagNeutral)
+		}, func() {
+			ui.DynamicOn(saved.Get, func(set bool) {
+				if set {
+					theme.Tag(trLoc(loc, "Passphrase Set", "已设置口令"), theme.IconShieldCheck, theme.TagSuccess)
+					return
+				}
+				theme.Tag(trLoc(loc, "Not Set", "未设置"), theme.IconLock, theme.TagWarning)
+			})
+		})
+	})
+}
+
 func renderPassphraseGroup(app *state.AppState, vm *backupSectionState, loc i18n.Locale) {
 	renderGroup(
 		trLoc(loc, "End-to-End Encryption (E2EE v3)", "端到端加密口令 (E2EE v3)"),
 		func() {
 			ui.DynamicOn(vm.passSavedTick.Get, func(_ int) {
-				if app.HasSyncPassphrase() {
-					theme.Tag(trLoc(loc, "Passphrase Set", "已设置口令"), theme.IconShieldCheck, theme.TagSuccess)
-					return
-				}
-				theme.Tag(trLoc(loc, "Not Set", "未设置"), theme.IconLock, theme.TagWarning)
+				renderPassphraseStatus(app, loc)
 			})
 		},
 		func() {

@@ -686,6 +686,16 @@ func (s *VaultStore) scheduleDebounceLocked(delay time.Duration) {
 
 // --- Sync passphrase helpers (stored directly in OS KeyStore, <= 2560B) ---
 
+// HasSyncPassphrase checks presence without making a string copy of the secret.
+func (s *VaultStore) HasSyncPassphrase() (bool, error) {
+	raw, err := s.ks.Get(SyncPassphraseKeyName)
+	defer crypto.ZeroBytes(raw)
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil && len(raw) != 0, err
+}
+
 // SyncPassphrase reads the sync passphrase from KeyStore.
 func (s *VaultStore) SyncPassphrase() (string, error) {
 	raw, err := s.ks.Get(SyncPassphraseKeyName)

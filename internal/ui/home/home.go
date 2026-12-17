@@ -465,6 +465,9 @@ func Page(app *state.AppState) ui.Element {
 	})
 }
 
+// osLogoSize is the OS logo in a status card header, in points.
+const osLogoSize = 12
+
 func renderStatusCard(
 	app *state.AppState,
 	inspector *inspectorState,
@@ -565,9 +568,18 @@ func renderStatusCard(
 			)
 
 			// OS logo + compact release & uptime when live telemetry is present.
+			// The row never gets narrower than the logo, so a long name truncates
+			// first instead of the logo spilling over the action buttons; the
+			// release text after it is clipped.
 			ui.Row().Style(
 				s.Grow(1),
-				s.MinWidth(0),
+				s.MinWidth(func() float32 {
+					if info := app.MetricsByMachine.Get()[mid]; info != nil && theme.OSLogoAsset(info.System.ReleaseName) != "" {
+						return osLogoSize
+					}
+					return 0
+				}),
+				s.Overflow(s.Clip),
 				s.Align(s.Center),
 				s.Gap(4),
 			).Children(func() {
@@ -579,7 +591,7 @@ func renderStatusCard(
 						return ""
 					}, func(rel string) {
 						if rel != "" {
-							theme.OSLogo(rel, 12)
+							theme.OSLogo(rel, osLogoSize)
 						}
 					})
 					ui.Text(func() string {

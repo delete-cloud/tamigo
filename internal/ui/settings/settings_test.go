@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/backup"
@@ -25,7 +26,11 @@ import (
 
 func newTestApp(t *testing.T, mem *backup.MemStore) *state.AppState {
 	t.Helper()
-	ks := store.NewMemoryKeyStore()
+	return newTestAppWithKeyStore(t, mem, store.NewMemoryKeyStore())
+}
+
+func newTestAppWithKeyStore(t *testing.T, mem *backup.MemStore, ks store.KeyStore) *state.AppState {
+	t.Helper()
 	vault, err := store.OpenVault(t.TempDir(), ks, store.WithDebounce(10*time.Millisecond))
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)
@@ -298,6 +303,85 @@ func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+type delayedPassphraseStore struct {
+	store.KeyStore
+	reads chan chan error
+}
+
+func (s *delayedPassphraseStore) Get(key string) ([]byte, error) {
+	if key != store.SyncPassphraseKeyName {
+		return s.KeyStore.Get(key)
+	}
+	reply := make(chan error, 1)
+	s.reads <- reply
+	select {
+	case err := <-reply:
+		if err != nil {
+			return nil, err
+		}
+		return s.KeyStore.Get(key)
+	case <-time.After(time.Second):
+		return nil, errors.New("status read blocked the UI")
+	}
+}
+
+func TestOpenDALPassphraseStatusAcrossNavigation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ks := &delayedPassphraseStore{store.NewMemoryKeyStore(), make(chan chan error, 4)}
+		app := newTestAppWithKeyStore(t, nil, ks)
+		tt := ui.NewTester(func() {
+			app.SetPostFn(ui.Current().Post)
+			ui.Themed(theme.Light()).Children(func() { Page(app) })
+		}, 1280, 2200)
+		defer tt.Close()
+		check := func(want string) {
+			t.Helper()
+			synctest.Wait()
+			tt.Frame()
+			if !slices.Contains(tt.Texts(), want) {
+				t.Fatalf("missing %q", want)
+			}
+		}
+		click := func(label string) {
+			t.Helper()
+			if err := tt.Click(label); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+		}
+		pendingRead := func() chan error {
+			t.Helper()
+			check("Checking…")
+			select {
+			case reply := <-ks.reads:
+				return reply
+			default:
+				t.Fatal("no pending passphrase read")
+				return nil
+			}
+		}
+		first := pendingRead()
+		click("Appearance")
+		click("OpenDAL Backup")
+		pendingRead() <- errors.New("private backend detail")
+		check("Status unavailable")
+		if hasTextContaining(tt.Texts(), "private backend detail") || slices.Contains(tt.Texts(), "Not Set") {
+			t.Fatal("failed status read exposed details or reported a missing passphrase")
+		}
+		click("Appearance")
+		click("OpenDAL Backup")
+		beforeSave := pendingRead()
+		click("Generate 6×4 Passphrase")
+		click("Save Passphrase")
+		pendingRead() <- nil
+		check("Passphrase Set")
+		first <- store.ErrKeyNotFound
+		beforeSave <- store.ErrKeyNotFound
+		check("Passphrase Set")
+		assertNoReactiveBugs(t, tt)
+	})
+}
+
 func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 	mem := backup.NewMemStore()
 	app := newTestApp(t, mem)
@@ -341,6 +425,9 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 	tt.Frame()
 
 	// Generate & save E2EE passphrase via UI buttons.
+	if !waitSettingsFrames(tt, func() bool { return slices.Contains(tt.Texts(), "Not Set") }) {
+		t.Fatal("missing passphrase was not reported")
+	}
 	if err := tt.Click("Generate 6×4 Passphrase"); err != nil {
 		t.Fatalf("Click(Generate): %v", err)
 	}
