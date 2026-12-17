@@ -2,7 +2,7 @@
   "name": "Tamigo",
   "slug": "tamigo",
   "identifier": "sb.moe.tamigo",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "copyright": "© 2026 Tamigo Contributors",
   "main": "./cmd/tamio",
