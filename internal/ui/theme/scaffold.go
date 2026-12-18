@@ -161,6 +161,7 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 func Sheet(title, lead string, content, footer func()) ui.Element {
 	return ui.Column().Style(
 		s.Width(s.Fill),
+		s.MaxHeight(s.Fill),
 		s.Padding(S6),
 		s.Background(CSurfaceSolid),
 		s.Radius(RadiusCard),
@@ -168,22 +169,24 @@ func Sheet(title, lead string, content, footer func()) ui.Element {
 		s.BorderColor(CHairlineSolid),
 		s.Shadow(s.BoxShadow{Y: 16, Blur: 60, Color: black(0.22)}),
 	).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(S1), s.PaddingBottom(S5)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Shrink(0), s.Gap(S1), s.PaddingBottom(S5)).Children(func() {
 			ui.Text(title).Style(FSheetTitle)
 			if lead != "" {
 				ui.Text(lead).Style(SubtitleStyle)
 			}
 		})
 		if content != nil {
-			ui.Column().Style(s.Width(s.Fill)).Children(content)
+			ui.Column().Style(s.Width(s.Fill), s.Shrink(1), s.MinHeight(0)).Children(content)
 		}
 		if footer != nil {
 			ui.Row().Style(
 				s.Width(s.Fill),
+				s.Shrink(0),
 				s.PaddingTop(S5),
 				s.Align(s.Center),
 				s.Justify(s.End),
 				s.Gap(S2),
+				s.Wrap(true),
 			).Children(footer)
 		}
 	})

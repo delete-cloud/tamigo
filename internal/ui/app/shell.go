@@ -1266,13 +1266,13 @@ func renderMCPApprovalModal(app *state.AppState) {
 				return
 			}
 			reqSnapshot := *req
-			ui.Box().Style(s.Width(s.Fill), s.MaxWidth(520)).Children(func() {
+			ui.Box().Style(s.Width(s.Fill), s.MaxWidth(580), s.MaxHeight(s.Fill)).Children(func() {
 				theme.Sheet(
 					app.TPeek(i18n.KeyMCPApprovalRequired),
 					"",
 					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Shrink(1), s.MinHeight(0), s.Gap(theme.S3)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Shrink(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 								theme.SymbolTile(theme.IconShield, 28, true)
 								ui.Text(func() string {
 									return app.Tf(i18n.KeyMCPApprovalPrompt, reqSnapshot.Client, reqSnapshot.Tool)
@@ -1280,16 +1280,21 @@ func renderMCPApprovalModal(app *state.AppState) {
 								theme.Tag(reqSnapshot.Tool, theme.IconSparkles, theme.TagWarning)
 							})
 
-							ui.Text(reqSnapshot.Summary).Style(theme.SubtitleStyle)
+							ui.Text(reqSnapshot.Summary).Style(theme.SubtitleStyle, s.Shrink(0))
 
 							if len(reqSnapshot.HostNames) > 0 {
-								theme.KeyValueRow(func() string { return app.T(i18n.KeyMCPTargets) }, strings.Join(reqSnapshot.HostNames, ", "))
+								ui.Row().Style(s.Width(s.Fill), s.Shrink(0), s.Align(s.Start), s.Justify(s.SpaceBetween), s.Gap(theme.S3)).Children(func() {
+									ui.Text(func() string { return app.T(i18n.KeyMCPTargets) }).Style(theme.FHelp, s.Shrink(0))
+									ui.Text(strings.Join(reqSnapshot.HostNames, ", ")).Style(theme.FBodyStrong, s.Grow(1), s.MinWidth(0), s.TextAlign(s.End))
+								})
 							}
 
 							if strings.TrimSpace(reqSnapshot.Detail) != "" {
 								theme.Box(func() {
-									ui.Text(reqSnapshot.Detail).Style(theme.FCode)
-								})
+									ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(280), s.MinHeight(0)).Children(func() {
+										ui.Text(reqSnapshot.Detail).Style(theme.FCode, s.Width(s.Fill))
+									})
+								}, s.Shrink(1), s.MinHeight(0), s.Overflow(s.Clip))
 							}
 						})
 					},

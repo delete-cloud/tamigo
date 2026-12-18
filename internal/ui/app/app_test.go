@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -373,6 +374,94 @@ func TestShellMCPApprovalModalApproveAndDeny(t *testing.T) {
 
 	if untracked := tt.Untracked(); len(untracked) > 0 {
 		t.Fatalf("MCP modal untracked reads: %v", untracked)
+	}
+}
+
+func TestShellMCPApprovalModalLongCommandKeepsActionsVisible(t *testing.T) {
+	st := newTestAppState(t)
+	if err := st.SetLocale(i18n.LocaleEN); err != nil {
+		t.Fatalf("SetLocale(en): %v", err)
+	}
+	pages := stubPages()
+
+	const winW, winH float32 = 960, 620
+	tt := ui.NewTester(func() {
+		st.SetPostFn(ui.Current().Post)
+		app.Shell(st, pages)
+	}, winW, winH)
+	defer tt.Close()
+	tt.Frame()
+
+	var longCmd strings.Builder
+	longCmd.WriteString("python3 -c '\nimport json, os, re, collections\n")
+	for i := 1; i <= 80; i++ {
+		longCmd.WriteString("print(\"line ")
+		longCmd.WriteString(strings.Repeat("x", 40))
+		longCmd.WriteString("\")\n")
+	}
+	longCmd.WriteString("'\n")
+
+	req := domain.MCPApprovalRequest{
+		ID:        uuid.New(),
+		Client:    "antigravity-client",
+		Tool:      "run_command",
+		Summary:   "Run on 12 servers",
+		Detail:    longCmd.String(),
+		HostNames: []string{"kina-o6n", "a7a", "sg-edge-1", "sg-edge-2", "us-oci-arm-1", "us-oci-arm-2", "us-oci-arm-3", "chicago-1", "zhenjiang", "vm-23", "hk-core-1", "mumbai-oci-1"},
+		CreatedAt: time.Now().UTC(),
+	}
+	decCh := make(chan domain.MCPApprovalDecision, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		dec, err := st.MCPBackend().Approver.Approve(context.Background(), req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		decCh <- dec
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if slices.Contains(tt.Texts(), "MCP Approval Required") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	titleRect, ok := tt.Find("MCP Approval Required")
+	if !ok {
+		t.Fatal("MCP Approval Required title not found")
+	}
+	if titleRect.Y < 0 || titleRect.Y+titleRect.H > winH {
+		t.Fatalf("modal title clipped outside viewport [0, %.0f]: %+v", winH, titleRect)
+	}
+
+	for _, label := range []string{"Deny", "Always Allow", "Approve 1 Hour", "Approve Once"} {
+		rect, found := tt.Find(label)
+		if !found {
+			t.Fatalf("action button %q not found", label)
+		}
+		if rect.X < 0 || rect.X+rect.W > winW || rect.Y < 0 || rect.Y+rect.H > winH {
+			t.Fatalf("action button %q clipped outside %.0fx%.0f viewport: %+v", label, winW, winH, rect)
+		}
+	}
+
+	if err := tt.Click("Approve Once"); err != nil {
+		t.Fatalf("Click(Approve Once) failed on long command modal: %v", err)
+	}
+	tt.Frame()
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("Approve error: %v", err)
+	case dec := <-decCh:
+		if !dec.Approved || dec.Scope != domain.ApprovalOnce || dec.RequestID != req.ID {
+			t.Fatalf("unexpected decision: %+v", dec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Approve Once decision")
 	}
 }
 
