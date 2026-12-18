@@ -30,6 +30,13 @@ The `tamigo-mcp` binary (`./cmd/tamio-mcp`) bridges JSON-RPC over stdin/stdout t
 | `-socket <path>` | Override the Unix domain socket path (macOS / Linux). |
 | `-endpoint <path>` | Override the loopback bearer-token endpoint JSON file path (Windows). |
 | `-wait <duration>` | Wait up to the given duration (e.g. `5s`) for Tamigo's MCP server to become reachable. |
+| `-no-launch` | Disable macOS background auto-launch of `Tamigo.app` when the default socket is not yet reachable. |
+
+On macOS, when connecting to the default socket and Tamigo is not yet running, `tamigo-mcp` automatically launches `Tamigo.app` in the background (`open -g`) and waits up to 15 seconds for its MCP server to become ready.
+
+### Agent Skill
+
+An agent skill describing all 23 Tamigo MCP tools and workflow rules is included at [`skills/tamigo/SKILL.md`](../skills/tamigo/SKILL.md).
 
 ---
 

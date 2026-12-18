@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/tamio-mygo/internal/domain"
 	"github.com/delete-cloud/tamio-mygo/internal/mcp"
@@ -143,5 +145,143 @@ func TestRelayUnreachableEndpointReturnsClearError(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "Tamigo's MCP server is not running") {
 		t.Fatalf("expected actionable stderr message, got %q", stderr.String())
+	}
+}
+
+func TestRelayAutoLaunchesWhenDefaultSocketMissing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket relay test runs on unix platforms")
+	}
+	dir, err := os.MkdirTemp("", "tm-autolaunch-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "agent.sock")
+	srv := newRelayServer(t)
+	var (
+		trMu sync.Mutex
+		tr   *mcp.Transport
+	)
+	t.Cleanup(func() {
+		trMu.Lock()
+		defer trMu.Unlock()
+		if tr != nil {
+			_ = tr.Close()
+		}
+	})
+
+	var launchCalls int
+	origDefault := defaultSocketPathFn
+	origLaunch := launchAppFn
+	origWait := defaultAutoLaunchWait
+	defaultSocketPathFn = func() (string, error) { return sockPath, nil }
+	launchAppFn = func(_ context.Context) error {
+		launchCalls++
+		go func() {
+			started, err := mcp.StartTransport(srv, sockPath)
+			if err == nil {
+				trMu.Lock()
+				tr = started
+				trMu.Unlock()
+			}
+		}()
+		return nil
+	}
+	defaultAutoLaunchWait = 2 * time.Second
+	t.Cleanup(func() {
+		defaultSocketPathFn = origDefault
+		launchAppFn = origLaunch
+		defaultAutoLaunchWait = origWait
+	})
+
+	t.Setenv("TAMIGO_MCP_SOCKET", "")
+	t.Setenv("TAMIGO_SOCKET", "")
+	t.Setenv("TAMIO_MCP_SOCKET", "")
+	t.Setenv("TAMIO_SOCKET", "")
+	t.Setenv("TAMIGO_MCP_ENDPOINT", "")
+	t.Setenv("TAMIO_MCP_ENDPOINT", "")
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"autolaunch-test"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--socket", sockPath}, strings.NewReader(input), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("relay exited %d, stderr=%q", code, stderr.String())
+	}
+	if launchCalls != 1 {
+		t.Fatalf("launchCalls = %d, want 1", launchCalls)
+	}
+	if !strings.Contains(stdout.String(), "relay-test-box") {
+		t.Fatalf("expected relay-test-box in output, got:\n%s", stdout.String())
+	}
+}
+
+func TestRelaySkipsAutoLaunchForCustomSocketOrNoLaunchFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket relay test runs on unix platforms")
+	}
+	dir, err := os.MkdirTemp("", "tm-nolaunch-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	defaultSock := filepath.Join(dir, "default.sock")
+	customSock := filepath.Join(dir, "custom.sock")
+
+	var launchCalls int
+	origDefault := defaultSocketPathFn
+	origLaunch := launchAppFn
+	defaultSocketPathFn = func() (string, error) { return defaultSock, nil }
+	launchAppFn = func(_ context.Context) error {
+		launchCalls++
+		return nil
+	}
+	t.Cleanup(func() {
+		defaultSocketPathFn = origDefault
+		launchAppFn = origLaunch
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--socket", customSock}, strings.NewReader(""), &stdout, &stderr); code == 0 {
+		t.Fatal("expected failure for missing custom socket")
+	}
+	if launchCalls != 0 {
+		t.Fatalf("custom socket triggered launchCalls = %d, want 0", launchCalls)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--socket", defaultSock, "--no-launch"}, strings.NewReader(""), &stdout, &stderr); code == 0 {
+		t.Fatal("expected failure for missing default socket with --no-launch")
+	}
+	if launchCalls != 0 {
+		t.Fatalf("--no-launch triggered launchCalls = %d, want 0", launchCalls)
+	}
+}
+
+func TestTamigoSkillDocumentsAllMCPTools(t *testing.T) {
+	skillPath := filepath.Join("..", "..", "skills", "tamigo", "SKILL.md")
+	raw, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", skillPath, err)
+	}
+	content := string(raw)
+	for _, td := range mcp.ToolDefinitions() {
+		if !strings.Contains(content, "`"+td.Name+"`") {
+			t.Errorf("skills/tamigo/SKILL.md is missing MCP tool %q", td.Name)
+		}
+	}
+	if !strings.Contains(content, "name: tamigo") {
+		t.Error("skills/tamigo/SKILL.md missing frontmatter name: tamigo")
+	}
+	if !strings.Contains(content, "tamigo://hosts") {
+		t.Error("skills/tamigo/SKILL.md missing resource tamigo://hosts")
 	}
 }

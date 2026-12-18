@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"time"
 
@@ -95,6 +96,10 @@ func vibrancyForGlass(frosted bool) mygo.Vibrancy {
 }
 
 func buildRootView(st *state.AppState, syncSystemTheme bool, winRef **mygo.Window) func() {
+	return buildRootViewWithHooks(st, syncSystemTheme, winRef, rootViewHooks{})
+}
+
+func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **mygo.Window, hooks rootViewHooks) func() {
 	pages := buildPages()
 	return func() {
 		if uiCtx := ui.Current(); uiCtx != nil {
@@ -108,6 +113,18 @@ func buildRootView(st *state.AppState, syncSystemTheme bool, winRef **mygo.Windo
 				if winRef != nil && *winRef != nil {
 					(*winRef).SetVibrancy(vibrancyForGlass(prefs.FrostedGlass))
 				}
+			})
+		}
+		if hooks.onApprovalWake != nil {
+			ui.Watch(st.PendingApproval.Get, func(req, prev *domain.MCPApprovalRequest) {
+				if req != nil && (prev == nil || prev.ID != req.ID) {
+					hooks.onApprovalWake()
+				}
+			})
+		}
+		if hooks.onTraySync != nil {
+			ui.Effect(func() {
+				hooks.onTraySync(st.Locale.Get(), st.MCPRunning.Get())
 			})
 		}
 		app.Shell(st, pages)
@@ -161,6 +178,47 @@ func main() {
 
 		initialGlass := st.Preferences.Peek().FrostedGlass
 		var mainWin *mygo.Window
+		var tray *mygo.Tray
+
+		onShow := func() {
+			showMainWindow(mainWin)
+		}
+		onOpenSettings := func() {
+			st.Navigate(state.RouteSettings)
+			showMainWindow(mainWin)
+		}
+
+		tray = setupDesktopTray(st, onShow, onOpenSettings)
+		keepAlive := shouldKeepAliveOnClose(runtime.GOOS, tray != nil)
+
+		if keepAlive {
+			// Keep the process alive in the Dock / tray when the window is closed so
+			// MCP, port forwards, SSH sessions, and live monitoring continue running.
+			mygo.App.OnWindowAllClosed(func() {})
+			mygo.App.OnActivate(func(hasVisibleWindows bool) {
+				if !hasVisibleWindows {
+					onShow()
+				}
+			})
+		}
+		if tray != nil {
+			mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+				tray.Destroy()
+			})
+		}
+
+		hooks := rootViewHooks{}
+		if isDesktopOS(runtime.GOOS) {
+			hooks.onApprovalWake = func() {
+				wakeMainWindowForApproval(mainWin)
+			}
+			if tray != nil {
+				hooks.onTraySync = func(loc i18n.Locale, mcpRunning bool) {
+					tray.SetMenu(mygo.NewMenu(buildTrayMenuItems(loc, mcpRunning, onShow, onOpenSettings)))
+				}
+			}
+		}
+
 		mainWin = mygo.NewWindow(mygo.WindowOptions{
 			Title:                "Tamigo",
 			Width:                1280,
@@ -172,8 +230,13 @@ func main() {
 			Vibrancy:             vibrancyForGlass(initialGlass),
 			BackgroundColor:      "light-dark(#EEF0F5, #1B1C1F)",
 			StateKey:             "main",
-			Content:              ui.View(buildRootView(st, true, &mainWin)),
+			Content:              ui.View(buildRootViewWithHooks(st, true, &mainWin, hooks)),
 		})
+		if keepAlive {
+			mainWin.OnClose(func(e *mygo.CloseEvent) {
+				handleMainWindowClose(e.Quitting, keepAlive, e.PreventDefault, mainWin.Hide)
+			})
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

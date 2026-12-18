@@ -9,9 +9,18 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/delete-cloud/tamio-mygo/internal/mcp"
+)
+
+var (
+	defaultSocketPathFn   = mcp.DefaultEndpointPath
+	launchAppFn           = launchTamigoApp
+	defaultAutoLaunchWait = 15 * time.Second
 )
 
 func main() {
@@ -22,6 +31,7 @@ type config struct {
 	socketPath   string
 	endpointPath string
 	wait         time.Duration
+	noLaunch     bool
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -31,6 +41,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.socketPath, "socket", "", "Unix domain socket path for Tamigo's MCP server")
 	fs.StringVar(&cfg.endpointPath, "endpoint", "", "Loopback bearer-token endpoint JSON file path")
 	fs.DurationVar(&cfg.wait, "wait", 0, "Wait up to this duration for Tamigo's MCP server to become reachable")
+	fs.BoolVar(&cfg.noLaunch, "no-launch", false, "Do not attempt to auto-launch Tamigo in the background when unreachable")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -55,12 +66,49 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func shouldAutoLaunch(cfg config) bool {
+	if cfg.noLaunch || launchAppFn == nil {
+		return false
+	}
+	if firstNonEmpty(cfg.endpointPath, os.Getenv("TAMIGO_MCP_ENDPOINT"), os.Getenv("TAMIO_MCP_ENDPOINT")) != "" {
+		return false
+	}
+	defaultSock, err := defaultSocketPathFn()
+	if err != nil || strings.TrimSpace(defaultSock) == "" {
+		return false
+	}
+	explicitSock := firstNonEmpty(
+		cfg.socketPath,
+		os.Getenv("TAMIGO_MCP_SOCKET"),
+		os.Getenv("TAMIGO_SOCKET"),
+		os.Getenv("TAMIO_MCP_SOCKET"),
+		os.Getenv("TAMIO_SOCKET"),
+	)
+	if explicitSock == "" {
+		return true
+	}
+	return filepath.Clean(explicitSock) == filepath.Clean(defaultSock)
+}
+
 func dialWithRetry(ctx context.Context, cfg config) (net.Conn, error) {
 	conn, err := dialTarget(ctx, cfg)
-	if err == nil || cfg.wait <= 0 {
-		return conn, err
+	if err == nil {
+		return conn, nil
 	}
-	deadline := time.Now().Add(cfg.wait)
+
+	wait := cfg.wait
+	if shouldAutoLaunch(cfg) {
+		if launchErr := launchAppFn(ctx); launchErr == nil {
+			if wait < defaultAutoLaunchWait {
+				wait = defaultAutoLaunchWait
+			}
+		}
+	}
+	if wait <= 0 {
+		return nil, err
+	}
+
+	deadline := time.Now().Add(wait)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 

@@ -23,7 +23,7 @@ func dialTarget(ctx context.Context, cfg config) (net.Conn, error) {
 	)
 	if sock == "" {
 		var err error
-		sock, err = mcp.DefaultEndpointPath()
+		sock, err = defaultSocketPathFn()
 		if err != nil {
 			return nil, err
 		}
