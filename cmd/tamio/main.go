@@ -26,7 +26,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const defaultAppVersion = "0.1.7"
+const defaultAppVersion = "0.1.8"
 
 func resolveAppVersion() string {
 	v := strings.TrimSpace(mygo.App.Version())
