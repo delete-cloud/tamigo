@@ -3,7 +3,7 @@ module github.com/delete-cloud/tamio-mygo
 go 1.27.3
 
 require (
-	github.com/egoist/mygo v1.0.0-beta.13
+	github.com/egoist/mygo v1.0.0-beta.14
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.21.0
 	github.com/oklog/ulid/v2 v2.1.2
