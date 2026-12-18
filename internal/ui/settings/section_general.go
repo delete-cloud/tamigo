@@ -635,7 +635,7 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 				ui.Row().Style(rowCenterGapStyle).Children(func() {
 					ui.Text("Tamigo").Style(theme.FSheetTitle)
-					theme.Tag("v0.1.5", "", theme.TagAccent)
+					theme.Tag("v0.1.6", "", theme.TagAccent)
 				})
 				theme.HelpText(trLoc(loc,
 					"Cross-platform SSH & AI-Agent Fleet Workspace with Apache OpenDAL E2EE Backup.",
