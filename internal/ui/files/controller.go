@@ -1042,12 +1042,45 @@ func (c *Controller) TransferEntry(srcPane, dstPane *PaneState, entry sftp.FileE
 	return id, err
 }
 
+// HandleFileDrop processes local OS filesystem paths dropped onto pane from
+// Finder/Explorer. Dropping onto a connected remote pane uploads them (through
+// the collision prompt); dropping a single directory onto a local pane navigates
+// that pane directly to the dropped directory.
+func (c *Controller) HandleFileDrop(pane *PaneState, localPaths []string) error {
+	if pane == nil || len(localPaths) == 0 {
+		return nil
+	}
+	if pane.Kind.Peek() == PaneLocal {
+		if len(localPaths) == 1 {
+			p := strings.TrimSpace(localPaths[0])
+			if info, err := os.Stat(p); err == nil && info.IsDir() {
+				c.Navigate(pane, p)
+				return nil
+			}
+		}
+		return nil
+	}
+	if pane.MachineID.Peek() == uuid.Nil {
+		err := fmt.Errorf("files: select a destination server before dropping files")
+		if c.app != nil {
+			c.app.ShowToast("Select a server before dropping files", theme.ToneWarn)
+		}
+		return err
+	}
+	return c.UploadLocalPaths(pane, localPaths)
+}
+
 // UploadLocalPaths uploads one or more local filesystem paths (e.g. dropped from
 // Finder/Explorer) into dstPane when dstPane is connected to a remote server,
 // routing through the same collision prompt as TransferEntry.
 func (c *Controller) UploadLocalPaths(dstPane *PaneState, localPaths []string) error {
 	if c.app == nil || c.app.Transfers() == nil {
 		return fmt.Errorf("files: transfer queue unavailable")
+	}
+	if c.PendingConflict.Peek() != nil {
+		err := fmt.Errorf("files: resolve the current file conflict before starting another transfer")
+		c.app.ShowToast("Resolve the current file conflict first", theme.ToneWarn)
+		return err
 	}
 	if dstPane == nil || dstPane.Kind.Peek() != PaneRemote {
 		return fmt.Errorf("files: drop target must be a connected remote server pane")

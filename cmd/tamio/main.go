@@ -249,7 +249,7 @@ func main() {
 					if st.ActiveRoute.Peek() == state.RouteTerminal {
 						termCtrl := terminal.Shared(st)
 						if tab := termCtrl.ActiveTab(); tab != nil {
-							termCtrl.CloseTab(tab.ID)
+							termCtrl.RequestCloseTab(tab.ID)
 							return
 						}
 					}

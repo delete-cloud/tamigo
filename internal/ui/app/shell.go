@@ -250,6 +250,47 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 	})
 
 	uiCtx := ui.Current()
+	// When OpenInterfaceAutomatically is disabled, terminal/SFTP launches stay on
+	// the current page while opening the session in the background so it appears
+	// immediately in the sidebar Sessions list.
+	ui.WatchFunc(func() []state.TerminalRequest {
+		return app.TerminalRequests.Get()
+	}, func(reqs, _ []state.TerminalRequest) {
+		if len(reqs) == 0 || app.ActiveRoute.Peek() == state.RouteTerminal {
+			return
+		}
+		uiCtx.Post(func() {
+			if app.ActiveRoute.Peek() == state.RouteTerminal {
+				return
+			}
+			termCtrl := terminal.Shared(app)
+			termCtrl.BindUIContext(uiCtx)
+			for _, req := range app.ConsumeTerminalRequests() {
+				if req.Local {
+					termCtrl.OpenLocalTab()
+					continue
+				}
+				termCtrl.OpenOrFocusTab(req.MachineID, req.SnippetCode, req.ReuseExisting)
+			}
+		})
+	}, nil)
+	ui.WatchFunc(func() []state.SFTPRequest {
+		return app.SFTPRequests.Get()
+	}, func(reqs, _ []state.SFTPRequest) {
+		if len(reqs) == 0 || app.ActiveRoute.Peek() == state.RouteFiles {
+			return
+		}
+		uiCtx.Post(func() {
+			if app.ActiveRoute.Peek() == state.RouteFiles {
+				return
+			}
+			filesCtrl := files.Shared(app)
+			filesCtrl.BindUIContext(uiCtx)
+			for _, req := range app.ConsumeSFTPRequests() {
+				filesCtrl.SetPaneRemote(filesCtrl.Right, req.MachineID, req.InitialPath)
+			}
+		})
+	}, nil)
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompact(uiCtx.Size().Get().Width)
 	})

@@ -41,6 +41,13 @@ type FontSizeSetter interface {
 	SetFontSize(size float32)
 }
 
+// PreferencesApplier is optionally implemented by renderers that support live
+// updates to terminal appearance/behavior preferences (font size, color theme,
+// copy-on-select) when the user changes Settings.
+type PreferencesApplier interface {
+	ApplyPreferences(prefs domain.Preferences)
+}
+
 // RendererFactory creates a TerminalRenderer bound to conn.
 // Defaults to newPlatformRenderer; injectable in headless unit tests.
 type RendererFactory func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error)

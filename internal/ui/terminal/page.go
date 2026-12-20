@@ -210,12 +210,12 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			})
 		}, nil)
 
-		// Keep open terminal renderers in sync when TerminalFontSize changes in Settings.
-		ui.Watch(func() int {
-			return app.Preferences.Get().TerminalFontSize
-		}, func(next, _ int) {
-			ctrl.ApplyFontSize(next)
-		})
+		// Keep open terminal renderers in sync when terminal preferences change in Settings.
+		ui.WatchFunc(func() domain.Preferences {
+			return app.Preferences.Get()
+		}, func(next, _ domain.Preferences) {
+			ctrl.ApplyPreferences(next)
+		}, nil)
 	}
 
 	toolSig := ui.NewSignal(state.ToolTerminal)
@@ -248,10 +248,13 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 		return theme.IsCompact(uiCtx.Size().Get().Width)
 	}
 
-	return ui.Column().Style(pageRootStyle).Children(func() {
-		renderTerminalToolbar(app, ctrl, toolSig, isCompact)
-		renderQuickConnectPanel(app, ctrl, isCompact)
-		renderTerminalStage(app, ctrl, uiCtx, isCompact)
+	return ui.ZStack().Style(pageRootStyle).Children(func() {
+		ui.Column().Style(pageRootStyle).Children(func() {
+			renderTerminalToolbar(app, ctrl, toolSig, isCompact)
+			renderQuickConnectPanel(app, ctrl, isCompact)
+			renderTerminalStage(app, ctrl, uiCtx, isCompact)
+		})
+		renderCloseConfirmModal(app, ctrl)
 	})
 }
 
@@ -332,7 +335,7 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 							ctrl.ReconnectTab(active.ID)
 						})
 						m.Item(trPeek(app, i18n.KeyTerminalCloseSession)).Icon(theme.MenuIcon(theme.IconX)).Danger().OnClick(func() {
-							ctrl.CloseTab(active.ID)
+							ctrl.RequestCloseTab(active.ID)
 						})
 					}
 					if app != nil {
@@ -530,7 +533,7 @@ func renderQuickConnectPanel(app *state.AppState, ctrl *Controller, isCompact fu
 									}).Style(theme.FBody, s.FontWeight(s.Medium), s.SingleLine(true))
 								})
 								theme.IconButton(theme.IconX, "Close "+tab.HostLabel, theme.ButtonGhost, theme.ButtonSmall, func() {
-									ctrl.CloseTab(tab.ID)
+									ctrl.RequestCloseTab(tab.ID)
 								})
 							})
 						})
@@ -1220,4 +1223,64 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 					})
 				})
 			}, s.Height(s.Fill))
+}
+
+func renderCloseConfirmModal(app *state.AppState, ctrl *Controller) {
+	ui.Show(func() bool { return ctrl.PendingCloseTabID.Get() != "" }, func() {
+		ui.Box().Style(
+			s.Position(s.Absolute),
+			s.Top(0),
+			s.Left(0),
+			s.Right(0),
+			s.Bottom(0),
+			s.ZIndex(90),
+			s.Background(s.RGBA(0, 0, 0, 0.42)),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(theme.S6),
+		).Children(func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.MaxWidth(400),
+				s.Padding(theme.S6),
+				s.Gap(theme.S4),
+				s.Background(theme.CSurfaceSolid),
+				s.Radius(theme.RadiusCard),
+				s.BorderWidth(0.5),
+				s.BorderColor(theme.CHairlineSolid),
+			).Children(func() {
+				titleText := "Close Active Session?"
+				bodyText := "This terminal session is still connected. Closing it will terminate running foreground commands."
+				cancelText := "Cancel"
+				confirmText := "Close Session"
+				if app != nil && app.Locale.Peek() == i18n.LocaleZHCN {
+					titleText = "关闭活动会话？"
+					bodyText = "该终端会话仍处于连接状态，关闭将中断当前正在运行的命令。"
+					cancelText = "取消"
+					confirmText = "关闭会话"
+				}
+				ui.Text(titleText).Style(theme.FSheetTitle)
+				ui.Text(func() string {
+					if tab := ctrl.FindTab(ctrl.PendingCloseTabID.Get()); tab != nil {
+						name := tab.Title.Get()
+						if name == "" {
+							name = tab.HostLabel
+						}
+						if name != "" {
+							return name + " — " + bodyText
+						}
+					}
+					return bodyText
+				}).Style(theme.FHelp)
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.Button(cancelText, theme.ButtonSecondary, func() {
+						ctrl.CancelCloseTab()
+					})
+					theme.Button(confirmText, theme.ButtonDanger, func() {
+						ctrl.ConfirmCloseTab()
+					})
+				})
+			})
+		})
+	})
 }

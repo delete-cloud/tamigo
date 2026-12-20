@@ -573,6 +573,11 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 	})
 }
 
+type paneDragItem struct {
+	SourcePaneID string
+	Entry        sftp.FileEntry
+}
+
 func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, isCompact func() bool) {
 	paneTitle := "Left"
 	transferIcon := theme.IconArrowRight
@@ -581,7 +586,25 @@ func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, u
 		transferIcon = theme.IconArrowLeft
 	}
 
-	ui.Column().Style(paneColStyle).Children(func() {
+	paneCol := ui.Column().Style(paneColStyle).
+		OnFileDrop(func(paths []string) {
+			if err := ctrl.HandleFileDrop(pane, paths); err != nil {
+				pane.Error.Set(err.Error())
+			}
+		}).
+		OnDrop(func(item paneDragItem, _ ui.Point) {
+			if item.SourcePaneID == "" || item.SourcePaneID == pane.ID {
+				return
+			}
+			src := ctrl.Left
+			if item.SourcePaneID == "right" {
+				src = ctrl.Right
+			}
+			if _, err := ctrl.TransferEntry(src, pane, item.Entry); err != nil {
+				pane.Error.Set(err.Error())
+			}
+		})
+	paneCol.Children(func() {
 		// 1. Pane Header (44pt): SourceMenu + spinner + Filter field + Actions menu.
 		ui.Row().Style(paneHeaderStyle).Children(func() {
 			renderSourceMenu(ctrl, pane, paneTitle)
@@ -1106,7 +1129,7 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 							}
 							return s.Transparent
 						}),
-					).ContextMenu(func(m *ui.Menu) {
+					).Drag(paneDragItem{SourcePaneID: pane.ID, Entry: entry}).ContextMenu(func(m *ui.Menu) {
 						if entry.IsDir {
 							m.Item(trPeek(app, i18n.KeyCommonOpen)).Icon(theme.MenuIcon(theme.IconFolderOpen)).OnClick(func() {
 								ctrl.Navigate(pane, entry.Path)

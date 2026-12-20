@@ -165,11 +165,12 @@ type Controller struct {
 	dialPTY         DialPTYFunc
 	postFn          func(func())
 
-	Tabs          *ui.Signal[[]*Tab]
-	ActiveTabID   *ui.Signal[string]
-	SnippetDrawer *ui.Signal[bool]
-	SnippetQuery  *ui.Signal[string]
-	QuickConnect  *ui.Signal[bool]
+	Tabs              *ui.Signal[[]*Tab]
+	ActiveTabID       *ui.Signal[string]
+	PendingCloseTabID *ui.Signal[string]
+	SnippetDrawer     *ui.Signal[bool]
+	SnippetQuery      *ui.Signal[string]
+	QuickConnect      *ui.Signal[bool]
 
 	seq               atomic.Uint64
 	mu                sync.Mutex
@@ -180,13 +181,14 @@ type Controller struct {
 // NewController constructs a Terminal page controller bound to app.
 func NewController(app *state.AppState, opts ...Option) *Controller {
 	c := &Controller{
-		app:             app,
-		rendererFactory: newPlatformRenderer,
-		Tabs:            ui.NewSignalFunc([]*Tab{}, nil),
-		ActiveTabID:     ui.NewSignal(""),
-		SnippetDrawer:   ui.NewSignal(false),
-		SnippetQuery:    ui.NewSignal(""),
-		QuickConnect:    ui.NewSignal(false),
+		app:               app,
+		rendererFactory:   newPlatformRenderer,
+		Tabs:              ui.NewSignalFunc([]*Tab{}, nil),
+		ActiveTabID:       ui.NewSignal(""),
+		PendingCloseTabID: ui.NewSignal(""),
+		SnippetDrawer:     ui.NewSignal(false),
+		SnippetQuery:      ui.NewSignal(""),
+		QuickConnect:      ui.NewSignal(false),
 	}
 	c.dialPTY = c.defaultDialPTY
 	for _, opt := range opts {
@@ -572,10 +574,17 @@ func (c *Controller) ActiveTab() *Tab {
 	return c.FindTab(c.ActiveTabID.Peek())
 }
 
-// DuplicateActiveTab opens another terminal session on the active tab's server.
+// DuplicateActiveTab opens another terminal session on the active tab's server
+// (or another local shell tab when the active tab is local).
 func (c *Controller) DuplicateActiveTab() *Tab {
 	tab := c.ActiveTab()
-	if tab == nil || tab.MachineID == uuid.Nil {
+	if tab == nil {
+		return nil
+	}
+	if tab.IsLocal {
+		return c.OpenLocalTab()
+	}
+	if tab.MachineID == uuid.Nil {
 		return nil
 	}
 	return c.OpenTab(tab.MachineID, "")
@@ -614,8 +623,43 @@ func (c *Controller) TrustUnknownAndReconnect(tabID string) error {
 	return nil
 }
 
+// RequestCloseTab closes tabID immediately unless it is actively connected and
+// session close confirmation is enabled in Preferences, in which case it raises
+// PendingCloseTabID for the confirmation sheet.
+func (c *Controller) RequestCloseTab(tabID string) {
+	tab := c.FindTab(tabID)
+	if tab == nil {
+		return
+	}
+	needsConfirm := c.app != nil &&
+		!c.app.Preferences.Peek().DisableConfirmation &&
+		tab.Status.Peek() == StatusConnected
+	if needsConfirm {
+		c.PendingCloseTabID.Set(tabID)
+		return
+	}
+	c.CloseTab(tabID)
+}
+
+// ConfirmCloseTab closes the tab awaiting confirmation and clears the prompt.
+func (c *Controller) ConfirmCloseTab() {
+	id := c.PendingCloseTabID.Peek()
+	c.PendingCloseTabID.Set("")
+	if id != "" {
+		c.CloseTab(id)
+	}
+}
+
+// CancelCloseTab dismisses the session close confirmation prompt without closing.
+func (c *Controller) CancelCloseTab() {
+	c.PendingCloseTabID.Set("")
+}
+
 // CloseTab closes resources for tabID and removes it from the open session list.
 func (c *Controller) CloseTab(tabID string) {
+	if c.PendingCloseTabID.Peek() == tabID {
+		c.PendingCloseTabID.Set("")
+	}
 	tabs := c.Tabs.Peek()
 	idx := -1
 	var closing *Tab
@@ -728,6 +772,21 @@ func (c *Controller) ApplyFontSize(size int) {
 		tab.mu.Unlock()
 		if fs, ok := rend.(FontSizeSetter); ok {
 			fs.SetFontSize(float32(size))
+		}
+	}
+}
+
+// ApplyPreferences pushes live terminal preference changes (font size, color
+// theme, copy-on-select) to every open renderer.
+func (c *Controller) ApplyPreferences(prefs domain.Preferences) {
+	for _, tab := range c.Tabs.Peek() {
+		tab.mu.Lock()
+		rend := tab.renderer
+		tab.mu.Unlock()
+		if pa, ok := rend.(PreferencesApplier); ok {
+			pa.ApplyPreferences(prefs)
+		} else if fs, ok := rend.(FontSizeSetter); ok && prefs.TerminalFontSize >= 8 && prefs.TerminalFontSize <= 48 {
+			fs.SetFontSize(float32(prefs.TerminalFontSize))
 		}
 	}
 }

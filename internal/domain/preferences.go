@@ -229,6 +229,153 @@ const (
 	PrefKeyLocale                     = "sb.moe.tamio.locale"
 )
 
+// TerminalCursorStyle selects the terminal cursor shape stored in GhosttyConfig.
+type TerminalCursorStyle string
+
+const (
+	TerminalCursorBlock     TerminalCursorStyle = "block"
+	TerminalCursorBar       TerminalCursorStyle = "bar"
+	TerminalCursorUnderline TerminalCursorStyle = "underline"
+)
+
+// GhosttySettings holds the structured terminal appearance and behavior options
+// persisted inside Preferences.GhosttyConfig as Ghostty key = value lines so
+// they sync cleanly across devices without breaking custom Ghostty directives.
+type GhosttySettings struct {
+	Theme               string
+	CursorStyle         TerminalCursorStyle
+	AllowClipboardWrite bool
+	CopyOnSelect        bool
+	OptionAsAlt         bool
+}
+
+// DefaultGhosttySettings returns the secure defaults for terminal sessions.
+func DefaultGhosttySettings() GhosttySettings {
+	return GhosttySettings{
+		Theme:               "tamigo",
+		CursorStyle:         TerminalCursorBlock,
+		AllowClipboardWrite: false,
+		CopyOnSelect:        false,
+		OptionAsAlt:         false,
+	}
+}
+
+// ParseGhosttySettings extracts structured terminal settings from a Ghostty config blob.
+func ParseGhosttySettings(raw []byte) GhosttySettings {
+	gs := DefaultGhosttySettings()
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		val := strings.TrimSpace(trimmed[eq+1:])
+		switch key {
+		case "theme":
+			if val != "" {
+				gs.Theme = val
+			}
+		case "cursor-style":
+			switch strings.ToLower(val) {
+			case string(TerminalCursorBlock):
+				gs.CursorStyle = TerminalCursorBlock
+			case string(TerminalCursorBar):
+				gs.CursorStyle = TerminalCursorBar
+			case string(TerminalCursorUnderline):
+				gs.CursorStyle = TerminalCursorUnderline
+			}
+		case "clipboard-write":
+			gs.AllowClipboardWrite = strings.EqualFold(val, "allow")
+		case "copy-on-select":
+			low := strings.ToLower(val)
+			gs.CopyOnSelect = low == "clipboard" || low == "true"
+		case "macos-option-as-alt":
+			low := strings.ToLower(val)
+			gs.OptionAsAlt = low == "true" || low == "left" || low == "right"
+		}
+	}
+	return gs
+}
+
+// UpdateGhosttySettings parses raw, mutates the structured settings via fn, and
+// re-encodes them while preserving any unknown user Ghostty config lines and comments.
+func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
+	gs := ParseGhosttySettings(raw)
+	if fn != nil {
+		fn(&gs)
+	}
+	if strings.TrimSpace(gs.Theme) == "" {
+		gs.Theme = "tamigo"
+	}
+	switch gs.CursorStyle {
+	case TerminalCursorBlock, TerminalCursorBar, TerminalCursorUnderline:
+	default:
+		gs.CursorStyle = TerminalCursorBlock
+	}
+
+	clipWrite := "deny"
+	if gs.AllowClipboardWrite {
+		clipWrite = "allow"
+	}
+	copySel := "false"
+	if gs.CopyOnSelect {
+		copySel = "clipboard"
+	}
+	optAlt := "false"
+	if gs.OptionAsAlt {
+		optAlt = "true"
+	}
+
+	managedOrder := []string{
+		"theme",
+		"cursor-style",
+		"clipboard-write",
+		"copy-on-select",
+		"macos-option-as-alt",
+	}
+	managedValues := map[string]string{
+		"theme":               gs.Theme,
+		"cursor-style":        string(gs.CursorStyle),
+		"clipboard-write":     clipWrite,
+		"copy-on-select":      copySel,
+		"macos-option-as-alt": optAlt,
+	}
+	written := make(map[string]bool, len(managedValues))
+
+	var out []string
+	if len(raw) > 0 {
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				out = append(out, line)
+				continue
+			}
+			if eq := strings.IndexByte(trimmed, '='); eq > 0 {
+				key := strings.TrimSpace(trimmed[:eq])
+				if val, ok := managedValues[key]; ok {
+					if !written[key] {
+						out = append(out, fmt.Sprintf("%s = %s", key, val))
+						written[key] = true
+					}
+					continue
+				}
+			}
+			out = append(out, line)
+		}
+	}
+	for _, key := range managedOrder {
+		if !written[key] {
+			out = append(out, fmt.Sprintf("%s = %s", key, managedValues[key]))
+		}
+	}
+	return []byte(strings.Join(out, "\n") + "\n")
+}
+
 // PreferencesToSyncItems converts the syncable fields of Preferences into per-key
 // PreferenceItem entries keyed by canonical preference key. Device-local settings
 // (SyncKinds, MCPEnabled, BiometricLock, ActiveBackupProfileID) are excluded.

@@ -126,9 +126,49 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 	)
 
 	// Group 2: Terminal & Files
-	renderGroup(
-		trLoc(loc, "Terminal & Files", "终端与文件"),
-		nil,
+	termThemeSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).Theme)
+	ui.Watch(func() string {
+		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).Theme
+	}, func(want, _ string) {
+		if termThemeSig.Peek() != want {
+			termThemeSig.Set(want)
+		}
+	})
+	ui.Watch(termThemeSig.Get, func(sel, _ string) {
+		cur := domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).Theme
+		if sel != cur {
+			if err := app.UpdatePreferences(func(p *domain.Preferences) {
+				p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
+					gs.Theme = sel
+				})
+			}); err != nil {
+				app.ShowToast(err.Error(), theme.ToneDanger)
+			}
+		}
+	})
+
+	cursorSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).CursorStyle)
+	ui.Watch(func() domain.TerminalCursorStyle {
+		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).CursorStyle
+	}, func(want, _ domain.TerminalCursorStyle) {
+		if cursorSig.Peek() != want {
+			cursorSig.Set(want)
+		}
+	})
+	ui.Watch(cursorSig.Get, func(sel, _ domain.TerminalCursorStyle) {
+		cur := domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).CursorStyle
+		if sel != cur {
+			if err := app.UpdatePreferences(func(p *domain.Preferences) {
+				p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
+					gs.CursorStyle = sel
+				})
+			}); err != nil {
+				app.ShowToast(err.Error(), theme.ToneDanger)
+			}
+		}
+	})
+
+	terminalRows := []func(){
 		func() {
 			renderPrefStepperRow(app, loc,
 				"Terminal font size", "终端字号",
@@ -138,12 +178,106 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				func(p *domain.Preferences, v int) { p.TerminalFontSize = v })
 		},
 		func() {
+			theme.FormRow(
+				trLoc(loc, "Terminal theme", "终端配色主题"),
+				trLoc(loc, "Color scheme applied to Ghostty terminal views (updates open tabs immediately).", "Ghostty 终端使用的配色方案（立即应用到已打开标签页）。"),
+				func() {
+					theme.Picker(termThemeSig, []theme.Option[string]{
+						{Value: "tamigo", Label: trLoc(loc, "Tamigo Default", "Tamigo 默认")},
+						{Value: "auto", Label: trLoc(loc, "Auto (System)", "跟随窗口外观")},
+						{Value: "dark", Label: trLoc(loc, "Built-in Dark", "内置深色")},
+						{Value: "light", Label: trLoc(loc, "Built-in Light", "内置浅色")},
+						{Value: "Catppuccin Mocha", Label: "Catppuccin Mocha"},
+						{Value: "Catppuccin Latte", Label: "Catppuccin Latte"},
+						{Value: "Dracula", Label: "Dracula"},
+						{Value: "TokyoNight", Label: "TokyoNight"},
+						{Value: "TokyoNight Day", Label: "TokyoNight Day"},
+						{Value: "Nord", Label: "Nord"},
+						{Value: "Gruvbox Dark", Label: "Gruvbox Dark"},
+						{Value: "Rose Pine", Label: "Rose Pine"},
+						{Value: "One Half Dark", Label: "One Half Dark"},
+					})
+				},
+			)
+		},
+		func() {
+			theme.FormRow(
+				trLoc(loc, "Cursor style", "终端光标样式"),
+				trLoc(loc, "Cursor shape for new terminal sessions (Block, Bar, or Underline).", "新建终端会话的光标形状（方块、竖线或下划线）。"),
+				func() {
+					theme.Segmented(cursorSig, []theme.Option[domain.TerminalCursorStyle]{
+						{Value: domain.TerminalCursorBlock, Label: trLoc(loc, "Block", "方块")},
+						{Value: domain.TerminalCursorBar, Label: trLoc(loc, "Bar", "竖线")},
+						{Value: domain.TerminalCursorUnderline, Label: trLoc(loc, "Underline", "下划线")},
+					}, false)
+				},
+			)
+		},
+		func() {
+			renderPrefSwitchRow(app, loc,
+				"Copy on select", "选中即复制",
+				"Automatically copy selected terminal text to the clipboard.", "在终端内拖动选中文本时自动复制到剪贴板。",
+				func(p domain.Preferences) bool { return domain.ParseGhosttySettings(p.GhosttyConfig).CopyOnSelect },
+				func(p *domain.Preferences, v bool) {
+					p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
+						gs.CopyOnSelect = v
+					})
+				})
+		},
+		func() {
+			renderPrefSwitchRow(app, loc,
+				"Allow OSC 52 clipboard writes", "允许远程程序写入剪贴板 (OSC 52)",
+				"Let remote apps (vim, tmux) copy to clipboard via OSC 52. Clipboard reads remain denied.", "允许远端程序（如 vim、tmux）通过 OSC 52 写入剪贴板；静默读取始终拒绝。",
+				func(p domain.Preferences) bool {
+					return domain.ParseGhosttySettings(p.GhosttyConfig).AllowClipboardWrite
+				},
+				func(p *domain.Preferences, v bool) {
+					p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
+						gs.AllowClipboardWrite = v
+					})
+				})
+		},
+	}
+	if runtime.GOOS == "darwin" {
+		terminalRows = append(terminalRows, func() {
+			renderPrefSwitchRow(app, loc,
+				"Option key as Alt / Meta", "Option 键作为 Alt / Meta",
+				"Treat macOS Option key as Meta in new terminal sessions instead of accented input.", "在新建终端会话中将 macOS Option 键作为 Meta 键使用。",
+				func(p domain.Preferences) bool { return domain.ParseGhosttySettings(p.GhosttyConfig).OptionAsAlt },
+				func(p *domain.Preferences, v bool) {
+					p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
+						gs.OptionAsAlt = v
+					})
+				})
+		})
+	}
+	terminalRows = append(terminalRows,
+		func() {
+			renderPrefSwitchRow(app, loc,
+				"Show session automatically", "连接后自动打开会话界面",
+				"Switch to Terminal or Files automatically when opening a server session.", "从首页或服务器列表发起连接时自动切换到终端或文件界面。",
+				func(p domain.Preferences) bool { return p.OpenInterfaceAutomatically },
+				func(p *domain.Preferences, v bool) { p.OpenInterfaceAutomatically = v })
+		},
+		func() {
+			renderPrefSwitchRow(app, loc,
+				"Ask before closing active session", "关闭活动会话前确认",
+				"Confirm before closing a connected terminal tab to prevent losing running commands.", "关闭已连接的终端标签页前弹出确认提示，避免误中断任务。",
+				func(p domain.Preferences) bool { return !p.DisableConfirmation },
+				func(p *domain.Preferences, v bool) { p.DisableConfirmation = !v })
+		},
+		func() {
 			renderPrefSwitchRow(app, loc,
 				"Show hidden files", "SFTP 显示隐藏文件",
 				"Show files whose names start with a dot in SFTP panes.", "在 SFTP 文件浏览器中显示以点号开头的隐藏文件。",
 				func(p domain.Preferences) bool { return p.ShowHiddenFiles },
 				func(p *domain.Preferences, v bool) { p.ShowHiddenFiles = v })
 		},
+	)
+	renderGroup(
+		trLoc(loc, "Terminal & Files", "终端与文件"),
+		nil,
+		terminalRows...,
 	)
 
 	// Group 3: Monitor & Security

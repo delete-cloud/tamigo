@@ -1015,11 +1015,14 @@ func (s *AppState) enqueueTerminalRequest(machineID uuid.UUID, snippetCode strin
 	snap := append([]TerminalRequest(nil), s.pendingTermReqs...)
 	s.reqMu.Unlock()
 
+	autoOpen := reuseExisting || s.vault.Preferences().OpenInterfaceAutomatically
 	s.post(func() {
 		s.TerminalRequests.Set(snap)
-		id := machineID
-		s.ActiveSessionMachineID.Set(&id)
-		s.ActiveRoute.Set(RouteTerminal)
+		if autoOpen {
+			id := machineID
+			s.ActiveSessionMachineID.Set(&id)
+			s.ActiveRoute.Set(RouteTerminal)
+		}
 	})
 }
 
@@ -1066,11 +1069,14 @@ func (s *AppState) enqueueSFTPRequest(machineID uuid.UUID, initialPath string, r
 	snap := append([]SFTPRequest(nil), s.pendingSFTPReqs...)
 	s.reqMu.Unlock()
 
+	autoOpen := reuseExisting || s.vault.Preferences().OpenInterfaceAutomatically
 	s.post(func() {
 		s.SFTPRequests.Set(snap)
-		id := machineID
-		s.ActiveSessionMachineID.Set(&id)
-		s.ActiveRoute.Set(RouteFiles)
+		if autoOpen {
+			id := machineID
+			s.ActiveSessionMachineID.Set(&id)
+			s.ActiveRoute.Set(RouteFiles)
+		}
 	})
 }
 

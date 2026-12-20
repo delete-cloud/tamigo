@@ -4,8 +4,10 @@ package terminal
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
+	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	pluginterm "github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
@@ -46,30 +48,71 @@ func tamigoTerminalTheme() *pluginterm.Theme {
 	}
 }
 
-// newPlatformRenderer constructs a Ghostty GPU terminal view attached to conn
-// (or a native local shell PTY when cb.Local is true), wired with OSC 7
-// working-directory tracking and strict OSC 52 clipboard-read denial.
-func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
-	if conn == nil && !cb.Local {
-		return nil, fmt.Errorf("terminal: PTY connection must not be nil")
+func resolveTerminalThemes(themeName string) (light, dark *pluginterm.Theme) {
+	switch strings.ToLower(strings.TrimSpace(themeName)) {
+	case "", "tamigo":
+		t := tamigoTerminalTheme()
+		return t, t
+	case "auto", "system":
+		// Returning nil, nil instructs MyGo's Ghostty view to follow the window's
+		// light/dark appearance automatically via LightTheme / DarkTheme.
+		return nil, nil
+	case "dark":
+		t := pluginterm.DarkTheme()
+		return t, t
+	case "light":
+		t := pluginterm.LightTheme()
+		return t, t
+	default:
+		if th, err := pluginterm.GhosttyTheme(strings.TrimSpace(themeName)); err == nil && th != nil {
+			return th, th
+		}
+		t := tamigoTerminalTheme()
+		return t, t
 	}
+}
 
+func resolveCursorStyle(style domain.TerminalCursorStyle) pluginterm.CursorStyle {
+	switch style {
+	case domain.TerminalCursorBar:
+		return pluginterm.CursorBar
+	case domain.TerminalCursorUnderline:
+		return pluginterm.CursorUnderline
+	default:
+		return pluginterm.CursorBlock
+	}
+}
+
+func resolveCopyOnSelect(enabled bool) pluginterm.CopyOnSelect {
+	if enabled {
+		return pluginterm.CopyOnSelectClipboard
+	}
+	return pluginterm.CopyOnSelectNone
+}
+
+func buildDesktopTerminalOptions(conn PTYConn, cb RendererCallbacks) pluginterm.Options {
 	fontSize := float32(cb.Prefs.TerminalFontSize)
 	if fontSize <= 0 {
 		fontSize = 13
 	}
+	gs := domain.ParseGhosttySettings(cb.Prefs.GhosttyConfig)
+	lightTheme, darkTheme := resolveTerminalThemes(gs.Theme)
 
-	termTheme := tamigoTerminalTheme()
-	opts := pluginterm.Options{
+	return pluginterm.Options{
 		Conn:             conn,
 		ShellIntegration: cb.Local,
 		Font: pluginterm.Font{
 			Size: fontSize,
 		},
-		Theme:     termTheme,
-		DarkTheme: termTheme,
-		// OSC 52 clipboard guard: strictly deny silent reads; writes follow user preference.
-		ClipboardRead: pluginterm.ClipboardDeny,
+		Theme:        lightTheme,
+		DarkTheme:    darkTheme,
+		Cursor:       resolveCursorStyle(gs.CursorStyle),
+		OptionAsAlt:  gs.OptionAsAlt,
+		CopyOnSelect: resolveCopyOnSelect(gs.CopyOnSelect),
+		// OSC 52 clipboard guard: strictly deny silent reads; deny writes by default
+		// unless explicitly enabled by the user in Terminal settings.
+		NoClipboardWrite: !gs.AllowClipboardWrite,
+		ClipboardRead:    pluginterm.ClipboardDeny,
 		OnDirChange: func(dir string) {
 			if cb.OnDirChange != nil {
 				cb.OnDirChange(dir)
@@ -86,7 +129,18 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 			}
 		},
 	}
+}
 
+// newPlatformRenderer constructs a Ghostty GPU terminal view attached to conn
+// (or a native local shell PTY when cb.Local is true), wired with OSC 7
+// working-directory tracking, Ghostty theme/cursor preferences, and strict
+// OSC 52 clipboard guards.
+func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
+	if conn == nil && !cb.Local {
+		return nil, fmt.Errorf("terminal: PTY connection must not be nil")
+	}
+
+	opts := buildDesktopTerminalOptions(conn, cb)
 	term, err := pluginterm.New(opts)
 	if err != nil {
 		return nil, fmt.Errorf("terminal: init Ghostty view: %w", err)
@@ -121,6 +175,19 @@ func (r *desktopGhosttyRenderer) SetFontSize(size float32) {
 		return
 	}
 	r.term.SetFont(pluginterm.Font{Size: size})
+}
+
+func (r *desktopGhosttyRenderer) ApplyPreferences(prefs domain.Preferences) {
+	if r.term == nil {
+		return
+	}
+	if prefs.TerminalFontSize >= 8 && prefs.TerminalFontSize <= 48 {
+		r.term.SetFont(pluginterm.Font{Size: float32(prefs.TerminalFontSize)})
+	}
+	gs := domain.ParseGhosttySettings(prefs.GhosttyConfig)
+	lightTheme, darkTheme := resolveTerminalThemes(gs.Theme)
+	r.term.SetTheme(lightTheme, darkTheme)
+	r.term.SetCopyOnSelect(resolveCopyOnSelect(gs.CopyOnSelect))
 }
 
 func (r *desktopGhosttyRenderer) Close() error {
