@@ -19,8 +19,17 @@ func TestMCPSetupHelpersAndSkillInstall(t *testing.T) {
 		t.Fatalf("unexpected Claude Code unix command: %s", claudeUnix)
 	}
 
+	// Shell injection prevention: $(), backticks, and single quotes must be neutralized with POSIX single quotes.
+	injected := MCPClaudeCodeCommand("/tmp/$(touch /tmp/pwned)/it's-tamigo-mcp", "/tmp/`id`/sock", "darwin")
+	if !strings.Contains(injected, `'/tmp/$(touch /tmp/pwned)/it'\''s-tamigo-mcp'`) {
+		t.Fatalf("POSIX single-quote escaping failed on command path: %s", injected)
+	}
+	if !strings.Contains(injected, `'TAMIGO_MCP_SOCKET=/tmp/`+"`id`"+`/sock'`) {
+		t.Fatalf("POSIX single-quote escaping failed on endpoint: %s", injected)
+	}
+
 	claudeWin := MCPClaudeCodeCommand(`C:\Program Files\Tamigo\tamigo-mcp.exe`, `\\.\pipe\tamigo`, "windows")
-	if !strings.Contains(claudeWin, "TAMIGO_MCP_ENDPOINT=") || !strings.Contains(claudeWin, `"C:\\Program Files\\Tamigo\\tamigo-mcp.exe"`) {
+	if !strings.Contains(claudeWin, "TAMIGO_MCP_ENDPOINT=") || !strings.Contains(claudeWin, `"C:\Program Files\Tamigo\tamigo-mcp.exe"`) {
 		t.Fatalf("unexpected Claude Code windows command: %s", claudeWin)
 	}
 
@@ -64,6 +73,8 @@ func TestCompareSemverAndCheckLatestRelease(t *testing.T) {
 		{"0.1.7", "0.1.8", -1},
 		{"1.0.0", "1.0.0-beta.14", 1},
 		{"1.0.0-beta.14", "1.0.0", -1},
+		{"1.0.0-beta.10", "1.0.0-beta.2", 1},
+		{"1.0.0-beta.2", "1.0.0-beta.10", -1},
 	}
 	for _, tc := range cases {
 		if got := CompareSemver(tc.a, tc.b); got != tc.want {
@@ -86,9 +97,9 @@ func TestCompareSemverAndCheckLatestRelease(t *testing.T) {
 		t.Fatalf("unexpected update result: %+v", res)
 	}
 
-	// Up-to-date + unsafe javascript: URL stripped.
+	// Up-to-date + untrusted host URL stripped even over https.
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"tag_name":"v0.1.8","html_url":"javascript:alert(1)"}`))
+		_, _ = w.Write([]byte(`{"tag_name":"v0.1.8","html_url":"https://evil.example/delete-cloud/tamio-mygo/releases/tag/v0.1.8"}`))
 	}))
 	defer srv2.Close()
 
@@ -97,7 +108,7 @@ func TestCompareSemverAndCheckLatestRelease(t *testing.T) {
 		t.Fatalf("CheckLatestRelease(#2): %v", err)
 	}
 	if res2.UpdateAvailable || res2.ReleaseURL != "" {
-		t.Fatalf("expected up-to-date and stripped unsafe URL, got %+v", res2)
+		t.Fatalf("expected up-to-date and stripped untrusted host URL, got %+v", res2)
 	}
 
 	// HTTP error returns non-nil error.

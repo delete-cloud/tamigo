@@ -488,6 +488,11 @@ func (s *AppState) scheduleAutoSyncIfEnabled() {
 
 // --- Machines CRUD & Operations ---
 
+// AppVersion returns the running Tamigo application version string.
+func (s *AppState) AppVersion() string {
+	return s.serverVer
+}
+
 // SaveMachine validates and persists a Machine, refreshing Machines signal.
 func (s *AppState) SaveMachine(m domain.Machine) error {
 	if m.ID == uuid.Nil {
@@ -500,6 +505,60 @@ func (s *AppState) SaveMachine(m domain.Machine) error {
 	s.post(func() { s.Machines.Set(machines) })
 	s.scheduleAutoSyncIfEnabled()
 	return nil
+}
+
+// DuplicateMachine clones srcID into a new server entry. When the source server
+// uses a server-private identity, the private identity is also cloned under a
+// fresh UUID so editing or deleting either server never corrupts the other.
+func (s *AppState) DuplicateMachine(srcID uuid.UUID) (domain.Machine, error) {
+	src, err := s.vault.Machine(srcID)
+	if err != nil {
+		return domain.Machine{}, err
+	}
+	dup := src
+	dup.ID = uuid.New()
+	if strings.TrimSpace(dup.Name) != "" {
+		dup.Name = strings.TrimSpace(dup.Name) + " Copy"
+	} else {
+		dup.Name = strings.TrimSpace(dup.RemoteAddress) + " Copy"
+	}
+	dup.LastBanner = ""
+	dup.LastConnection = time.Time{}
+	if src.Attachment != nil {
+		dup.Attachment = maps.Clone(src.Attachment)
+	}
+	if src.AssociatedIdentity != nil {
+		cp := strings.TrimSpace(*src.AssociatedIdentity)
+		if cp != "" {
+			if identID, parseErr := uuid.Parse(cp); parseErr == nil {
+				if ident, idErr := s.vault.Identity(identID); idErr == nil && ident.IsPrivate() {
+					clonedIdent := ident
+					clonedIdent.ID = uuid.New()
+					if ident.Attachment != nil {
+						clonedIdent.Attachment = maps.Clone(ident.Attachment)
+					}
+					if err := s.vault.UpsertIdentity(clonedIdent); err != nil {
+						return domain.Machine{}, fmt.Errorf("state: clone private identity: %w", err)
+					}
+					cp = clonedIdent.ID.String()
+				}
+			}
+			dup.AssociatedIdentity = &cp
+		} else {
+			dup.AssociatedIdentity = nil
+		}
+	}
+	if err := s.vault.UpsertMachine(dup); err != nil {
+		return domain.Machine{}, err
+	}
+	machines := s.vault.Machines()
+	identities := s.RedactedIdentities()
+	s.post(func() {
+		s.Machines.Set(machines)
+		s.Identities.Set(identities)
+	})
+	s.scheduleAutoSyncIfEnabled()
+	return dup, nil
 }
 
 // OnMachineDeleted registers a callback invoked after a Machine is deleted so
@@ -525,15 +584,18 @@ func (s *AppState) OnMachineDeleted(fn func(uuid.UUID)) (off func()) {
 
 // DeleteMachine removes a Machine by ID and tears down all associated state:
 // stops active port forwards targeting it, cleans up orphaned private password
-// identities, clears cached metrics/selection/monitor routes, and notifies
-// registered session controllers (Terminal, Files).
+// identities, purges queued launch requests, clears cached metrics/selection/
+// monitor routes, and notifies registered session controllers (Terminal, Files).
 func (s *AppState) DeleteMachine(id uuid.UUID) error {
 	existingMachine, hadMachine := s.MachineByID(id)
 
 	// Stop any running port forwards targeting this machine before deletion.
+	var cleanupErrs []error
 	for _, pf := range s.vault.PortForwards() {
 		if pf.UsingMachine != nil && *pf.UsingMachine == id {
-			_ = s.StopPortForward(pf.ID)
+			if err := s.StopPortForward(pf.ID); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("stop port forward %s: %w", pf.ID, err))
+			}
 		}
 	}
 
@@ -553,11 +615,34 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 					}
 				}
 				if !stillUsed {
-					_ = s.vault.DeleteIdentity(identID)
+					if err := s.vault.DeleteIdentity(identID); err != nil && !errors.Is(err, store.ErrNotFound) {
+						cleanupErrs = append(cleanupErrs, fmt.Errorf("delete private identity %s: %w", identID, err))
+					}
 				}
 			}
 		}
 	}
+
+	// Purge any queued terminal or SFTP launch requests referencing the deleted server.
+	s.reqMu.Lock()
+	filteredTerm := s.pendingTermReqs[:0]
+	for _, req := range s.pendingTermReqs {
+		if req.Local || req.MachineID != id {
+			filteredTerm = append(filteredTerm, req)
+		}
+	}
+	termSnap := append([]TerminalRequest(nil), filteredTerm...)
+	s.pendingTermReqs = termSnap
+
+	filteredSFTP := s.pendingSFTPReqs[:0]
+	for _, req := range s.pendingSFTPReqs {
+		if req.MachineID != id {
+			filteredSFTP = append(filteredSFTP, req)
+		}
+	}
+	sftpSnap := append([]SFTPRequest(nil), filteredSFTP...)
+	s.pendingSFTPReqs = sftpSnap
+	s.reqMu.Unlock()
 
 	s.collectorsMu.Lock()
 	delete(s.collectors, id)
@@ -568,6 +653,8 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 	machines := s.vault.Machines()
 	identities := s.RedactedIdentities()
 	s.post(func() {
+		s.TerminalRequests.Set(termSnap)
+		s.SFTPRequests.Set(sftpSnap)
 		s.Machines.Set(machines)
 		s.Identities.Set(identities)
 		s.MetricsByMachine.Set(metricsSnap)
@@ -605,7 +692,7 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 	}
 
 	s.scheduleAutoSyncIfEnabled()
-	return nil
+	return errors.Join(cleanupErrs...)
 }
 
 // ImportMachines saves a batch of parsed SSH config machines, returning the count imported.
@@ -758,6 +845,16 @@ func (s *AppState) refreshMetricsWithDial(
 		return nil, err
 	}
 	infoPtr := &info
+
+	// Guard against committing stale telemetry if the server was deleted while
+	// this collection was in flight.
+	if _, stillExists := s.MachineByID(machineID); !stillExists {
+		s.collectorsMu.Lock()
+		delete(s.collectors, machineID)
+		delete(s.metricsCache, machineID)
+		s.collectorsMu.Unlock()
+		return nil, store.ErrNotFound
+	}
 
 	s.collectorsMu.Lock()
 	s.metricsCache[machineID] = infoPtr
@@ -1133,16 +1230,17 @@ func (s *AppState) ForgetKnownHostForMachine(m domain.Machine) (bool, error) {
 	if addr == "" {
 		return false, nil
 	}
-	port := strings.TrimSpace(m.RemotePort)
-	if port == "" {
-		port = "22"
+	portNum, err := m.Port()
+	if err != nil {
+		portNum = domain.DefaultSSHPort
 	}
-	canonical := fmt.Sprintf("[%s]:%s", addr, port)
-	plain := fmt.Sprintf("%s:%s", addr, port)
+	canonical := domain.KnownHostName(addr, portNum)
+	bracketed := fmt.Sprintf("[%s]:%d", addr, portNum)
+	plain := fmt.Sprintf("%s:%d", addr, portNum)
 	removed := false
 	for _, kh := range s.vault.KnownHosts() {
 		name := strings.TrimSpace(kh.Name)
-		if strings.EqualFold(name, canonical) || strings.EqualFold(name, plain) || (port == "22" && strings.EqualFold(name, addr)) {
+		if strings.EqualFold(name, canonical) || strings.EqualFold(name, bracketed) || strings.EqualFold(name, plain) || (portNum == domain.DefaultSSHPort && strings.EqualFold(name, addr)) {
 			if err := s.vault.DeleteKnownHost(kh.ID); err != nil {
 				return removed, err
 			}

@@ -79,11 +79,8 @@ func CheckLatestRelease(ctx context.Context, client *http.Client, apiURL, curren
 	cur := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
 
 	relURL := strings.TrimSpace(payload.HTMLURL)
-	if relURL != "" {
-		u, uErr := url.Parse(relURL)
-		if uErr != nil || u.Scheme != "https" {
-			relURL = ""
-		}
+	if !isAllowedReleaseURL(relURL) {
+		relURL = ""
 	}
 
 	return UpdateCheckResult{
@@ -115,8 +112,56 @@ func CompareSemver(a, b string) int {
 	case aPre != "" && bPre == "":
 		return -1
 	default:
-		return strings.Compare(aPre, bPre)
+		return comparePrerelease(aPre, bPre)
 	}
+}
+
+func isAllowedReleaseURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	if !strings.EqualFold(u.Hostname(), "github.com") {
+		return false
+	}
+	return strings.HasPrefix(u.Path, "/delete-cloud/tamio-mygo/releases/")
+}
+
+// comparePrerelease implements SemVer 2.0.0 §11.4 dot-separated prerelease ordering.
+func comparePrerelease(a, b string) int {
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	limit := min(len(aParts), len(bParts))
+	for i := 0; i < limit; i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		aNum, aErr := strconv.Atoi(aParts[i])
+		bNum, bErr := strconv.Atoi(bParts[i])
+		switch {
+		case aErr == nil && bErr == nil:
+			if aNum < bNum {
+				return -1
+			}
+			return 1
+		case aErr == nil && bErr != nil:
+			return -1 // numeric identifiers always have lower precedence than non-numeric
+		case aErr != nil && bErr == nil:
+			return 1
+		default:
+			return strings.Compare(aParts[i], bParts[i])
+		}
+	}
+	if len(aParts) < len(bParts) {
+		return -1
+	}
+	if len(aParts) > len(bParts) {
+		return 1
+	}
+	return 0
 }
 
 func splitSemver(raw string) ([3]int, string) {

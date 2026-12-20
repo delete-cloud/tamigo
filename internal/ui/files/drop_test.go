@@ -96,4 +96,33 @@ func TestHandleFileDropNavigatesLocalAndUploadsWithCollisionPrompt(t *testing.T)
 	if len(ctrl.QueueJobs.Peek()) != 1 {
 		t.Fatalf("expected 1 queued job (fresh.txt) after skipping existing.txt, got %d", len(ctrl.QueueJobs.Peek()))
 	}
+
+	// 4. Multi-file colliding batch with applyAll=true resolves remaining items without re-prompting,
+	//    and DisconnectMachine clears any active PendingConflict referencing the deleted server.
+	ctrl.Right.Entries.Set([]sftp.FileEntry{
+		{Name: "existing.txt", Path: "/remote/existing.txt", Size: 10},
+		{Name: "fresh.txt", Path: "/remote/fresh.txt", Size: 10},
+	})
+	if err := ctrl.HandleFileDrop(ctrl.Right, []string{f1, f2}); err != nil {
+		t.Fatalf("HandleFileDrop(2 colliding): %v", err)
+	}
+	if ctrl.PendingConflict.Peek() == nil || ctrl.PendingConflict.Peek().Remaining != 1 {
+		t.Fatal("expected PendingConflict with Remaining=1 for 2 colliding files")
+	}
+	ctrl.ResolveConflict(sftp.CollisionReplace, true)
+	if ctrl.PendingConflict.Peek() != nil {
+		t.Fatal("applyAll=true must resolve remaining colliding files without re-prompting")
+	}
+
+	// Trigger conflict again, then disconnect deleted machine -> PendingConflict must clear.
+	if err := ctrl.HandleFileDrop(ctrl.Right, []string{f1}); err != nil {
+		t.Fatalf("HandleFileDrop(for delete): %v", err)
+	}
+	if ctrl.PendingConflict.Peek() == nil {
+		t.Fatal("expected PendingConflict before delete")
+	}
+	ctrl.DisconnectMachine(m1.ID)
+	if ctrl.PendingConflict.Peek() != nil {
+		t.Fatal("DisconnectMachine must clear PendingConflict referencing the deleted server")
+	}
 }

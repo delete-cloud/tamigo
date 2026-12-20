@@ -222,11 +222,11 @@ func TestBuildDesktopAppMenu(t *testing.T) {
 	}
 	fileItems := items[1].Submenu
 	viewItems := items[3].Submenu
-	if fileItems[0].Accelerator != "CmdOrCtrl+T" || fileItems[1].Accelerator != "CmdOrCtrl+N" {
-		t.Fatalf("unexpected File accelerators: %q, %q", fileItems[0].Accelerator, fileItems[1].Accelerator)
+	if fileItems[0].Accelerator != "Cmd+T" || fileItems[1].Accelerator != "Cmd+N" || fileItems[5].Accelerator != "Cmd+W" {
+		t.Fatalf("unexpected macOS File accelerators: %q, %q, %q", fileItems[0].Accelerator, fileItems[1].Accelerator, fileItems[5].Accelerator)
 	}
-	if viewItems[0].Accelerator != "Ctrl+Cmd+S" {
-		t.Fatalf("macOS Toggle Sidebar accelerator = %q, want Ctrl+Cmd+S", viewItems[0].Accelerator)
+	if viewItems[0].Accelerator != "Ctrl+Cmd+S" || viewItems[2].Accelerator != "Cmd+1" {
+		t.Fatalf("unexpected macOS View accelerators: %q, %q", viewItems[0].Accelerator, viewItems[2].Accelerator)
 	}
 
 	fileItems[0].Click(fileItems[0], nil)
@@ -248,8 +248,12 @@ func TestBuildDesktopAppMenu(t *testing.T) {
 	if len(linuxItems) != 4 || linuxItems[0].Label != "File" {
 		t.Fatalf("linux top-level menu items = %d (first=%q), want 4 starting with File", len(linuxItems), linuxItems[0].Label)
 	}
-	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" {
-		t.Fatalf("linux Toggle Sidebar accelerator = %q, want Ctrl+Shift+S", linuxItems[2].Submenu[0].Accelerator)
+	linuxFile := linuxItems[0].Submenu
+	if linuxFile[0].Accelerator != "Ctrl+Shift+T" || linuxFile[1].Accelerator != "Ctrl+Shift+N" || linuxFile[5].Accelerator != "Ctrl+Shift+W" {
+		t.Fatalf("linux/windows must use Ctrl+Shift to avoid stealing terminal Ctrl+W/T/N, got %q, %q, %q", linuxFile[0].Accelerator, linuxFile[1].Accelerator, linuxFile[5].Accelerator)
+	}
+	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" || linuxItems[2].Submenu[2].Accelerator != "Alt+1" {
+		t.Fatalf("unexpected linux View accelerators: %q, %q", linuxItems[2].Submenu[0].Accelerator, linuxItems[2].Submenu[2].Accelerator)
 	}
 }
 

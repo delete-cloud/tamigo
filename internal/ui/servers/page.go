@@ -30,6 +30,7 @@ type controller struct {
 	selectedGroup *ui.Signal[string]
 	selectedID    *ui.Signal[uuid.UUID]
 	selectedIDs   *ui.Signal[map[uuid.UUID]bool]
+	confirmBatchDelete *ui.Signal[bool]
 	redaction     *ui.Signal[domain.RedactedLevel]
 
 	// ~/.ssh/config import sheet signals.
@@ -44,9 +45,10 @@ func newController(app *state.AppState) *controller {
 		app:              app,
 		query:            ui.NewSignal(""),
 		selectedGroup:    ui.NewSignal(groupAll),
-		selectedID:       ui.NewSignal(uuid.Nil),
-		selectedIDs:      ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
-		redaction:        ui.NewSignal(domain.RedactedNone),
+		selectedID:         ui.NewSignal(uuid.Nil),
+		selectedIDs:        ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
+		confirmBatchDelete: ui.NewSignal(false),
+		redaction:          ui.NewSignal(domain.RedactedNone),
 		importOpen:       ui.NewSignal(false),
 		importText:       ui.NewSignal(""),
 		importErr:        ui.NewSignal(""),
@@ -71,6 +73,7 @@ func (c *controller) toggleMultiSelect(id uuid.UUID) {
 }
 
 func (c *controller) clearMultiSelect() {
+	c.confirmBatchDelete.Set(false)
 	if len(c.selectedIDs.Peek()) > 0 {
 		c.selectedIDs.Set(map[uuid.UUID]bool{})
 	}
@@ -110,27 +113,23 @@ func (c *controller) selectedMachines(list []domain.Machine) []domain.Machine {
 	return out
 }
 
-func (c *controller) duplicateMachine(src domain.Machine) {
-	dup := src
-	dup.ID = uuid.New()
-	if strings.TrimSpace(dup.Name) != "" {
-		dup.Name = strings.TrimSpace(dup.Name) + " Copy"
-	} else {
-		dup.Name = strings.TrimSpace(dup.RemoteAddress) + " Copy"
+func (c *controller) selectedMachinesReactive(list []domain.Machine) []domain.Machine {
+	cur := c.selectedIDs.Get()
+	if len(cur) == 0 {
+		return nil
 	}
-	dup.LastBanner = ""
-	dup.LastConnection = time.Time{}
-	if src.AssociatedIdentity != nil {
-		cp := *src.AssociatedIdentity
-		dup.AssociatedIdentity = &cp
-	}
-	if src.Attachment != nil {
-		dup.Attachment = make(map[string]string, len(src.Attachment))
-		for k, v := range src.Attachment {
-			dup.Attachment[k] = v
+	out := make([]domain.Machine, 0, len(cur))
+	for _, m := range list {
+		if cur[m.ID] {
+			out = append(out, m)
 		}
 	}
-	if err := c.app.SaveMachine(dup); err != nil {
+	return out
+}
+
+func (c *controller) duplicateMachine(src domain.Machine) {
+	dup, err := c.app.DuplicateMachine(src.ID)
+	if err != nil {
 		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
 		return
 	}
@@ -242,6 +241,35 @@ func Page(app *state.AppState) ui.Element {
 			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		})
 		return out
+	}, nil)
+
+	// Prune multi-select entries whenever the visible filtered list changes
+	// (search filter change, group switch, or server deletion) so selection
+	// count and batch actions always match what is on screen.
+	ui.WatchFunc(filteredMemo.Get, func(visible, _ []domain.Machine) {
+		cur := ctrl.selectedIDs.Peek()
+		if len(cur) == 0 {
+			return
+		}
+		valid := make(map[uuid.UUID]bool, len(visible))
+		for _, m := range visible {
+			valid[m.ID] = true
+		}
+		changed := false
+		next := make(map[uuid.UUID]bool, len(cur))
+		for id := range cur {
+			if valid[id] {
+				next[id] = true
+			} else {
+				changed = true
+			}
+		}
+		if changed {
+			ctrl.selectedIDs.Set(next)
+			if len(next) == 0 {
+				ctrl.confirmBatchDelete.Set(false)
+			}
+		}
 	}, nil)
 
 	winSize := ui.Current().Size()
@@ -453,60 +481,92 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 	showLastUsed := ui.NewMemo(func() bool { return detailWidth() >= 1120 })
 
 	theme.CardChrome(func() {
-		// Batch action bar shown whenever one or more servers are multi-selected.
-		ui.Show(func() bool { return len(c.selectedIDs.Get()) > 0 }, func() {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.PaddingX(theme.S3),
-				s.PaddingY(theme.S2),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Gap(theme.S2),
-				s.Wrap(true),
-				s.Background(theme.CAccentFill),
-				s.Radius(theme.RadiusLG),
-			).Children(func() {
-				ui.Text(func() string {
-					return fmt.Sprintf("%d selected", len(c.selectedIDs.Get()))
-				}).Style(theme.FBodyStrong, s.TextColor(theme.CAccent))
-				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-					theme.ButtonWith("Open Terminals", theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, func() {
-						selected := c.selectedMachines(filteredMemo.Peek())
-						for _, m := range selected {
-							c.app.OpenTerminalForMachine(m.ID)
-						}
-						c.clearMultiSelect()
-					})
-					theme.ButtonWith("Copy Addresses", theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-						selected := c.selectedMachines(filteredMemo.Peek())
-						addrs := make([]string, 0, len(selected))
-						for _, m := range selected {
-							if a := strings.TrimSpace(m.RemoteAddress); a != "" {
-								addrs = append(addrs, a)
+		// Batch action bar shown whenever one or more visible servers are multi-selected.
+		ui.Show(func() bool { return len(c.selectedMachinesReactive(filteredMemo.Get())) > 0 }, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.PaddingX(theme.S3),
+					s.PaddingY(theme.S2),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(theme.S2),
+					s.Wrap(true),
+					s.Background(theme.CAccentFill),
+					s.Radius(theme.RadiusLG),
+				).Children(func() {
+					ui.Text(func() string {
+						return fmt.Sprintf("%d selected", len(c.selectedMachinesReactive(filteredMemo.Get())))
+					}).Style(theme.FBodyStrong, s.TextColor(theme.CAccent))
+					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+						theme.ButtonWith("Open Terminals", theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, func() {
+							selected := c.selectedMachines(filteredMemo.Peek())
+							for _, m := range selected {
+								c.app.OpenTerminalForMachine(m.ID)
 							}
-						}
-						if len(addrs) > 0 {
-							ui.Current().WriteClipboard(strings.Join(addrs, "\n"))
-							c.app.ShowToast(fmt.Sprintf("Copied %d addresses", len(addrs)), theme.ToneOK)
-						}
-					})
-					theme.ButtonWith("Delete Selected", theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, func() {
-						selected := c.selectedMachines(filteredMemo.Peek())
-						deleted := 0
-						for _, m := range selected {
-							if err := c.app.DeleteMachine(m.ID); err != nil {
-								c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-								break
+							c.clearMultiSelect()
+						})
+						theme.ButtonWith("Copy Addresses", theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
+							selected := c.selectedMachines(filteredMemo.Peek())
+							addrs := make([]string, 0, len(selected))
+							for _, m := range selected {
+								if a := strings.TrimSpace(m.RemoteAddress); a != "" {
+									addrs = append(addrs, a)
+								}
 							}
-							deleted++
-						}
-						c.clearMultiSelect()
-						if deleted > 0 {
-							c.app.ShowToast(fmt.Sprintf("Deleted %d servers", deleted), theme.ToneOK)
-						}
+							if len(addrs) > 0 {
+								ui.Current().WriteClipboard(strings.Join(addrs, "\n"))
+								c.app.ShowToast(fmt.Sprintf("Copied %d addresses", len(addrs)), theme.ToneOK)
+							}
+						})
+						theme.ButtonWith("Delete Selected", theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, func() {
+							if len(c.selectedMachines(filteredMemo.Peek())) > 0 {
+								c.confirmBatchDelete.Set(true)
+							}
+						})
+						theme.SmallButton("Clear", theme.ButtonGhost, func() {
+							c.clearMultiSelect()
+						})
 					})
-					theme.SmallButton("Clear", theme.ButtonGhost, func() {
-						c.clearMultiSelect()
+				})
+
+				// Explicit confirmation strip before batch-deleting servers & their private credentials.
+				ui.Show(c.confirmBatchDelete.Get, func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.PaddingX(theme.S3),
+						s.PaddingY(theme.S2),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(theme.S2),
+						s.Wrap(true),
+						s.Background(theme.CDangerFill),
+						s.Radius(theme.RadiusLG),
+					).Children(func() {
+						ui.Text(func() string {
+							n := len(c.selectedMachinesReactive(filteredMemo.Get()))
+							return fmt.Sprintf("Delete %d selected servers and their saved private credentials? This cannot be undone.", n)
+						}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
+						ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+							theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
+								c.confirmBatchDelete.Set(false)
+							})
+							theme.SmallButton("Confirm Delete", theme.ButtonDanger, func() {
+								selected := c.selectedMachines(filteredMemo.Peek())
+								deleted := 0
+								for _, m := range selected {
+									if err := c.app.DeleteMachine(m.ID); err != nil {
+										c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
+										break
+									}
+									deleted++
+								}
+								c.clearMultiSelect()
+								if deleted > 0 {
+									c.app.ShowToast(fmt.Sprintf("Deleted %d servers", deleted), theme.ToneOK)
+								}
+							})
+						})
 					})
 				})
 			})

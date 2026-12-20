@@ -299,20 +299,22 @@ func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reu
 	label := machineID.String()
 	initialDir := ""
 	if c.app != nil {
-		if m, ok := c.app.MachineByID(machineID); ok {
-			if m.Name != "" {
-				label = m.Name
-			} else {
-				label = m.RemoteAddress
-			}
-			initialDir = m.FileTransferLoginPath()
-			if snippetCode == "" {
-				if sid, hasStartup := m.StartupSnippet(); hasStartup {
-					for _, sn := range c.app.Snippets.Peek() {
-						if sn.ID == sid {
-							snippetCode = sn.Code
-							break
-						}
+		m, ok := c.app.MachineByID(machineID)
+		if !ok {
+			return nil
+		}
+		if m.Name != "" {
+			label = m.Name
+		} else {
+			label = m.RemoteAddress
+		}
+		initialDir = m.FileTransferLoginPath()
+		if snippetCode == "" {
+			if sid, hasStartup := m.StartupSnippet(); hasStartup {
+				for _, sn := range c.app.Snippets.Peek() {
+					if sn.ID == sid {
+						snippetCode = sn.Code
+						break
 					}
 				}
 			}
@@ -553,10 +555,16 @@ func (c *Controller) connectTab(tab *Tab) {
 // SelectTab switches the active terminal tab and updates AppState's active session server.
 func (c *Controller) SelectTab(tabID string) {
 	c.ActiveTabID.Set(tabID)
-	if tab := c.FindTab(tabID); tab != nil && c.app != nil && tab.MachineID != uuid.Nil {
+	if c.app == nil {
+		return
+	}
+	tab := c.FindTab(tabID)
+	if tab != nil && !tab.IsLocal && tab.MachineID != uuid.Nil {
 		mid := tab.MachineID
 		c.app.SetActiveSessionMachine(&mid)
+		return
 	}
+	c.app.SetActiveSessionMachine(nil)
 }
 
 // FindTab returns the tab matching tabID, if open.
@@ -688,6 +696,9 @@ func (c *Controller) CloseTab(tabID string) {
 	if c.ActiveTabID.Peek() == tabID {
 		if len(next) == 0 {
 			c.ActiveTabID.Set("")
+			if c.app != nil {
+				c.app.SetActiveSessionMachine(nil)
+			}
 		} else if idx < len(next) {
 			c.SelectTab(next[idx].ID)
 		} else {

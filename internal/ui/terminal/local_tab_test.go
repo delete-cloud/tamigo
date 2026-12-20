@@ -98,6 +98,21 @@ func TestOpenLocalTabSkipsSSHDialAndSurvivesMachineDelete(t *testing.T) {
 	if remaining[0].ID != localTab.ID || !remaining[0].IsLocal {
 		t.Fatalf("wrong surviving tab: id=%s isLocal=%v", remaining[0].ID, remaining[0].IsLocal)
 	}
+
+	// Selecting the local tab must clear ActiveSessionMachineID so Files/Monitor never target a stale server.
+	ctrl.SelectTab(localTab.ID)
+	tt.Frame()
+	if active := app.ActiveSessionMachineID.Peek(); active != nil {
+		t.Fatalf("ActiveSessionMachineID after selecting local tab = %v, want nil", *active)
+	}
+
+	// Attempting to open a tab for the deleted machine ID must return nil and not create an orphan tab.
+	if orphan := ctrl.OpenOrFocusTab(m1.ID, "", false); orphan != nil {
+		t.Fatalf("OpenOrFocusTab on deleted machine returned %+v, want nil", orphan)
+	}
+	if len(ctrl.Tabs.Peek()) != 1 {
+		t.Fatalf("expected 1 tab after rejected deleted-machine open, got %d", len(ctrl.Tabs.Peek()))
+	}
 }
 
 func TestOpenLocalTabClosedMidInitDoesNotPanic(t *testing.T) {

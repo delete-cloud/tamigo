@@ -363,19 +363,30 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 }
 
 func renderConflictSheet(app *state.AppState, ctrl *Controller) {
-	ui.Show(func() bool { return ctrl.PendingConflict.Get() != nil }, func() {
-		conflict := ctrl.PendingConflict.Peek()
+	ui.DynamicOn(ctrl.PendingConflict.Get, func(conflict *TransferConflict) {
 		if conflict == nil {
 			return
 		}
+		applyAllSig := ui.NewSignal(false)
 		loc := currentLocale(app)
 		title := "File Already Exists"
 		lead := fmt.Sprintf("%q already exists in %s. Choose how to handle this item.", conflict.FileName, conflict.Destination)
 		cancelLabel := "Cancel"
+		applyAllLabel := fmt.Sprintf("Apply to all %d remaining items", conflict.Remaining)
 		if loc == i18n.LocaleZHCN {
 			title = "目标文件已存在"
 			lead = fmt.Sprintf("“%s”已存在于 %s，请选择处理方式。", conflict.FileName, conflict.Destination)
 			cancelLabel = "取消"
+			applyAllLabel = fmt.Sprintf("应用到剩余全部 %d 项", conflict.Remaining)
+		}
+		var body func()
+		if conflict.Remaining > 0 {
+			body = func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					ui.Switch(applyAllSig, "").Label("Apply to remaining")
+					ui.Text(applyAllLabel).Style(theme.FBody)
+				})
+			}
 		}
 		ui.Box().Style(
 			s.Position(s.Absolute),
@@ -390,19 +401,19 @@ func renderConflictSheet(app *state.AppState, ctrl *Controller) {
 				theme.Sheet(
 					title,
 					lead,
-					nil,
+					body,
 					func() {
 						theme.Button(cancelLabel, theme.ButtonGhost, func() {
 							ctrl.CancelConflict()
 						})
 						theme.Button(trLoc(app, loc, i18n.KeyFilesSkip), theme.ButtonSecondary, func() {
-							ctrl.ResolveConflict(sftp.CollisionSkip, false)
+							ctrl.ResolveConflict(sftp.CollisionSkip, applyAllSig.Peek())
 						})
 						theme.Button(trLoc(app, loc, i18n.KeyFilesKeepBoth), theme.ButtonSecondary, func() {
-							ctrl.ResolveConflict(sftp.CollisionKeepBoth, false)
+							ctrl.ResolveConflict(sftp.CollisionKeepBoth, applyAllSig.Peek())
 						})
 						theme.Button(trLoc(app, loc, i18n.KeyFilesReplace), theme.ButtonDanger, func() {
-							ctrl.ResolveConflict(sftp.CollisionReplace, false)
+							ctrl.ResolveConflict(sftp.CollisionReplace, applyAllSig.Peek())
 						})
 					},
 				)

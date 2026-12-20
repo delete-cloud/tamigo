@@ -196,3 +196,62 @@ func TestFilesDisconnectMachineOnDelete(t *testing.T) {
 		t.Fatal("expected remote Editor closed when its machine is deleted")
 	}
 }
+
+func TestConflictModalApplyToRemainingSwitchUI(t *testing.T) {
+	v, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	st, err := state.NewAppState(state.Options{Vault: v, Catalog: i18n.Default()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	_ = st.SetLocale(i18n.LocaleEN)
+
+	m := domain.Machine{ID: uuid.New(), Name: "prod-batch", RemoteAddress: "10.0.0.5", RemotePort: "22"}
+	if err := st.SaveMachine(m); err != nil {
+		t.Fatalf("SaveMachine: %v", err)
+	}
+
+	dropDir := t.TempDir()
+	f1 := filepath.Join(dropDir, "a.txt")
+	f2 := filepath.Join(dropDir, "b.txt")
+	_ = os.WriteFile(f1, []byte("1"), 0o644)
+	_ = os.WriteFile(f2, []byte("2"), 0o644)
+
+	ctrl := files.NewController(st, files.WithLocalRoot(dropDir))
+	ctrl.Right.Kind.Set(files.PaneRemote)
+	ctrl.Right.MachineID.Set(m.ID)
+	ctrl.Right.CurrentPath.Set("/remote")
+	ctrl.Right.Entries.Set([]sftp.FileEntry{
+		{Name: "a.txt", Path: "/remote/a.txt", Size: 1},
+		{Name: "b.txt", Path: "/remote/b.txt", Size: 1},
+	})
+
+	tt := ui.NewTester(func() {
+		files.PageWithController(st, ctrl)
+	}, 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	if err := ctrl.HandleFileDrop(ctrl.Right, []string{f1, f2}); err != nil {
+		t.Fatalf("HandleFileDrop: %v", err)
+	}
+	tt.Frame()
+
+	if !slices.Contains(tt.Texts(), "Apply to all 1 remaining items") {
+		t.Fatalf("expected 'Apply to all 1 remaining items' in conflict modal, got %v", tt.Texts())
+	}
+	if err := tt.Click("Apply to remaining"); err != nil {
+		t.Fatalf("Click(Apply to remaining): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Skip"); err != nil {
+		t.Fatalf("Click(Skip): %v", err)
+	}
+	tt.Frame()
+	if ctrl.PendingConflict.Peek() != nil {
+		t.Fatal("expected Apply to remaining + Skip to clear both conflicts without re-prompting")
+	}
+}

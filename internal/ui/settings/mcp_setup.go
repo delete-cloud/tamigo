@@ -56,14 +56,23 @@ func mcpEnvVarName(goos string) string {
 	return "TAMIGO_MCP_SOCKET"
 }
 
-func quoteShellArg(arg string) string {
+func quoteShellArg(arg, goos string) string {
 	if arg == "" {
-		return `""`
+		if goos == "windows" {
+			return `""`
+		}
+		return "''"
 	}
-	if !strings.ContainsAny(arg, " \t\n'\"\\$`!;|&()<>") {
+	if !strings.ContainsAny(arg, " \t\n\r'\"\\$`!;|&()<>?*[]{}~#") {
 		return arg
 	}
-	return strconv.Quote(arg)
+	if goos == "windows" {
+		// Windows cmd/PowerShell double-quote escaping.
+		escaped := strings.ReplaceAll(arg, `"`, `\"`)
+		return `"` + escaped + `"`
+	}
+	// POSIX single-quote escaping neutralizes $(), backticks, $VAR, !, and globs.
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 }
 
 // MCPClaudeCodeCommand builds a copy-ready `claude mcp add` CLI command.
@@ -74,9 +83,9 @@ func MCPClaudeCodeCommand(command, endpoint, goos string) string {
 	}
 	parts := []string{"claude", "mcp", "add", "--transport", "stdio"}
 	if ep := strings.TrimSpace(endpoint); ep != "" {
-		parts = append(parts, "-e", quoteShellArg(mcpEnvVarName(goos)+"="+ep))
+		parts = append(parts, "-e", quoteShellArg(mcpEnvVarName(goos)+"="+ep, goos))
 	}
-	parts = append(parts, "tamigo", "--", quoteShellArg(cmd))
+	parts = append(parts, "tamigo", "--", quoteShellArg(cmd, goos))
 	return strings.Join(parts, " ")
 }
 

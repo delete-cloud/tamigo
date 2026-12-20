@@ -383,10 +383,22 @@ func (c *Controller) BindUIContext(ctx *ui.Context) {
 
 func (c *Controller) post(fn func()) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	p := c.postFn
 	c.mu.Unlock()
 	if p != nil {
-		p(fn)
+		p(func() {
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return
+			}
+			fn()
+		})
 		return
 	}
 	fn()
@@ -415,7 +427,7 @@ func (c *Controller) CloseAll() {
 	c.Right.closeRemote()
 }
 
-// DisconnectMachine resets any remote pane or editor currently bound to machineID.
+// DisconnectMachine resets any remote pane, editor, or pending conflict bound to machineID.
 func (c *Controller) DisconnectMachine(machineID uuid.UUID) {
 	if machineID == uuid.Nil {
 		return
@@ -435,7 +447,25 @@ func (c *Controller) DisconnectMachine(machineID uuid.UUID) {
 		if c.Editor.Open.Peek() && c.Editor.MachineID.Peek() == machineID {
 			c.CloseEditor()
 		}
+		if cur := c.PendingConflict.Peek(); cur != nil && transferConflictUsesMachine(cur, machineID) {
+			c.PendingConflict.Set(nil)
+		}
 	})
+}
+
+func transferConflictUsesMachine(c *TransferConflict, id uuid.UUID) bool {
+	if c == nil || id == uuid.Nil {
+		return false
+	}
+	if (c.req.From != nil && c.req.From.ID == id) || (c.req.To != nil && c.req.To.ID == id) {
+		return true
+	}
+	for _, rem := range c.remaining {
+		if (rem.req.From != nil && rem.req.From.ID == id) || (rem.req.To != nil && rem.req.To.ID == id) {
+			return true
+		}
+	}
+	return false
 }
 
 // ActivePane returns whichever pane was most recently interacted with (default Right).
@@ -482,8 +512,12 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 	if machineID == uuid.Nil {
 		return
 	}
-	if initialPath == "" && c.app != nil {
-		if m, ok := c.app.MachineByID(machineID); ok {
+	if c.app != nil {
+		m, ok := c.app.MachineByID(machineID)
+		if !ok {
+			return
+		}
+		if initialPath == "" {
 			initialPath = strings.TrimSpace(m.FileTransferLoginPath())
 		}
 	}

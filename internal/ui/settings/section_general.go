@@ -228,7 +228,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 		func() {
 			renderPrefSwitchRow(app, loc,
 				"Allow OSC 52 clipboard writes", "允许远程程序写入剪贴板 (OSC 52)",
-				"Let remote apps (vim, tmux) copy to clipboard via OSC 52. Clipboard reads remain denied.", "允许远端程序（如 vim、tmux）通过 OSC 52 写入剪贴板；静默读取始终拒绝。",
+				"Applies to new terminal sessions. Let remote apps (vim, tmux) copy to clipboard via OSC 52; clipboard reads remain denied.", "对新建终端会话生效。允许远端程序（如 vim、tmux）通过 OSC 52 写入剪贴板；静默读取始终拒绝。",
 				func(p domain.Preferences) bool {
 					return domain.ParseGhosttySettings(p.GhosttyConfig).AllowClipboardWrite
 				},
@@ -795,6 +795,11 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 }
 
 func renderAboutSection(app *state.AppState, loc i18n.Locale) {
+	appVer := CurrentAppVersion
+	if app != nil && strings.TrimSpace(app.AppVersion()) != "" {
+		appVer = strings.TrimPrefix(strings.TrimSpace(app.AppVersion()), "v")
+	}
+
 	// Hero Tamigo identity card (64×64 squircle icon, Tamigo 18pt bold, version mono).
 	theme.Card(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S4)).Children(func() {
@@ -813,7 +818,7 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 				ui.Row().Style(rowCenterGapStyle).Children(func() {
 					ui.Text("Tamigo").Style(theme.FSheetTitle)
-					theme.Tag("v"+CurrentAppVersion, "", theme.TagAccent)
+					theme.Tag("v"+appVer, "", theme.TagAccent)
 				})
 				theme.HelpText(trLoc(loc,
 					"Cross-platform SSH & AI-Agent Fleet Workspace with Apache OpenDAL E2EE Backup.",
@@ -863,6 +868,9 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 								return
 							}
 							uiCtx := ui.Current()
+							if uiCtx == nil {
+								return
+							}
 							updateChecking.Set(true)
 							updateStatus.Set("")
 							updateAvailable.Set(false)
@@ -870,8 +878,8 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 							go func() {
 								ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 								defer cancel()
-								res, err := CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, CurrentAppVersion)
-								apply := func() {
+								res, err := CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, appVer)
+								uiCtx.Post(func() {
 									updateChecking.Set(false)
 									if err != nil {
 										updateStatus.Set(trNow(app, "Check failed: ", "检查失败：") + err.Error())
@@ -884,10 +892,7 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 									} else {
 										updateStatus.Set(trNow(app, "Up to date (v", "已是最新版本 (v") + res.CurrentVersion + ")")
 									}
-								}
-								if uiCtx != nil {
-									uiCtx.Post(apply)
-								}
+								})
 							}()
 						})
 						checkBtn.Disabled(updateChecking.Get)

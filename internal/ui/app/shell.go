@@ -491,7 +491,12 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 							ui.Show(func() bool { return len(owners.Get()) > 1 || len(termCtrl.Tabs.Get()) > 1 }, func() {
 								theme.IconButton(theme.IconX, app.TPeek(i18n.KeyShellCloseAllSessions), theme.ButtonGhost, theme.ButtonSmall, func() {
 									for _, tab := range termCtrl.Tabs.Peek() {
-										termCtrl.CloseTab(tab.ID)
+										termCtrl.RequestCloseTab(tab.ID)
+										if termCtrl.PendingCloseTabID.Peek() == tab.ID {
+											termCtrl.SelectTab(tab.ID)
+											app.Navigate(state.RouteTerminal)
+											return
+										}
 									}
 									for _, mid := range app.OpenMonitorIDs.Peek() {
 										app.CloseMonitorForMachine(mid)
@@ -665,9 +670,21 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 		}
 	}
 
+	requestCloseTab := func(tab *terminal.Tab) bool {
+		termCtrl.RequestCloseTab(tab.ID)
+		if termCtrl.PendingCloseTabID.Peek() == tab.ID {
+			termCtrl.SelectTab(tab.ID)
+			app.Navigate(state.RouteTerminal)
+			return false
+		}
+		return true
+	}
+
 	closeOwner := func() {
 		for _, tab := range owner.terminals {
-			termCtrl.CloseTab(tab.ID)
+			if !requestCloseTab(tab) {
+				return
+			}
 		}
 		if owner.hasMon {
 			app.CloseMonitorForMachine(owner.machineID)
@@ -786,7 +803,7 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 				})
 				m.Separator()
 				m.Item(app.TPeek(i18n.KeyShellCloseTerminal)).Danger().OnClick(func() {
-					termCtrl.CloseTab(tab.ID)
+					requestCloseTab(tab)
 				})
 			}).Children(func() {
 				theme.DynamicStatusDot(func() theme.Tone {
@@ -824,7 +841,7 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 					s.Background(s.Transparent),
 					s.Hover(s.Background(theme.CFill11)),
 				).OnClick(func() {
-					termCtrl.CloseTab(tab.ID)
+					requestCloseTab(tab)
 				}).Children(func() {
 					theme.Icon(theme.IconX, 10, s.Palette.TextMuted)
 				})

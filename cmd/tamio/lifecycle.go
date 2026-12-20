@@ -221,15 +221,23 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 }
 
 func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
+	// On macOS, Cmd+<key> never collides with terminal Ctrl+<key> (Ctrl+W/T/N).
+	// On Linux/Windows, app menu shortcuts fire in capture phase before the focused
+	// Ghostty terminal, so use Ctrl+Shift+<key> and Alt+1..7 to preserve readline
+	// shortcuts inside terminal sessions.
+	mod := "Ctrl+Shift"
+	navMod := "Alt"
 	sidebarAccel := "Ctrl+Shift+S"
 	if goos == "darwin" {
+		mod = "Cmd"
+		navMod = "Cmd"
 		sidebarAccel = "Ctrl+Cmd+S"
 	}
 
-	navItem := func(label, accel string, route state.Route) *mygo.MenuItem {
+	navItem := func(label, digit string, route state.Route) *mygo.MenuItem {
 		return &mygo.MenuItem{
 			Label:       label,
-			Accelerator: accel,
+			Accelerator: navMod + "+" + digit,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if cb.onNavigate != nil {
 					cb.onNavigate(route)
@@ -243,7 +251,7 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 		Submenu: []*mygo.MenuItem{
 			{
 				Label:       "New Local Terminal",
-				Accelerator: "CmdOrCtrl+T",
+				Accelerator: mod + "+T",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					if cb.onNewLocalTerminal != nil {
 						cb.onNewLocalTerminal()
@@ -252,7 +260,7 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 			},
 			{
 				Label:       "New Server…",
-				Accelerator: "CmdOrCtrl+N",
+				Accelerator: mod + "+N",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					if cb.onNewServer != nil {
 						cb.onNewServer()
@@ -262,7 +270,7 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 			mygo.Separator(),
 			{
 				Label:       "Settings…",
-				Accelerator: "CmdOrCtrl+,",
+				Accelerator: mod + "+,",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					if cb.onOpenSettings != nil {
 						cb.onOpenSettings()
@@ -272,7 +280,7 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 			mygo.Separator(),
 			{
 				Label:       "Close",
-				Accelerator: "CmdOrCtrl+W",
+				Accelerator: mod + "+W",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					if cb.onCloseTabOrWindow != nil {
 						cb.onCloseTabOrWindow()
@@ -295,13 +303,13 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 				},
 			},
 			mygo.Separator(),
-			navItem("Home", "CmdOrCtrl+1", state.RouteHome),
-			navItem("Servers", "CmdOrCtrl+2", state.RouteServers),
-			navItem("Identities", "CmdOrCtrl+3", state.RouteIdentities),
-			navItem("Snippets", "CmdOrCtrl+4", state.RouteSnippets),
-			navItem("Port Forwards", "CmdOrCtrl+5", state.RoutePortForward),
-			navItem("Terminal", "CmdOrCtrl+6", state.RouteTerminal),
-			navItem("Files", "CmdOrCtrl+7", state.RouteFiles),
+			navItem("Home", "1", state.RouteHome),
+			navItem("Servers", "2", state.RouteServers),
+			navItem("Identities", "3", state.RouteIdentities),
+			navItem("Snippets", "4", state.RouteSnippets),
+			navItem("Port Forwards", "5", state.RoutePortForward),
+			navItem("Terminal", "6", state.RouteTerminal),
+			navItem("Files", "7", state.RouteFiles),
 		},
 	}
 

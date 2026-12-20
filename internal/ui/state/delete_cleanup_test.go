@@ -44,12 +44,17 @@ func TestDeleteMachineCleansMonitorActiveSessionPrivateIdentityAndHooks(t *testi
 		t.Fatalf("SaveMachine: %v", err)
 	}
 
-	// Open monitor & select machine.
+	// Open monitor, select machine, and queue terminal/SFTP requests (plus a local terminal request).
 	st.SelectMachine(&m.ID)
 	st.OpenMonitorForMachine(m.ID)
 	if st.ActiveRoute.Peek() != state.RouteMonitor {
 		t.Fatalf("expected RouteMonitor, got %q", st.ActiveRoute.Peek())
 	}
+	st.OpenTerminalForMachine(m.ID)
+	st.OpenSFTPForMachine(m.ID)
+	st.OpenLocalTerminal()
+	// Reset route to Monitor to also assert Monitor -> Home fallback.
+	st.OpenMonitorForMachine(m.ID)
 
 	var hookFired uuid.UUID
 	off := st.OnMachineDeleted(func(id uuid.UUID) {
@@ -78,5 +83,25 @@ func TestDeleteMachineCleansMonitorActiveSessionPrivateIdentityAndHooks(t *testi
 	}
 	if _, ok := st.IdentityByID(privID.ID); ok {
 		t.Fatal("expected orphaned private identity to be deleted with its machine")
+	}
+	// Pending requests for m.ID must be purged, while the local terminal request stays queued.
+	remTerm := st.ConsumeTerminalRequests()
+	if len(remTerm) != 1 || !remTerm[0].Local {
+		t.Fatalf("expected only local terminal request to survive machine deletion, got %+v", remTerm)
+	}
+	if remSFTP := st.ConsumeSFTPRequests(); len(remSFTP) != 0 {
+		t.Fatalf("expected queued SFTP requests for deleted machine to be purged, got %+v", remSFTP)
+	}
+
+	// Verify ForgetKnownHostForMachine normalizes non-canonical port strings (e.g. "022").
+	if err := st.TrustHostKey("10.0.0.99", 22, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"); err != nil {
+		t.Fatalf("TrustHostKey: %v", err)
+	}
+	removed, err := st.ForgetKnownHostForMachine(domain.Machine{
+		RemoteAddress: "10.0.0.99",
+		RemotePort:    "022",
+	})
+	if err != nil || !removed {
+		t.Fatalf("ForgetKnownHostForMachine with port '022' = (%v, %v), want (true, nil)", removed, err)
 	}
 }
