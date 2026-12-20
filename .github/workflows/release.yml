@@ -83,7 +83,7 @@ jobs:
     needs: [prepare, verify]
     # Release workflow only runs on maintainer tag pushes (v*) or workflow_dispatch.
     # Route upstream macOS builds to kinadeAir and fall back to macos-latest on forks.
-    runs-on: ${{ (matrix.os == 'macos-latest' && github.repository == 'delete-cloud/tamio-mygo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.repository == 'delete-cloud/tamigo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false

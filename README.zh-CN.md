@@ -9,7 +9,7 @@
 <p align="center">面向 macOS、Windows、Linux、iOS 与 Android 的原生跨平台 SSH 工作台——集成实时监控、双栏 SFTP、Apache OpenDAL 端到端加密同步与内置 MCP 服务。</p>
 
 <p align="center">
-  <a href="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/delete-cloud/tamigo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamigo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="#支持平台"><img alt="macOS | Windows | Linux | iOS | Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-52617a"></a>
   <a href="#opendal-加密同步"><img alt="Apache OpenDAL" src="https://img.shields.io/badge/storage-Apache%20OpenDAL-5b58e6"></a>
   <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-c93c37"></a>
@@ -37,7 +37,7 @@
 
 ### 1. 获取 Tamigo
 
-前往 [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) 下载正式版安装包（`tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-*-windows-amd64.zip`、`tamigo-*-linux-amd64.tar.gz`、`tamigo_*_amd64.deb`、`tamigo-*-1.x86_64.rpm`、`tamigo-*-ios-unsigned.ipa`、`tamigo-*-android-arm64.apk`、`tamigo-*-android.aab`）或 [GitHub Actions 构建产物](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml)（`tamigo-macos-arm64`、`tamigo-macos-x64`、`tamigo-windows-amd64`、`tamigo-linux-amd64`、`tamigo-ios`、`tamigo-android-arm64`），也可按下方步骤从源码构建。
+前往 [GitHub Releases](https://github.com/delete-cloud/tamigo/releases) 下载正式版安装包（`tamigo-*-macos-arm64.dmg`、`tamigo-*-macos-x64.dmg`、`tamigo-*-windows-amd64.zip`、`tamigo-*-linux-amd64.tar.gz`、`tamigo_*_amd64.deb`、`tamigo-*-1.x86_64.rpm`、`tamigo-*-ios-unsigned.ipa`、`tamigo-*-android-arm64.apk`、`tamigo-*-android.aab`）或 [GitHub Actions 构建产物](https://github.com/delete-cloud/tamigo/actions/workflows/ci.yml)（`tamigo-macos-arm64`、`tamigo-macos-x64`、`tamigo-windows-amd64`、`tamigo-linux-amd64`、`tamigo-ios`、`tamigo-android-arm64`），也可按下方步骤从源码构建。
 
 > **macOS 提示：** 当前发布的 DMG 为 ad-hoc 自签名且未经过 Apple 公证；若首次打开被 Gatekeeper 拦截，将应用拖入 `/Applications` 后执行 `xattr -cr /Applications/Tamigo.app` 即可。
 

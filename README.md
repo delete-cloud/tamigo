@@ -9,7 +9,7 @@
 <p align="center">A native SSH workspace for macOS, Windows, Linux, iOS, and Android—with live server monitoring, SFTP, encrypted OpenDAL sync, and a built-in MCP server.</p>
 
 <p align="center">
-  <a href="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/delete-cloud/tamigo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamigo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="#platforms"><img alt="macOS | Windows | Linux | iOS | Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-52617a"></a>
   <a href="#encrypted-sync-with-apache-opendal"><img alt="Apache OpenDAL" src="https://img.shields.io/badge/storage-Apache%20OpenDAL-5b58e6"></a>
   <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-c93c37"></a>
@@ -37,7 +37,7 @@
 
 ### 1. Get Tamigo
 
-Download the latest release for your platform from [GitHub Releases](https://github.com/delete-cloud/tamio-mygo/releases) (`tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-*-windows-amd64.zip`, `tamigo-*-linux-amd64.tar.gz`, `tamigo_*_amd64.deb`, `tamigo-*-1.x86_64.rpm`, `tamigo-*-ios-unsigned.ipa`, `tamigo-*-android-arm64.apk`, or `tamigo-*-android.aab`) or [GitHub Actions artifacts](https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml) (`tamigo-macos-arm64`, `tamigo-macos-x64`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
+Download the latest release for your platform from [GitHub Releases](https://github.com/delete-cloud/tamigo/releases) (`tamigo-*-macos-arm64.dmg`, `tamigo-*-macos-x64.dmg`, `tamigo-*-windows-amd64.zip`, `tamigo-*-linux-amd64.tar.gz`, `tamigo_*_amd64.deb`, `tamigo-*-1.x86_64.rpm`, `tamigo-*-ios-unsigned.ipa`, `tamigo-*-android-arm64.apk`, or `tamigo-*-android.aab`) or [GitHub Actions artifacts](https://github.com/delete-cloud/tamigo/actions/workflows/ci.yml) (`tamigo-macos-arm64`, `tamigo-macos-x64`, `tamigo-windows-amd64`, `tamigo-linux-amd64`, `tamigo-ios`, or `tamigo-android-arm64`), or build locally from source.
 
 > **macOS note:** Release DMGs are currently ad-hoc signed and unnotarized. If macOS Gatekeeper blocks first launch, run `xattr -cr /Applications/Tamigo.app` after dragging Tamigo to `/Applications`.
 

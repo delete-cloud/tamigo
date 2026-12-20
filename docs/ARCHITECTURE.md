@@ -7,7 +7,7 @@ Tamigo is built as a single **Go + [MyGo](https://mygo.run)** codebase targeting
 ## Repository Layout
 
 ```text
-tamio-mygo/
+tamigo/
 ├── cmd/
 │   ├── tamio/                  # MyGo native cross-platform GUI entrypoint (packaged as Tamigo)
 │   └── tamio-mcp/              # Cross-platform stdio <-> Tamigo MCP socket/token relay (built as tamigo-mcp)
