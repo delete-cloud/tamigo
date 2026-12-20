@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -616,6 +617,49 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 						)
 					},
 					func() {
+						mcpCmd := ResolveTamigoMCPCommand()
+						claudeCmd := MCPClaudeCodeCommand(mcpCmd, st.Endpoint, runtime.GOOS)
+						codexTOML := MCPCodexConfigTOML(mcpCmd, st.Endpoint, runtime.GOOS)
+						copyWithToast := func(text, okEN, okZH string) {
+							if uiCtx := ui.Current(); uiCtx != nil {
+								uiCtx.WriteClipboardThen(text, func(err error) {
+									if err != nil {
+										app.ShowToast(trNow(app, "Copy failed: ", "复制失败：")+err.Error(), theme.ToneDanger)
+										return
+									}
+									app.ShowToast(trNow(app, okEN, okZH), theme.ToneOK)
+								})
+							}
+						}
+						theme.FormRow(
+							trLoc(loc, "Quick Agent Setup", "快捷接入 AI 客户端"),
+							trLoc(loc, "Copy ready-to-paste client snippets or install the Tamigo agent skill to ~/.agents/skills/tamigo/SKILL.md.", "一键复制客户端配置或安装 Tamigo Skill 到 ~/.agents/skills/tamigo/SKILL.md。"),
+							func() {
+								ui.Row().Style(rowWrapStyle).Children(func() {
+									theme.ButtonWith(trLoc(loc, "Copy Claude Code", "复制 Claude Code 命令"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
+										copyWithToast(claudeCmd, "Claude Code command copied", "Claude Code 命令已复制")
+									})
+									theme.ButtonWith(trLoc(loc, "Copy Codex TOML", "复制 Codex 配置"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
+										copyWithToast(codexTOML, "Codex config copied", "Codex 配置已复制")
+									})
+									theme.ButtonWith(trLoc(loc, "Install Skill", "安装 Agent Skill"), theme.IconDownload, theme.ButtonPrimary, theme.ButtonSmall, func() {
+										homeDir, err := os.UserHomeDir()
+										if err != nil {
+											app.ShowToast(trNow(app, "Resolve home dir failed: ", "获取用户目录失败：")+err.Error(), theme.ToneDanger)
+											return
+										}
+										dst, err := InstallAgentSkill(homeDir)
+										if err != nil {
+											app.ShowToast(trNow(app, "Skill install failed: ", "Skill 安装失败：")+err.Error(), theme.ToneDanger)
+											return
+										}
+										app.ShowToast(trNow(app, "Installed skill: ", "已安装 Skill：")+dst, theme.ToneOK)
+									})
+								})
+							},
+						)
+					},
+					func() {
 						ui.Column().Style(s.Width(s.Fill), s.PaddingY(theme.S3), s.Gap(theme.S2)).Children(func() {
 							if st.Error != "" {
 								theme.HelpText(st.Error, true)
@@ -769,7 +813,7 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 				ui.Row().Style(rowCenterGapStyle).Children(func() {
 					ui.Text("Tamigo").Style(theme.FSheetTitle)
-					theme.Tag("v0.1.8", "", theme.TagAccent)
+					theme.Tag("v"+CurrentAppVersion, "", theme.TagAccent)
 				})
 				theme.HelpText(trLoc(loc,
 					"Cross-platform SSH & AI-Agent Fleet Workspace with Apache OpenDAL E2EE Backup.",
@@ -779,10 +823,78 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 		})
 	})
 
+	updateChecking := ui.NewSignal(false)
+	updateStatus := ui.NewSignal("")
+	updateReleaseURL := ui.NewSignal("")
+	updateAvailable := ui.NewSignal(false)
+
 	// Group 1: Runtime & License
 	renderGroup(
 		trLoc(loc, "Runtime & License", "运行时与协议"),
 		nil,
+		func() {
+			theme.FormRow(
+				trLoc(loc, "Software Updates", "检查更新"),
+				trLoc(loc, "Check GitHub Releases for newer versions of Tamigo.", "检查 GitHub Releases 上是否有新版 Tamigo。"),
+				func() {
+					ui.Row().Style(rowWrapStyle).Children(func() {
+						ui.Show(func() bool { return updateStatus.Get() != "" }, func() {
+							ui.Text(updateStatus.Get).Style(theme.FHelp, s.TextColor(func() s.Color {
+								if updateAvailable.Get() {
+									return theme.CAccent
+								}
+								return s.Palette.TextMuted
+							}))
+						})
+						ui.Show(func() bool { return updateAvailable.Get() && updateReleaseURL.Get() != "" }, func() {
+							theme.ButtonWith(trLoc(loc, "Open Release", "打开下载页"), theme.IconExternalLink, theme.ButtonPrimary, theme.ButtonSmall, func() {
+								if uiCtx := ui.Current(); uiCtx != nil {
+									uiCtx.OpenURL(updateReleaseURL.Peek())
+								}
+							})
+						})
+						checkBtn := theme.ButtonWith(func() string {
+							if updateChecking.Get() {
+								return trLoc(loc, "Checking…", "检查中…")
+							}
+							return trLoc(loc, "Check for Updates", "检查更新")
+						}, theme.IconRefreshCW, theme.ButtonSecondary, theme.ButtonSmall, func() {
+							if updateChecking.Peek() {
+								return
+							}
+							uiCtx := ui.Current()
+							updateChecking.Set(true)
+							updateStatus.Set("")
+							updateAvailable.Set(false)
+							updateReleaseURL.Set("")
+							go func() {
+								ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+								defer cancel()
+								res, err := CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, CurrentAppVersion)
+								apply := func() {
+									updateChecking.Set(false)
+									if err != nil {
+										updateStatus.Set(trNow(app, "Check failed: ", "检查失败：") + err.Error())
+										return
+									}
+									if res.UpdateAvailable {
+										updateAvailable.Set(true)
+										updateReleaseURL.Set(res.ReleaseURL)
+										updateStatus.Set(trNow(app, "Update available: v", "发现新版本：v") + res.LatestVersion)
+									} else {
+										updateStatus.Set(trNow(app, "Up to date (v", "已是最新版本 (v") + res.CurrentVersion + ")")
+									}
+								}
+								if uiCtx != nil {
+									uiCtx.Post(apply)
+								}
+							}()
+						})
+						checkBtn.Disabled(updateChecking.Get)
+					})
+				},
+			)
+		},
 		func() {
 			theme.FormRow(
 				trLoc(loc, "License", "许可协议"),

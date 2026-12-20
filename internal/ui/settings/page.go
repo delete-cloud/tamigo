@@ -48,7 +48,7 @@ var settingsCategories = []settingsCategory{
 		icon:     theme.IconSettings,
 		labelEN:  "Appearance",
 		labelZH:  "外观与语言",
-		keywords: "appearance theme light dark system frosted glass language english chinese font size monitor interval hidden files biometric lock",
+		keywords: "appearance theme light dark system frosted glass language english chinese font size terminal ghostty cursor osc52 clipboard copy select option alt auto open confirm monitor interval hidden files biometric lock",
 	},
 	{
 		id:       tabSSH,
@@ -64,7 +64,7 @@ var settingsCategories = []settingsCategory{
 		icon:     theme.IconSparkles,
 		labelEN:  "MCP & Approvals",
 		labelZH:  "MCP 与审批",
-		keywords: "mcp tamigo-mcp agent claude cursor approvals revoke activity log",
+		keywords: "mcp tamigo-mcp agent claude code codex toml cursor skill install approvals revoke activity log",
 	},
 	{
 		id:       tabAbout,
@@ -72,7 +72,7 @@ var settingsCategories = []settingsCategory{
 		icon:     theme.IconInfo,
 		labelEN:  "About",
 		labelZH:  "关于",
-		keywords: "about tamigo version license mitnc mit opendal ghostty lucide attributions",
+		keywords: "about tamigo version update release check license mitnc mit opendal ghostty lucide attributions",
 	},
 }
 
