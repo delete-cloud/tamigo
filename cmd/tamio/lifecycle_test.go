@@ -252,7 +252,7 @@ func TestBuildDesktopAppMenu(t *testing.T) {
 	if linuxFile[0].Accelerator != "Ctrl+Shift+T" || linuxFile[1].Accelerator != "Ctrl+Shift+N" || linuxFile[5].Accelerator != "Ctrl+Shift+W" {
 		t.Fatalf("linux/windows must use Ctrl+Shift to avoid stealing terminal Ctrl+W/T/N, got %q, %q, %q", linuxFile[0].Accelerator, linuxFile[1].Accelerator, linuxFile[5].Accelerator)
 	}
-	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" || linuxItems[2].Submenu[2].Accelerator != "Alt+1" {
+	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" || linuxItems[2].Submenu[2].Accelerator != "Ctrl+Shift+1" {
 		t.Fatalf("unexpected linux View accelerators: %q, %q", linuxItems[2].Submenu[0].Accelerator, linuxItems[2].Submenu[2].Accelerator)
 	}
 }

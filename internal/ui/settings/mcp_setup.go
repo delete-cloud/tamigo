@@ -58,18 +58,15 @@ func mcpEnvVarName(goos string) string {
 
 func quoteShellArg(arg, goos string) string {
 	if arg == "" {
-		if goos == "windows" {
-			return `""`
-		}
 		return "''"
 	}
-	if !strings.ContainsAny(arg, " \t\n\r'\"\\$`!;|&()<>?*[]{}~#") {
+	if !strings.ContainsAny(arg, " \t\n\r'\"\\$`!;|&()<>?*[]{}~#%") {
 		return arg
 	}
 	if goos == "windows" {
-		// Windows cmd/PowerShell double-quote escaping.
-		escaped := strings.ReplaceAll(arg, `"`, `\"`)
-		return `"` + escaped + `"`
+		// PowerShell single-quoted strings are completely literal (neutralizing
+		// $(), $VAR, backticks, and %VAR%), with embedded single quotes doubled.
+		return "'" + strings.ReplaceAll(arg, "'", "''") + "'"
 	}
 	// POSIX single-quote escaping neutralizes $(), backticks, $VAR, !, and globs.
 	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"

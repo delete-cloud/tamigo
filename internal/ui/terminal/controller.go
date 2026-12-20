@@ -176,6 +176,7 @@ type Controller struct {
 	mu                sync.Mutex
 	closed            bool
 	offMachineDeleted func()
+	pendingCloseAfter func()
 }
 
 // NewController constructs a Terminal page controller bound to app.
@@ -635,6 +636,13 @@ func (c *Controller) TrustUnknownAndReconnect(tabID string) error {
 // session close confirmation is enabled in Preferences, in which case it raises
 // PendingCloseTabID for the confirmation sheet.
 func (c *Controller) RequestCloseTab(tabID string) {
+	c.RequestCloseTabThen(tabID, nil)
+}
+
+// RequestCloseTabThen behaves like RequestCloseTab, and runs onClosed once the
+// tab is actually closed (immediately if no confirmation is needed, or after the
+// user confirms). Canceling the prompt discards onClosed.
+func (c *Controller) RequestCloseTabThen(tabID string, onClosed func()) {
 	tab := c.FindTab(tabID)
 	if tab == nil {
 		return
@@ -643,29 +651,49 @@ func (c *Controller) RequestCloseTab(tabID string) {
 		!c.app.Preferences.Peek().DisableConfirmation &&
 		tab.Status.Peek() == StatusConnected
 	if needsConfirm {
+		c.mu.Lock()
+		c.pendingCloseAfter = onClosed
+		c.mu.Unlock()
 		c.PendingCloseTabID.Set(tabID)
 		return
 	}
 	c.CloseTab(tabID)
+	if onClosed != nil {
+		onClosed()
+	}
 }
 
-// ConfirmCloseTab closes the tab awaiting confirmation and clears the prompt.
+// ConfirmCloseTab closes the tab awaiting confirmation, clears the prompt, and
+// executes any registered continuation callback.
 func (c *Controller) ConfirmCloseTab() {
 	id := c.PendingCloseTabID.Peek()
+	c.mu.Lock()
+	after := c.pendingCloseAfter
+	c.pendingCloseAfter = nil
+	c.mu.Unlock()
 	c.PendingCloseTabID.Set("")
 	if id != "" {
 		c.CloseTab(id)
+		if after != nil {
+			after()
+		}
 	}
 }
 
 // CancelCloseTab dismisses the session close confirmation prompt without closing.
 func (c *Controller) CancelCloseTab() {
+	c.mu.Lock()
+	c.pendingCloseAfter = nil
+	c.mu.Unlock()
 	c.PendingCloseTabID.Set("")
 }
 
 // CloseTab closes resources for tabID and removes it from the open session list.
 func (c *Controller) CloseTab(tabID string) {
 	if c.PendingCloseTabID.Peek() == tabID {
+		c.mu.Lock()
+		c.pendingCloseAfter = nil
+		c.mu.Unlock()
 		c.PendingCloseTabID.Set("")
 	}
 	tabs := c.Tabs.Peek()

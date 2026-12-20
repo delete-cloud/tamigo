@@ -154,24 +154,27 @@ func TestRequestCloseTabConfirmationAndLivePreferences(t *testing.T) {
 		t.Fatalf("expected confirmation sheet, got texts: %v", tt.Texts())
 	}
 
-	// Cancel dismisses prompt and keeps tab open.
+	// Cancel dismisses prompt, discards continuation, and keeps tab open.
+	continued := 0
+	ctrl.RequestCloseTabThen(tab.ID, func() { continued++ })
+	tt.Frame()
 	if err := tt.Click("Cancel"); err != nil {
 		t.Fatalf("Click(Cancel): %v", err)
 	}
 	tt.Frame()
-	if ctrl.PendingCloseTabID.Peek() != "" || len(ctrl.Tabs.Peek()) != 1 {
-		t.Fatal("Cancel must dismiss prompt and keep tab open")
+	if ctrl.PendingCloseTabID.Peek() != "" || len(ctrl.Tabs.Peek()) != 1 || continued != 0 {
+		t.Fatalf("Cancel must dismiss prompt, skip continuation, and keep tab open (continued=%d)", continued)
 	}
 
-	// Confirm closes tab cleanly.
-	ctrl.RequestCloseTab(tab.ID)
+	// Confirm closes tab cleanly and invokes continuation callback.
+	ctrl.RequestCloseTabThen(tab.ID, func() { continued++ })
 	tt.Frame()
 	if err := tt.Click("Close Session"); err != nil {
 		t.Fatalf("Click(Close Session): %v", err)
 	}
 	tt.Frame()
-	if len(ctrl.Tabs.Peek()) != 0 {
-		t.Fatalf("expected 0 tabs after confirming close, got %d", len(ctrl.Tabs.Peek()))
+	if len(ctrl.Tabs.Peek()) != 0 || continued != 1 {
+		t.Fatalf("expected 0 tabs and continuation=1 after confirming close, got tabs=%d continued=%d", len(ctrl.Tabs.Peek()), continued)
 	}
 
 	// With DisableConfirmation=true, RequestCloseTab closes immediately without prompting.

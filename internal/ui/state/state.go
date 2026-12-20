@@ -527,6 +527,7 @@ func (s *AppState) DuplicateMachine(srcID uuid.UUID) (domain.Machine, error) {
 	if src.Attachment != nil {
 		dup.Attachment = maps.Clone(src.Attachment)
 	}
+	var clonedIdentID uuid.UUID
 	if src.AssociatedIdentity != nil {
 		cp := strings.TrimSpace(*src.AssociatedIdentity)
 		if cp != "" {
@@ -540,6 +541,7 @@ func (s *AppState) DuplicateMachine(srcID uuid.UUID) (domain.Machine, error) {
 					if err := s.vault.UpsertIdentity(clonedIdent); err != nil {
 						return domain.Machine{}, fmt.Errorf("state: clone private identity: %w", err)
 					}
+					clonedIdentID = clonedIdent.ID
 					cp = clonedIdent.ID.String()
 				}
 			}
@@ -549,6 +551,9 @@ func (s *AppState) DuplicateMachine(srcID uuid.UUID) (domain.Machine, error) {
 		}
 	}
 	if err := s.vault.UpsertMachine(dup); err != nil {
+		if clonedIdentID != uuid.Nil {
+			_ = s.vault.DeleteIdentity(clonedIdentID)
+		}
 		return domain.Machine{}, err
 	}
 	machines := s.vault.Machines()
@@ -593,7 +598,7 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 	var cleanupErrs []error
 	for _, pf := range s.vault.PortForwards() {
 		if pf.UsingMachine != nil && *pf.UsingMachine == id {
-			if err := s.StopPortForward(pf.ID); err != nil {
+			if err := s.StopPortForward(pf.ID); err != nil && !errors.Is(err, tunnel.ErrNotRunning) {
 				cleanupErrs = append(cleanupErrs, fmt.Errorf("stop port forward %s: %w", pf.ID, err))
 			}
 		}
@@ -609,9 +614,11 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 			if ident, ok := s.IdentityByID(identID); ok && ident.IsPrivate {
 				stillUsed := false
 				for _, other := range s.vault.Machines() {
-					if other.AssociatedIdentity != nil && strings.TrimSpace(*other.AssociatedIdentity) == identID.String() {
-						stillUsed = true
-						break
+					if other.AssociatedIdentity != nil {
+						if otherID, parseErr := uuid.Parse(strings.TrimSpace(*other.AssociatedIdentity)); parseErr == nil && otherID == identID {
+							stillUsed = true
+							break
+						}
 					}
 				}
 				if !stillUsed {
@@ -847,16 +854,16 @@ func (s *AppState) refreshMetricsWithDial(
 	infoPtr := &info
 
 	// Guard against committing stale telemetry if the server was deleted while
-	// this collection was in flight.
+	// this collection was in flight. Holding collectorsMu across the vault
+	// existence check and cache write eliminates the TOCTOU window with
+	// DeleteMachine (which deletes from vault before locking collectorsMu).
+	s.collectorsMu.Lock()
 	if _, stillExists := s.MachineByID(machineID); !stillExists {
-		s.collectorsMu.Lock()
 		delete(s.collectors, machineID)
 		delete(s.metricsCache, machineID)
 		s.collectorsMu.Unlock()
 		return nil, store.ErrNotFound
 	}
-
-	s.collectorsMu.Lock()
 	s.metricsCache[machineID] = infoPtr
 	snap := maps.Clone(s.metricsCache)
 	s.collectorsMu.Unlock()

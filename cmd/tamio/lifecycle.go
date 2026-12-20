@@ -223,10 +223,10 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 	// On macOS, Cmd+<key> never collides with terminal Ctrl+<key> (Ctrl+W/T/N).
 	// On Linux/Windows, app menu shortcuts fire in capture phase before the focused
-	// Ghostty terminal, so use Ctrl+Shift+<key> and Alt+1..7 to preserve readline
-	// shortcuts inside terminal sessions.
+	// Ghostty terminal, so use Ctrl+Shift+<key> (including Ctrl+Shift+1..7) to
+	// preserve both Ctrl and Alt/Meta terminal shortcuts.
 	mod := "Ctrl+Shift"
-	navMod := "Alt"
+	navMod := "Ctrl+Shift"
 	sidebarAccel := "Ctrl+Shift+S"
 	if goos == "darwin" {
 		mod = "Cmd"

@@ -44,6 +44,20 @@ func TestDeleteMachineCleansMonitorActiveSessionPrivateIdentityAndHooks(t *testi
 		t.Fatalf("SaveMachine: %v", err)
 	}
 
+	// Save an INACTIVE port forward targeting m.ID: DeleteMachine must treat
+	// tunnel.ErrNotRunning as benign and still succeed with err == nil.
+	pf := domain.PortForward{
+		ID:                 uuid.New(),
+		ForwardOrientation: domain.ForwardLocal,
+		BindPort:           18080,
+		TargetHost:         "127.0.0.1",
+		TargetPort:         8080,
+		UsingMachine:       &m.ID,
+	}
+	if err := st.SavePortForward(pf); err != nil {
+		t.Fatalf("SavePortForward: %v", err)
+	}
+
 	// Open monitor, select machine, and queue terminal/SFTP requests (plus a local terminal request).
 	st.SelectMachine(&m.ID)
 	st.OpenMonitorForMachine(m.ID)

@@ -28,9 +28,12 @@ func TestMCPSetupHelpersAndSkillInstall(t *testing.T) {
 		t.Fatalf("POSIX single-quote escaping failed on endpoint: %s", injected)
 	}
 
-	claudeWin := MCPClaudeCodeCommand(`C:\Program Files\Tamigo\tamigo-mcp.exe`, `\\.\pipe\tamigo`, "windows")
-	if !strings.Contains(claudeWin, "TAMIGO_MCP_ENDPOINT=") || !strings.Contains(claudeWin, `"C:\Program Files\Tamigo\tamigo-mcp.exe"`) {
-		t.Fatalf("unexpected Claude Code windows command: %s", claudeWin)
+	claudeWin := MCPClaudeCodeCommand(`C:\Program Files\Tamigo\$(New-Item C:\pwned)\it's-tamigo-mcp.exe`, `\\.\pipe\%APPDATA%`, "windows")
+	if !strings.Contains(claudeWin, `'C:\Program Files\Tamigo\$(New-Item C:\pwned)\it''s-tamigo-mcp.exe'`) {
+		t.Fatalf("Windows PowerShell single-quote escaping failed on command: %s", claudeWin)
+	}
+	if !strings.Contains(claudeWin, `'TAMIGO_MCP_ENDPOINT=\\.\pipe\%APPDATA%'`) {
+		t.Fatalf("Windows PowerShell single-quote escaping failed on endpoint: %s", claudeWin)
 	}
 
 	codex := MCPCodexConfigTOML("/usr/local/bin/tamigo-mcp", "/tmp/t.sock", "linux")
