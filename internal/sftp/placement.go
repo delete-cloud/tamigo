@@ -11,6 +11,8 @@ import (
 type CollisionPolicy string
 
 const (
+	// CollisionAsk prompts the user per colliding destination item (UI-resolved before enqueueing).
+	CollisionAsk CollisionPolicy = "ask"
 	// CollisionReplace overwrites existing files and merges existing directories.
 	// When replacing a file with a directory (or vice versa), the destination entry is removed first.
 	CollisionReplace CollisionPolicy = "replace"

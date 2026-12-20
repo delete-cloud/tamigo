@@ -170,9 +170,10 @@ type Controller struct {
 	SnippetQuery  *ui.Signal[string]
 	QuickConnect  *ui.Signal[bool]
 
-	seq    atomic.Uint64
-	mu     sync.Mutex
-	closed bool
+	seq               atomic.Uint64
+	mu                sync.Mutex
+	closed            bool
+	offMachineDeleted func()
 }
 
 // NewController constructs a Terminal page controller bound to app.
@@ -191,6 +192,9 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if c.app != nil {
+		c.offMachineDeleted = c.app.OnMachineDeleted(c.CloseTabsForMachine)
 	}
 	return c
 }
@@ -689,6 +693,24 @@ func (c *Controller) OpenSFTPForActiveTab() {
 	c.app.OpenSFTPAtPath(tab.MachineID, tab.CurrentDir.Peek())
 }
 
+// CloseTabsForMachine closes every open remote terminal tab targeting machineID.
+func (c *Controller) CloseTabsForMachine(machineID uuid.UUID) {
+	if machineID == uuid.Nil {
+		return
+	}
+	c.post(func() {
+		var toClose []string
+		for _, tab := range c.Tabs.Peek() {
+			if tab.MachineID == machineID {
+				toClose = append(toClose, tab.ID)
+			}
+		}
+		for _, id := range toClose {
+			c.CloseTab(id)
+		}
+	})
+}
+
 // CloseAll tears down every open terminal tab (called on page unmount).
 func (c *Controller) CloseAll() {
 	c.mu.Lock()
@@ -697,8 +719,13 @@ func (c *Controller) CloseAll() {
 		return
 	}
 	c.closed = true
+	off := c.offMachineDeleted
+	c.offMachineDeleted = nil
 	c.mu.Unlock()
 
+	if off != nil {
+		off()
+	}
 	for _, t := range c.Tabs.Peek() {
 		t.mu.Lock()
 		t.closed = true

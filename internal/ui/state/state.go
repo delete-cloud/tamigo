@@ -124,6 +124,10 @@ type AppState struct {
 	pendingWait  map[uuid.UUID]chan domain.MCPApprovalDecision
 	pendingQueue []pendingApprovalItem
 
+	machineDeletedMu     sync.Mutex
+	machineDeletedNextID uint64
+	machineDeletedHooks  map[uint64]func(uuid.UUID)
+
 	seq atomic.Uint64
 }
 
@@ -496,11 +500,63 @@ func (s *AppState) SaveMachine(m domain.Machine) error {
 	return nil
 }
 
-// DeleteMachine removes a Machine by ID and clears its cached metrics.
+// OnMachineDeleted registers a callback invoked after a Machine is deleted so
+// controllers (Terminal, Files, etc.) can tear down live sessions for that server.
+func (s *AppState) OnMachineDeleted(fn func(uuid.UUID)) (off func()) {
+	if fn == nil {
+		return func() {}
+	}
+	s.machineDeletedMu.Lock()
+	if s.machineDeletedHooks == nil {
+		s.machineDeletedHooks = make(map[uint64]func(uuid.UUID))
+	}
+	s.machineDeletedNextID++
+	id := s.machineDeletedNextID
+	s.machineDeletedHooks[id] = fn
+	s.machineDeletedMu.Unlock()
+	return func() {
+		s.machineDeletedMu.Lock()
+		delete(s.machineDeletedHooks, id)
+		s.machineDeletedMu.Unlock()
+	}
+}
+
+// DeleteMachine removes a Machine by ID and tears down all associated state:
+// stops active port forwards targeting it, cleans up orphaned private password
+// identities, clears cached metrics/selection/monitor routes, and notifies
+// registered session controllers (Terminal, Files).
 func (s *AppState) DeleteMachine(id uuid.UUID) error {
+	existingMachine, hadMachine := s.MachineByID(id)
+
+	// Stop any running port forwards targeting this machine before deletion.
+	for _, pf := range s.vault.PortForwards() {
+		if pf.UsingMachine != nil && *pf.UsingMachine == id {
+			_ = s.StopPortForward(pf.ID)
+		}
+	}
+
 	if err := s.vault.DeleteMachine(id); err != nil {
 		return err
 	}
+
+	// Clean up orphaned server-private identity (matches Tamio ServerActions & MCP remove_host).
+	if hadMachine && existingMachine.AssociatedIdentity != nil {
+		if identID, err := uuid.Parse(strings.TrimSpace(*existingMachine.AssociatedIdentity)); err == nil {
+			if ident, ok := s.IdentityByID(identID); ok && ident.IsPrivate {
+				stillUsed := false
+				for _, other := range s.vault.Machines() {
+					if other.AssociatedIdentity != nil && strings.TrimSpace(*other.AssociatedIdentity) == identID.String() {
+						stillUsed = true
+						break
+					}
+				}
+				if !stillUsed {
+					_ = s.vault.DeleteIdentity(identID)
+				}
+			}
+		}
+	}
+
 	s.collectorsMu.Lock()
 	delete(s.collectors, id)
 	delete(s.metricsCache, id)
@@ -508,13 +564,44 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 	s.collectorsMu.Unlock()
 
 	machines := s.vault.Machines()
+	identities := s.RedactedIdentities()
 	s.post(func() {
 		s.Machines.Set(machines)
+		s.Identities.Set(identities)
 		s.MetricsByMachine.Set(metricsSnap)
 		if sel := s.SelectedMachineID.Peek(); sel != nil && *sel == id {
 			s.SelectedMachineID.Set(nil)
 		}
+		curMonitors := s.OpenMonitorIDs.Peek()
+		if len(curMonitors) > 0 {
+			nextMonitors := make([]uuid.UUID, 0, len(curMonitors))
+			for _, mid := range curMonitors {
+				if mid != id {
+					nextMonitors = append(nextMonitors, mid)
+				}
+			}
+			if len(nextMonitors) != len(curMonitors) {
+				s.OpenMonitorIDs.Set(nextMonitors)
+			}
+		}
+		if active := s.ActiveSessionMachineID.Peek(); active != nil && *active == id {
+			s.ActiveSessionMachineID.Set(nil)
+			if s.ActiveRoute.Peek() == RouteMonitor {
+				s.ActiveRoute.Set(RouteHome)
+			}
+		}
 	})
+
+	s.machineDeletedMu.Lock()
+	hooks := make([]func(uuid.UUID), 0, len(s.machineDeletedHooks))
+	for _, fn := range s.machineDeletedHooks {
+		hooks = append(hooks, fn)
+	}
+	s.machineDeletedMu.Unlock()
+	for _, fn := range hooks {
+		fn(id)
+	}
+
 	s.scheduleAutoSyncIfEnabled()
 	return nil
 }

@@ -195,9 +195,14 @@ func currentLocale(app *state.AppState) i18n.Locale {
 }
 
 func localizedCollisionOptions(app *state.AppState, loc i18n.Locale) []theme.Option[sftp.CollisionPolicy] {
+	askLabel := "Ask"
+	if loc == i18n.LocaleZHCN {
+		askLabel = "询问"
+	}
 	return []theme.Option[sftp.CollisionPolicy]{
-		{Value: sftp.CollisionReplace, Label: trLoc(app, loc, i18n.KeyFilesReplace)},
+		{Value: sftp.CollisionAsk, Label: askLabel},
 		{Value: sftp.CollisionKeepBoth, Label: trLoc(app, loc, i18n.KeyFilesKeepBoth)},
+		{Value: sftp.CollisionReplace, Label: trLoc(app, loc, i18n.KeyFilesReplace)},
 		{Value: sftp.CollisionSkip, Label: trLoc(app, loc, i18n.KeyFilesSkip)},
 	}
 }
@@ -351,6 +356,58 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 
 		// Modal Remote Text File Editor sheet + saving HUD overlay.
 		renderEditorSheet(ctrl)
+
+		// Per-transfer file conflict resolution dialog (Keep Both / Replace / Skip / Cancel).
+		renderConflictSheet(app, ctrl)
+	})
+}
+
+func renderConflictSheet(app *state.AppState, ctrl *Controller) {
+	ui.Show(func() bool { return ctrl.PendingConflict.Get() != nil }, func() {
+		conflict := ctrl.PendingConflict.Peek()
+		if conflict == nil {
+			return
+		}
+		loc := currentLocale(app)
+		title := "File Already Exists"
+		lead := fmt.Sprintf("%q already exists in %s. Choose how to handle this item.", conflict.FileName, conflict.Destination)
+		cancelLabel := "Cancel"
+		if loc == i18n.LocaleZHCN {
+			title = "目标文件已存在"
+			lead = fmt.Sprintf("“%s”已存在于 %s，请选择处理方式。", conflict.FileName, conflict.Destination)
+			cancelLabel = "取消"
+		}
+		ui.Box().Style(
+			s.Position(s.Absolute),
+			s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+			s.ZIndex(75),
+			s.Background(theme.CScrim),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(theme.S5),
+		).Children(func() {
+			ui.Box().Style(s.Width(s.Fill), s.MaxWidth(520), s.MaxHeight(s.Fill)).Children(func() {
+				theme.Sheet(
+					title,
+					lead,
+					nil,
+					func() {
+						theme.Button(cancelLabel, theme.ButtonGhost, func() {
+							ctrl.CancelConflict()
+						})
+						theme.Button(trLoc(app, loc, i18n.KeyFilesSkip), theme.ButtonSecondary, func() {
+							ctrl.ResolveConflict(sftp.CollisionSkip, false)
+						})
+						theme.Button(trLoc(app, loc, i18n.KeyFilesKeepBoth), theme.ButtonSecondary, func() {
+							ctrl.ResolveConflict(sftp.CollisionKeepBoth, false)
+						})
+						theme.Button(trLoc(app, loc, i18n.KeyFilesReplace), theme.ButtonDanger, func() {
+							ctrl.ResolveConflict(sftp.CollisionReplace, false)
+						})
+					},
+				)
+			})
+		})
 	})
 }
 

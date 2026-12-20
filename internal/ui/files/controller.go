@@ -279,8 +279,30 @@ type Controller struct {
 	ActivePaneID *ui.Signal[string]
 	SplitRatio   *ui.Signal[float32]
 
-	mu     sync.Mutex
-	closed bool
+	// PendingConflict pauses a transfer under sftp.CollisionAsk when the destination
+	// already has a file with the same name so the user can choose Keep Both, Replace,
+	// Skip, or Cancel.
+	PendingConflict *ui.Signal[*TransferConflict]
+
+	mu                 sync.Mutex
+	closed             bool
+	offMachineDeleted  func()
+}
+
+// TransferConflict describes a single colliding transfer waiting for user resolution.
+type TransferConflict struct {
+	FileName    string
+	Destination string
+	Remaining   int
+	req         sftp.TransferRequest
+	remaining   []pendingTransferItem
+}
+
+type pendingTransferItem struct {
+	name  string
+	isDir bool
+	req   sftp.TransferRequest
+	dst   *PaneState
 }
 
 // NewController creates a Files page controller bound to app.
@@ -297,16 +319,17 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 	}
 
 	c := &Controller{
-		app:          app,
-		localRoot:    home,
-		Editor:       newEditorState(),
-		ShowHidden:   ui.NewSignal(showHidden),
-		Collision:    ui.NewSignal(sftp.CollisionReplace),
-		QueueOpen:    ui.NewSignal(false),
-		QueueJobs:    ui.NewSignalFunc(initialJobs, nil),
-		CompactPane:  ui.NewSignal("left"),
-		ActivePaneID: ui.NewSignal("right"),
-		SplitRatio:   ui.NewSignal[float32](50),
+		app:             app,
+		localRoot:       home,
+		Editor:          newEditorState(),
+		ShowHidden:      ui.NewSignal(showHidden),
+		Collision:       ui.NewSignal(sftp.CollisionAsk),
+		QueueOpen:       ui.NewSignal(false),
+		QueueJobs:       ui.NewSignalFunc(initialJobs, nil),
+		CompactPane:     ui.NewSignal("left"),
+		ActivePaneID:    ui.NewSignal("right"),
+		SplitRatio:      ui.NewSignal[float32](50),
+		PendingConflict: ui.NewSignal[*TransferConflict](nil),
 	}
 	c.remoteOpener = func(ctx context.Context, machineID uuid.UUID) (RemoteClient, error) {
 		if c.app == nil {
@@ -325,6 +348,9 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 	c.Left.Entries = ui.NewSignalFunc(initEntries, nil)
 	c.Left.Error = ui.NewSignal(initErr)
 	c.Right = newPaneState("right", true, PaneRemote, "/")
+	if c.app != nil {
+		c.offMachineDeleted = c.app.OnMachineDeleted(c.DisconnectMachine)
+	}
 	return c
 }
 
@@ -374,14 +400,42 @@ func (c *Controller) CloseAll() {
 		return
 	}
 	c.closed = true
+	off := c.offMachineDeleted
+	c.offMachineDeleted = nil
 	c.mu.Unlock()
 
+	if off != nil {
+		off()
+	}
 	if c.app != nil && c.app.Transfers() != nil {
 		c.app.Transfers().SetOnUpdate(nil)
 		c.app.Transfers().SetOnFinish(nil)
 	}
 	c.Left.closeRemote()
 	c.Right.closeRemote()
+}
+
+// DisconnectMachine resets any remote pane or editor currently bound to machineID.
+func (c *Controller) DisconnectMachine(machineID uuid.UUID) {
+	if machineID == uuid.Nil {
+		return
+	}
+	c.post(func() {
+		for _, pane := range []*PaneState{c.Left, c.Right} {
+			if pane.Kind.Peek() == PaneRemote && pane.MachineID.Peek() == machineID {
+				pane.closeRemote()
+				pane.MachineID.Set(uuid.Nil)
+				pane.CurrentPath.Set("/")
+				pane.Entries.Set([]sftp.FileEntry{})
+				pane.SelectedPath.Set("")
+				pane.Error.Set("")
+				pane.ConfirmDelete.Set("")
+			}
+		}
+		if c.Editor.Open.Peek() && c.Editor.MachineID.Peek() == machineID {
+			c.CloseEditor()
+		}
+	})
 }
 
 // ActivePane returns whichever pane was most recently interacted with (default Right).
@@ -979,6 +1033,102 @@ func (c *Controller) TransferEntry(srcPane, dstPane *PaneState, entry sftp.FileE
 		return uuid.Nil, fmt.Errorf("files: select a remote server in one of the panes to transfer")
 	}
 
+	id, err := c.submitTransferItem(pendingTransferItem{
+		name:  entry.Name,
+		isDir: entry.IsDir,
+		req:   req,
+		dst:   dstPane,
+	}, nil)
+	return id, err
+}
+
+// UploadLocalPaths uploads one or more local filesystem paths (e.g. dropped from
+// Finder/Explorer) into dstPane when dstPane is connected to a remote server,
+// routing through the same collision prompt as TransferEntry.
+func (c *Controller) UploadLocalPaths(dstPane *PaneState, localPaths []string) error {
+	if c.app == nil || c.app.Transfers() == nil {
+		return fmt.Errorf("files: transfer queue unavailable")
+	}
+	if dstPane == nil || dstPane.Kind.Peek() != PaneRemote {
+		return fmt.Errorf("files: drop target must be a connected remote server pane")
+	}
+	m, ok := c.app.MachineByID(dstPane.MachineID.Peek())
+	if !ok {
+		return fmt.Errorf("files: select a destination server first")
+	}
+	dstDir := dstPane.CurrentPath.Peek()
+	policy := c.Collision.Peek()
+
+	items := make([]pendingTransferItem, 0, len(localPaths))
+	for _, raw := range localPaths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		items = append(items, pendingTransferItem{
+			name:  filepath.Base(p),
+			isDir: info.IsDir(),
+			dst:   dstPane,
+			req: sftp.TransferRequest{
+				Direction:   sftp.DirectionUpload,
+				Sources:     []string{p},
+				To:          &m,
+				Destination: dstDir,
+				Collision:   policy,
+			},
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	_, err := c.submitTransferItem(items[0], items[1:])
+	return err
+}
+
+func destinationCollisionKind(dstPane *PaneState, name string) (exists bool, existingIsDir bool) {
+	if dstPane == nil || name == "" {
+		return false, false
+	}
+	for _, e := range dstPane.Entries.Peek() {
+		if e.Name == name {
+			return true, e.IsDir
+		}
+	}
+	if dstPane.Kind.Peek() == PaneLocal {
+		if info, err := os.Stat(filepath.Join(dstPane.CurrentPath.Peek(), name)); err == nil {
+			return true, info.IsDir()
+		}
+	}
+	return false, false
+}
+
+func (c *Controller) submitTransferItem(item pendingTransferItem, rest []pendingTransferItem) (uuid.UUID, error) {
+	req := item.req
+	if req.Collision == sftp.CollisionAsk {
+		exists, dstIsDir := destinationCollisionKind(item.dst, item.name)
+		// Folder copied onto an existing folder merges cleanly without prompting (matches Tamio 0.2.21).
+		if exists && !(item.isDir && dstIsDir) {
+			c.PendingConflict.Set(&TransferConflict{
+				FileName:    item.name,
+				Destination: req.Destination,
+				Remaining:   len(rest),
+				req:         req,
+				remaining:   rest,
+			})
+			return uuid.Nil, nil
+		}
+		// No conflict (or directory merge): enqueue safely.
+		if item.isDir && dstIsDir {
+			req.Collision = sftp.CollisionReplace
+		} else {
+			req.Collision = sftp.CollisionKeepBoth
+		}
+	}
+
 	id, err := c.app.Transfers().Enqueue(req)
 	if err != nil {
 		c.app.ShowToast(err.Error(), theme.ToneDanger)
@@ -986,7 +1136,49 @@ func (c *Controller) TransferEntry(srcPane, dstPane *PaneState, entry sftp.FileE
 	}
 	c.QueueOpen.Set(true)
 	c.QueueJobs.Set(c.app.Transfers().Snapshot())
+
+	if len(rest) > 0 {
+		_, _ = c.submitTransferItem(rest[0], rest[1:])
+	}
 	return id, nil
+}
+
+// ResolveConflict resolves the active PendingConflict with choice (CollisionReplace,
+// CollisionKeepBoth, or CollisionSkip) and continues any remaining batch items.
+func (c *Controller) ResolveConflict(choice sftp.CollisionPolicy, applyAll bool) {
+	cur := c.PendingConflict.Peek()
+	if cur == nil {
+		return
+	}
+	c.PendingConflict.Set(nil)
+
+	if choice != sftp.CollisionSkip {
+		req := cur.req
+		req.Collision = choice
+		if _, err := c.app.Transfers().Enqueue(req); err != nil {
+			c.app.ShowToast(err.Error(), theme.ToneDanger)
+			return
+		}
+		c.QueueOpen.Set(true)
+		c.QueueJobs.Set(c.app.Transfers().Snapshot())
+	}
+
+	if len(cur.remaining) == 0 {
+		return
+	}
+	next := make([]pendingTransferItem, len(cur.remaining))
+	copy(next, cur.remaining)
+	if applyAll {
+		for i := range next {
+			next[i].req.Collision = choice
+		}
+	}
+	_, _ = c.submitTransferItem(next[0], next[1:])
+}
+
+// CancelConflict aborts the conflicting item and any remaining items in the batch.
+func (c *Controller) CancelConflict() {
+	c.PendingConflict.Set(nil)
 }
 
 // OpenRemoteEditor loads remotePath via SFTP ReadTextFile (with size cap) into the editor.
