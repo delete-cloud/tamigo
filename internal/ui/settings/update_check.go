@@ -17,7 +17,7 @@ import (
 const CurrentAppVersion = "0.1.8"
 
 // LatestReleaseAPIURL is the GitHub Releases endpoint checked by "Check for Updates".
-const LatestReleaseAPIURL = "https://api.github.com/repos/delete-cloud/tamio-mygo/releases/latest"
+const LatestReleaseAPIURL = "https://api.github.com/repos/delete-cloud/tamigo/releases/latest"
 
 // UpdateCheckResult summarizes the outcome of a GitHub release update check.
 type UpdateCheckResult struct {
@@ -127,7 +127,8 @@ func isAllowedReleaseURL(raw string) bool {
 	if !strings.EqualFold(u.Hostname(), "github.com") {
 		return false
 	}
-	return strings.HasPrefix(u.Path, "/delete-cloud/tamio-mygo/releases/")
+	return strings.HasPrefix(u.Path, "/delete-cloud/tamigo/releases/") ||
+		strings.HasPrefix(u.Path, "/delete-cloud/tamio-mygo/releases/")
 }
 
 // comparePrerelease implements SemVer 2.0.0 §11.4 dot-separated prerelease ordering.

@@ -85,10 +85,10 @@ func TestCompareSemverAndCheckLatestRelease(t *testing.T) {
 		}
 	}
 
-	// Update available case.
+	// Update available case using canonical renamed repo URL (delete-cloud/tamigo).
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"tag_name":"v0.2.0","html_url":"https://github.com/delete-cloud/tamio-mygo/releases/tag/v0.2.0"}`))
+		_, _ = w.Write([]byte(`{"tag_name":"v0.2.0","html_url":"https://github.com/delete-cloud/tamigo/releases/tag/v0.2.0"}`))
 	}))
 	defer srv.Close()
 

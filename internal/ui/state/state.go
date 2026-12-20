@@ -552,7 +552,9 @@ func (s *AppState) DuplicateMachine(srcID uuid.UUID) (domain.Machine, error) {
 	}
 	if err := s.vault.UpsertMachine(dup); err != nil {
 		if clonedIdentID != uuid.Nil {
-			_ = s.vault.DeleteIdentity(clonedIdentID)
+			if rbErr := s.vault.DeleteIdentity(clonedIdentID); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
+				return domain.Machine{}, errors.Join(err, fmt.Errorf("state: rollback cloned private identity %s: %w", clonedIdentID, rbErr))
+			}
 		}
 		return domain.Machine{}, err
 	}
@@ -654,7 +656,6 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 	s.collectorsMu.Lock()
 	delete(s.collectors, id)
 	delete(s.metricsCache, id)
-	metricsSnap := maps.Clone(s.metricsCache)
 	s.collectorsMu.Unlock()
 
 	machines := s.vault.Machines()
@@ -664,7 +665,7 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 		s.SFTPRequests.Set(sftpSnap)
 		s.Machines.Set(machines)
 		s.Identities.Set(identities)
-		s.MetricsByMachine.Set(metricsSnap)
+		s.publishMetricsSnapshotLocked()
 		if sel := s.SelectedMachineID.Peek(); sel != nil && *sel == id {
 			s.SelectedMachineID.Set(nil)
 		}
@@ -865,11 +866,20 @@ func (s *AppState) refreshMetricsWithDial(
 		return nil, store.ErrNotFound
 	}
 	s.metricsCache[machineID] = infoPtr
-	snap := maps.Clone(s.metricsCache)
 	s.collectorsMu.Unlock()
 
-	s.post(func() { s.MetricsByMachine.Set(snap) })
+	s.post(func() { s.publishMetricsSnapshotLocked() })
 	return infoPtr, nil
+}
+
+// publishMetricsSnapshotLocked reads the latest canonical metricsCache under
+// collectorsMu on the UI thread so out-of-order async post callbacks can never
+// re-publish a stale snapshot containing a deleted machine.
+func (s *AppState) publishMetricsSnapshotLocked() {
+	s.collectorsMu.Lock()
+	snap := maps.Clone(s.metricsCache)
+	s.collectorsMu.Unlock()
+	s.MetricsByMachine.Set(snap)
 }
 
 // FetchProcesses retrieves the top remote processes on machineID.

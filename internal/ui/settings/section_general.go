@@ -636,7 +636,13 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 							trLoc(loc, "Copy ready-to-paste client snippets or install the Tamigo agent skill to ~/.agents/skills/tamigo/SKILL.md.", "一键复制客户端配置或安装 Tamigo Skill 到 ~/.agents/skills/tamigo/SKILL.md。"),
 							func() {
 								ui.Row().Style(rowWrapStyle).Children(func() {
-									theme.ButtonWith(trLoc(loc, "Copy Claude Code", "复制 Claude Code 命令"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
+									claudeBtnLabelEN := "Copy Claude Code"
+									claudeBtnLabelZH := "复制 Claude Code 命令"
+									if runtime.GOOS == "windows" {
+										claudeBtnLabelEN = "Copy Claude Code (PowerShell)"
+										claudeBtnLabelZH = "复制 Claude Code (PowerShell)"
+									}
+									theme.ButtonWith(trLoc(loc, claudeBtnLabelEN, claudeBtnLabelZH), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
 										copyWithToast(claudeCmd, "Claude Code command copied", "Claude Code 命令已复制")
 									})
 									theme.ButtonWith(trLoc(loc, "Copy Codex TOML", "复制 Codex 配置"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
