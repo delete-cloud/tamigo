@@ -12,9 +12,11 @@ import (
 	"github.com/delete-cloud/tamigo/internal/mcp"
 	"github.com/delete-cloud/tamigo/internal/store"
 	"github.com/delete-cloud/tamigo/internal/ui/files"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 )
 
 func TestHandleMainWindowClose(t *testing.T) {
@@ -122,40 +124,132 @@ func TestTrayIconPNG(t *testing.T) {
 }
 
 func TestBuildTrayMenuItems(t *testing.T) {
-	var showed, openedSettings int
+	var showed, openedLocal, openedSettings int
+	var selectedTab string
+	var openedServer uuid.UUID
+	srvID := uuid.New()
+
 	itemsEN := buildTrayMenuItems(
-		i18n.LocaleEN,
-		true,
-		func() { showed++ },
-		func() { openedSettings++ },
+		traySnapshot{
+			Locale:     i18n.LocaleEN,
+			MCPRunning: true,
+			Machines: []domain.Machine{
+				{ID: srvID, Name: "prod-sg", RemoteAddress: "10.0.0.1", RemotePort: "22"},
+			},
+			Sessions: []traySessionEntry{
+				{TabID: "tab-1", Title: "Local"},
+			},
+		},
+		trayCallbacks{
+			onShow:             func() { showed++ },
+			onNewLocalTerminal: func() { openedLocal++ },
+			onSelectSession:    func(tabID string) { selectedTab = tabID },
+			onOpenServer:       func(machineID uuid.UUID) { openedServer = machineID },
+			onOpenSettings:     func() { openedSettings++ },
+		},
 	)
-	if len(itemsEN) != 6 {
-		t.Fatalf("len(itemsEN) = %d, want 6", len(itemsEN))
+	if len(itemsEN) != 10 {
+		t.Fatalf("len(itemsEN) = %d, want 10", len(itemsEN))
 	}
 	if itemsEN[0].Label != "Show Tamigo" {
 		t.Fatalf("itemsEN[0].Label = %q, want %q", itemsEN[0].Label, "Show Tamigo")
 	}
-	if itemsEN[2].Label != "MCP Server: Running" || !itemsEN[2].Disabled {
-		t.Fatalf("itemsEN[2] = {Label:%q, Disabled:%v}, want Running + Disabled", itemsEN[2].Label, itemsEN[2].Disabled)
+	if itemsEN[1].Label != "New Local Terminal" {
+		t.Fatalf("itemsEN[1].Label = %q, want %q", itemsEN[1].Label, "New Local Terminal")
 	}
-	if itemsEN[3].Label != "Settings…" {
-		t.Fatalf("itemsEN[3].Label = %q, want %q", itemsEN[3].Label, "Settings…")
+	if itemsEN[3].Label != "Active Sessions (1)" || len(itemsEN[3].Submenu) != 1 {
+		t.Fatalf("itemsEN[3] = {Label:%q, Submenu:%d}, want Active Sessions (1) + 1 item", itemsEN[3].Label, len(itemsEN[3].Submenu))
 	}
-	if itemsEN[5].Role != mygo.RoleQuit {
-		t.Fatalf("itemsEN[5].Role = %q, want %q", itemsEN[5].Role, mygo.RoleQuit)
+	if itemsEN[4].Label != "Servers (1)" || len(itemsEN[4].Submenu) != 1 {
+		t.Fatalf("itemsEN[4] = {Label:%q, Submenu:%d}, want Servers (1) + 1 item", itemsEN[4].Label, len(itemsEN[4].Submenu))
 	}
-	itemsEN[0].Click(itemsEN[0], nil)
-	itemsEN[3].Click(itemsEN[3], nil)
-	if showed != 1 || openedSettings != 1 {
-		t.Fatalf("callbacks: showed=%d openedSettings=%d, want 1, 1", showed, openedSettings)
+	if itemsEN[6].Label != "MCP Server: Running" || !itemsEN[6].Disabled {
+		t.Fatalf("itemsEN[6] = {Label:%q, Disabled:%v}, want Running + Disabled", itemsEN[6].Label, itemsEN[6].Disabled)
+	}
+	if itemsEN[7].Label != "Settings…" {
+		t.Fatalf("itemsEN[7].Label = %q, want %q", itemsEN[7].Label, "Settings…")
+	}
+	if itemsEN[9].Role != mygo.RoleQuit {
+		t.Fatalf("itemsEN[9].Role = %q, want %q", itemsEN[9].Role, mygo.RoleQuit)
 	}
 
-	itemsZH := buildTrayMenuItems(i18n.LocaleZHCN, false, func() {}, func() {})
+	itemsEN[0].Click(itemsEN[0], nil)
+	itemsEN[1].Click(itemsEN[1], nil)
+	itemsEN[3].Submenu[0].Click(itemsEN[3].Submenu[0], nil)
+	itemsEN[4].Submenu[0].Click(itemsEN[4].Submenu[0], nil)
+	itemsEN[7].Click(itemsEN[7], nil)
+	if showed != 1 || openedLocal != 1 || openedSettings != 1 || selectedTab != "tab-1" || openedServer != srvID {
+		t.Fatalf("callbacks: showed=%d local=%d settings=%d tab=%q srv=%s", showed, openedLocal, openedSettings, selectedTab, openedServer)
+	}
+
+	itemsZH := buildTrayMenuItems(traySnapshot{
+		Locale:     i18n.LocaleZHCN,
+		MCPRunning: false,
+	}, trayCallbacks{})
+	if len(itemsZH) != 7 {
+		t.Fatalf("len(itemsZH) without sessions/servers = %d, want 7", len(itemsZH))
+	}
 	if itemsZH[0].Label != "显示 Tamigo" {
 		t.Fatalf("itemsZH[0].Label = %q, want %q", itemsZH[0].Label, "显示 Tamigo")
 	}
-	if itemsZH[2].Label != "MCP 服务：已停止" || !itemsZH[2].Disabled {
-		t.Fatalf("itemsZH[2] = {Label:%q, Disabled:%v}, want 已停止 + Disabled", itemsZH[2].Label, itemsZH[2].Disabled)
+	if itemsZH[1].Label != "新建本地终端" {
+		t.Fatalf("itemsZH[1].Label = %q, want %q", itemsZH[1].Label, "新建本地终端")
+	}
+	if itemsZH[3].Label != "MCP 服务：已停止" || !itemsZH[3].Disabled {
+		t.Fatalf("itemsZH[3] = {Label:%q, Disabled:%v}, want 已停止 + Disabled", itemsZH[3].Label, itemsZH[3].Disabled)
+	}
+}
+
+func TestBuildDesktopAppMenu(t *testing.T) {
+	var localCalls, newServerCalls, settingsCalls, sidebarCalls, closeCalls int
+	var navigated []state.Route
+	cb := appMenuCallbacks{
+		onNewLocalTerminal: func() { localCalls++ },
+		onNewServer:        func() { newServerCalls++ },
+		onOpenSettings:     func() { settingsCalls++ },
+		onToggleSidebar:    func() { sidebarCalls++ },
+		onNavigate:         func(route state.Route) { navigated = append(navigated, route) },
+		onCloseTabOrWindow: func() { closeCalls++ },
+	}
+
+	macMenu := buildDesktopAppMenu("darwin", cb)
+	if macMenu == nil {
+		t.Fatal("buildDesktopAppMenu(darwin) returned nil")
+	}
+	items := macMenu.Items()
+	if len(items) != 5 || items[0].Role != mygo.RoleAppMenu {
+		t.Fatalf("macOS top-level menu items = %d (first role=%q), want 5 starting with RoleAppMenu", len(items), items[0].Role)
+	}
+	fileItems := items[1].Submenu
+	viewItems := items[3].Submenu
+	if fileItems[0].Accelerator != "CmdOrCtrl+T" || fileItems[1].Accelerator != "CmdOrCtrl+N" {
+		t.Fatalf("unexpected File accelerators: %q, %q", fileItems[0].Accelerator, fileItems[1].Accelerator)
+	}
+	if viewItems[0].Accelerator != "Ctrl+Cmd+S" {
+		t.Fatalf("macOS Toggle Sidebar accelerator = %q, want Ctrl+Cmd+S", viewItems[0].Accelerator)
+	}
+
+	fileItems[0].Click(fileItems[0], nil)
+	fileItems[1].Click(fileItems[1], nil)
+	fileItems[3].Click(fileItems[3], nil)
+	fileItems[5].Click(fileItems[5], nil)
+	viewItems[0].Click(viewItems[0], nil)
+	viewItems[2].Click(viewItems[2], nil) // Home
+	viewItems[8].Click(viewItems[8], nil) // Files
+	if localCalls != 1 || newServerCalls != 1 || settingsCalls != 1 || closeCalls != 1 || sidebarCalls != 1 {
+		t.Fatalf("menu callbacks: local=%d srv=%d settings=%d close=%d sidebar=%d", localCalls, newServerCalls, settingsCalls, closeCalls, sidebarCalls)
+	}
+	if len(navigated) != 2 || navigated[0] != state.RouteHome || navigated[1] != state.RouteFiles {
+		t.Fatalf("navigated = %+v, want [home files]", navigated)
+	}
+
+	linuxMenu := buildDesktopAppMenu("linux", cb)
+	linuxItems := linuxMenu.Items()
+	if len(linuxItems) != 4 || linuxItems[0].Label != "File" {
+		t.Fatalf("linux top-level menu items = %d (first=%q), want 4 starting with File", len(linuxItems), linuxItems[0].Label)
+	}
+	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" {
+		t.Fatalf("linux Toggle Sidebar accelerator = %q, want Ctrl+Shift+S", linuxItems[2].Submenu[0].Accelerator)
 	}
 }
 
@@ -171,17 +265,11 @@ func TestBackgroundApprovalWakeAndTrayRefreshHooks(t *testing.T) {
 	}()
 
 	var wakeCalls int
-	var trayUpdates []struct {
-		loc i18n.Locale
-		mcp bool
-	}
+	var trayUpdates []traySnapshot
 	hooks := rootViewHooks{
 		onApprovalWake: func() { wakeCalls++ },
-		onTraySync: func(loc i18n.Locale, mcpRunning bool) {
-			trayUpdates = append(trayUpdates, struct {
-				loc i18n.Locale
-				mcp bool
-			}{loc: loc, mcp: mcpRunning})
+		onTraySync: func(snap traySnapshot) {
+			trayUpdates = append(trayUpdates, snap)
 		},
 	}
 
@@ -246,7 +334,7 @@ func TestBackgroundApprovalWakeAndTrayRefreshHooks(t *testing.T) {
 		t.Fatalf("SetLocale: %v", err)
 	}
 	tt.Frame()
-	if len(trayUpdates) <= prevCount || trayUpdates[len(trayUpdates)-1].loc != i18n.LocaleZHCN {
+	if len(trayUpdates) <= prevCount || trayUpdates[len(trayUpdates)-1].Locale != i18n.LocaleZHCN {
 		t.Fatalf("expected tray sync after locale switch, got %+v", trayUpdates)
 	}
 }

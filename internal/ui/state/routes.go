@@ -70,6 +70,7 @@ type ToastMessage struct {
 type TerminalRequest struct {
 	ID            uint64
 	MachineID     uuid.UUID
+	Local         bool
 	SnippetCode   string
 	ReuseExisting bool
 	RequestedAt   time.Time

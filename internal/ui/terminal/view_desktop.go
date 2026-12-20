@@ -46,10 +46,11 @@ func tamigoTerminalTheme() *pluginterm.Theme {
 	}
 }
 
-// newPlatformRenderer constructs a Ghostty GPU terminal view attached to conn,
-// wired with OSC 7 working-directory tracking and strict OSC 52 clipboard-read denial.
+// newPlatformRenderer constructs a Ghostty GPU terminal view attached to conn
+// (or a native local shell PTY when cb.Local is true), wired with OSC 7
+// working-directory tracking and strict OSC 52 clipboard-read denial.
 func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
-	if conn == nil {
+	if conn == nil && !cb.Local {
 		return nil, fmt.Errorf("terminal: PTY connection must not be nil")
 	}
 
@@ -60,13 +61,14 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 
 	termTheme := tamigoTerminalTheme()
 	opts := pluginterm.Options{
-		Conn: conn,
+		Conn:             conn,
+		ShellIntegration: cb.Local,
 		Font: pluginterm.Font{
 			Size: fontSize,
 		},
 		Theme:     termTheme,
 		DarkTheme: termTheme,
-		// OSC 52 clipboard guard: allow program writes if needed, strictly deny silent reads.
+		// OSC 52 clipboard guard: strictly deny silent reads; writes follow user preference.
 		ClipboardRead: pluginterm.ClipboardDeny,
 		OnDirChange: func(dir string) {
 			if cb.OnDirChange != nil {

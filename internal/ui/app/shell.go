@@ -325,61 +325,92 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 	filesCtrl := files.Shared(app)
 
 	ui.ZStack().Style(shellRootStyle).Children(func() {
-		// Detail content column sits to the right of the floating sidebar card (SidebarSpan = 232pt).
-		// Always uses opaque CWindow fill so only the floating sidebar area reveals native VibrancySidebar.
+		// Detail content column sits to the right of the floating sidebar card (SidebarSpan = 232pt),
+		// expanding to full width when the user collapses the sidebar (Toggle Sidebar / Ctrl+Cmd+S).
 		ui.Box().Style(
 			s.Position(s.Absolute),
 			s.Top(0),
 			s.Right(0),
 			s.Bottom(0),
-			s.Left(theme.SidebarSpan),
+			s.Left(func() s.Length {
+				if app.SidebarCollapsed.Get() {
+					return s.Px(0)
+				}
+				return s.Px(theme.SidebarSpan)
+			}),
 			s.Background(theme.CWindow),
 			s.Overflow(s.Clip),
 		).Children(func() {
 			renderActivePage(app, pages)
 		})
 
-		// Floating 216pt rounded-18 glass sidebar card (inset 8pt on top, left, bottom).
-		sidebarAttrs := []s.Attr{
-			s.Position(s.Absolute),
-			s.Top(theme.SidebarInset),
-			s.Left(theme.SidebarInset),
-			s.Bottom(theme.SidebarInset),
-			s.Width(theme.SidebarWidth),
-			s.Radius(theme.RadiusCard),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(0.5),
-			s.BorderColor(s.Palette.Border),
-			s.Overflow(s.Clip),
-			s.When(func() bool { return !glassActive.Get() }, s.Shadow(s.BoxShadow{Y: 3, Blur: 16, Color: theme.CCardShadow})),
-		}
-		ui.Column().Style(sidebarAttrs...).Children(func() {
-			// Traffic-light safe drag header inside the top of the floating sidebar card.
-			ui.Row().DragWindow().Style(
-				s.Width(s.Fill),
-				s.Shrink(0),
-				s.Height(func() float32 {
-					b := ui.Current().TitleBar().Get().Bottom
-					if b > 36 {
-						return b + 4
+		// When sidebar is collapsed, keep a compact floating toggle button in the top-left titlebar inset.
+		ui.Show(app.SidebarCollapsed.Get, func() {
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(10),
+				s.Left(func() s.Length {
+					left := ui.Current().TitleBar().Get().Left
+					if left > 0 {
+						return s.Px(left + 6)
 					}
-					return 44
+					return s.Px(12)
 				}),
-				s.PaddingX(14),
-				s.Align(s.Center),
-				s.Justify(s.End),
+				s.ZIndex(40),
 			).Children(func() {
-				ui.Show(func() bool { return ui.Current().TitleBar().Get().Left == 0 }, func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-						theme.SymbolTile(theme.IconSquareTerminal, 22, true)
-						ui.Text(func() string { return app.T(i18n.KeyAppName) }).Style(
-							s.FontSize(theme.FontBody),
-							s.FontWeight(s.Bold),
-							s.TextColor(s.Palette.Text),
-						)
-					})
+				theme.IconButton(theme.IconPanelLeft, "Show Sidebar", theme.ButtonGhost, theme.ButtonSmall, func() {
+					app.ToggleSidebar()
 				})
 			})
+		})
+
+		// Floating 216pt rounded-18 glass sidebar card (inset 8pt on top, left, bottom).
+		ui.Show(func() bool { return !app.SidebarCollapsed.Get() }, func() {
+			sidebarAttrs := []s.Attr{
+				s.Position(s.Absolute),
+				s.Top(theme.SidebarInset),
+				s.Left(theme.SidebarInset),
+				s.Bottom(theme.SidebarInset),
+				s.Width(theme.SidebarWidth),
+				s.Radius(theme.RadiusCard),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(0.5),
+				s.BorderColor(s.Palette.Border),
+				s.Overflow(s.Clip),
+				s.When(func() bool { return !glassActive.Get() }, s.Shadow(s.BoxShadow{Y: 3, Blur: 16, Color: theme.CCardShadow})),
+			}
+			ui.Column().Style(sidebarAttrs...).Children(func() {
+				// Traffic-light safe drag header inside the top of the floating sidebar card.
+				ui.Row().DragWindow().Style(
+					s.Width(s.Fill),
+					s.Shrink(0),
+					s.Height(func() float32 {
+						b := ui.Current().TitleBar().Get().Bottom
+						if b > 36 {
+							return b + 4
+						}
+						return 44
+					}),
+					s.PaddingX(14),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+				).Children(func() {
+					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+						ui.Show(func() bool { return ui.Current().TitleBar().Get().Left == 0 }, func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+								theme.SymbolTile(theme.IconSquareTerminal, 22, true)
+								ui.Text(func() string { return app.T(i18n.KeyAppName) }).Style(
+									s.FontSize(theme.FontBody),
+									s.FontWeight(s.Bold),
+									s.TextColor(s.Palette.Text),
+								)
+							})
+						})
+					})
+					theme.IconButton(theme.IconPanelLeft, "Hide Sidebar", theme.ButtonGhost, theme.ButtonSmall, func() {
+						app.ToggleSidebar()
+					})
+				})
 
 			// Scrollable main navigation list: Home · Manage · Sessions.
 			ui.ScrollView().Scrollbars(false).Style(
@@ -414,7 +445,30 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 					})
 
 					ui.Show(func() bool { return ownersKey.Get() != "" }, func() {
-						renderSidebarHeader(func() string { return app.T(i18n.KeyNavSessions) })
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+							renderSidebarHeader(func() string { return app.T(i18n.KeyNavSessions) })
+							ui.Show(func() bool { return len(owners.Get()) > 1 || len(termCtrl.Tabs.Get()) > 1 }, func() {
+								theme.IconButton(theme.IconX, app.TPeek(i18n.KeyShellCloseAllSessions), theme.ButtonGhost, theme.ButtonSmall, func() {
+									for _, tab := range termCtrl.Tabs.Peek() {
+										termCtrl.CloseTab(tab.ID)
+									}
+									for _, mid := range app.OpenMonitorIDs.Peek() {
+										app.CloseMonitorForMachine(mid)
+									}
+									if filesCtrl != nil {
+										for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
+											if pane != nil && pane.Kind.Peek() == files.PaneRemote && pane.MachineID.Peek() != uuid.Nil {
+												filesCtrl.DisconnectPane(pane)
+											}
+										}
+									}
+									app.SetActiveSessionMachine(nil)
+									if app.ActiveRoute.Peek().IsSession() {
+										app.Navigate(state.RouteHome)
+									}
+								})
+							})
+						})
 						ui.DynamicOn(ownersKey.Get, func(_ string) {
 							list := owners.Peek()
 							ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
@@ -443,6 +497,7 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 					label: func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) },
 				})
 			})
+		})
 		})
 	})
 }
@@ -569,10 +624,30 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 		}
 	}
 
+	closeOwner := func() {
+		for _, tab := range owner.terminals {
+			termCtrl.CloseTab(tab.ID)
+		}
+		if owner.hasMon {
+			app.CloseMonitorForMachine(owner.machineID)
+		}
+		if filesCtrl != nil && owner.machineID != uuid.Nil {
+			for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
+				if pane != nil && pane.Kind.Peek() == files.PaneRemote && pane.MachineID.Peek() == owner.machineID {
+					filesCtrl.DisconnectPane(pane)
+				}
+			}
+		}
+		if cur := app.ActiveSessionMachineID.Peek(); (cur != nil && *cur == owner.machineID) || (cur == nil && owner.machineID == uuid.Nil) {
+			app.SetActiveSessionMachine(nil)
+			app.Navigate(state.RouteHome)
+		}
+	}
+
 	row := ui.ButtonBase().Style(
 		sidebarRowBaseStyle,
 		s.PaddingLeft(11),
-		s.PaddingRight(10),
+		s.PaddingRight(6),
 		s.Gap(theme.S2),
 		s.Background(func() s.Color {
 			if isOwnerSelected() {
@@ -582,35 +657,19 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 		}),
 		s.When(func() bool { return !isOwnerSelected() }, s.Hover(s.Background(theme.CFill6))),
 	).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
-		m.Item(app.TPeek(i18n.KeyNavTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
-			app.SwitchServerTool(owner.machineID, state.ToolTerminal)
-		})
-		m.Item(app.TPeek(i18n.KeyNavFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
-			app.SwitchServerTool(owner.machineID, state.ToolFiles)
-		})
-		m.Item(app.TPeek(i18n.KeyNavMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
-			app.SwitchServerTool(owner.machineID, state.ToolMonitor)
-		})
-		m.Separator()
-		m.Item(app.TPeek(i18n.KeyShellCloseAllSessions)).Danger().OnClick(func() {
-			for _, tab := range owner.terminals {
-				termCtrl.CloseTab(tab.ID)
-			}
-			if owner.hasMon {
-				app.CloseMonitorForMachine(owner.machineID)
-			}
-			if filesCtrl != nil {
-				for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
-					if pane != nil && pane.Kind.Peek() == files.PaneRemote && pane.MachineID.Peek() == owner.machineID {
-						filesCtrl.DisconnectPane(pane)
-					}
-				}
-			}
-			if cur := app.ActiveSessionMachineID.Peek(); cur != nil && *cur == owner.machineID {
-				app.SetActiveSessionMachine(nil)
-				app.Navigate(state.RouteHome)
-			}
-		})
+		if owner.machineID != uuid.Nil {
+			m.Item(app.TPeek(i18n.KeyNavTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+				app.SwitchServerTool(owner.machineID, state.ToolTerminal)
+			})
+			m.Item(app.TPeek(i18n.KeyNavFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+				app.SwitchServerTool(owner.machineID, state.ToolFiles)
+			})
+			m.Item(app.TPeek(i18n.KeyNavMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+				app.SwitchServerTool(owner.machineID, state.ToolMonitor)
+			})
+			m.Separator()
+		}
+		m.Item(app.TPeek(i18n.KeyShellCloseAllSessions)).Danger().OnClick(closeOwner)
 	})
 
 	row.Children(func() {
@@ -627,7 +686,7 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 			s.Grow(1),
 			s.MinWidth(0),
 		)
-		ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(3), s.Shrink(0)).Children(func() {
 			if len(owner.terminals) > 0 {
 				theme.Icon(theme.IconSquareTerminal, 11, s.Palette.TextMuted)
 			}
@@ -637,6 +696,18 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 			if owner.hasMon {
 				theme.Icon(theme.IconActivity, 11, s.Palette.TextMuted)
 			}
+			ui.ButtonBase().Label("Close "+owner.title).Tooltip(app.TPeek(i18n.KeyShellCloseAllSessions)).Style(
+				s.Width(18),
+				s.Height(18),
+				s.Radius(5),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.Background(s.Transparent),
+				s.Hover(s.Background(theme.CFill11)),
+			).OnClick(closeOwner).Children(func() {
+				theme.Icon(theme.IconX, 10, s.Palette.TextMuted)
+			})
 		})
 	})
 
@@ -650,7 +721,7 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 			ui.ButtonBase().Style(
 				sidebarRowBaseStyle,
 				s.PaddingLeft(23),
-				s.PaddingRight(10),
+				s.PaddingRight(6),
 				s.Gap(6),
 				s.Background(func() s.Color {
 					if isTabSelected() {
@@ -660,8 +731,12 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 				}),
 				s.When(func() bool { return !isTabSelected() }, s.Hover(s.Background(theme.CFill6))),
 			).OnClick(func() {
-				id := owner.machineID
-				app.SetActiveSessionMachine(&id)
+				if owner.machineID != uuid.Nil {
+					id := owner.machineID
+					app.SetActiveSessionMachine(&id)
+				} else {
+					app.SetActiveSessionMachine(nil)
+				}
 				termCtrl.SelectTab(tab.ID)
 				app.Navigate(state.RouteTerminal)
 			}).ContextMenu(func(m *ui.Menu) {
@@ -697,6 +772,21 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 					s.Grow(1),
 					s.MinWidth(0),
 				)
+				ui.ButtonBase().Label("Close tab "+tab.ID).Tooltip(app.TPeek(i18n.KeyShellCloseTerminal)).Style(
+					s.Width(18),
+					s.Height(18),
+					s.Radius(5),
+					s.Shrink(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Cursor(s.CursorPointer),
+					s.Background(s.Transparent),
+					s.Hover(s.Background(theme.CFill11)),
+				).OnClick(func() {
+					termCtrl.CloseTab(tab.ID)
+				}).Children(func() {
+					theme.Icon(theme.IconX, 10, s.Palette.TextMuted)
+				})
 			})
 		}
 	}

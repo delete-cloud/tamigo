@@ -134,6 +134,9 @@ func buildMobileTerminalHTML(sessionID string, fontSize int) string {
 }
 
 func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error) {
+	if cb.Local {
+		return nil, fmt.Errorf("terminal: local shell is desktop only")
+	}
 	if conn == nil {
 		return nil, fmt.Errorf("terminal: PTY connection must not be nil")
 	}

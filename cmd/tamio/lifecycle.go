@@ -2,20 +2,54 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"log"
 	"runtime"
+	"strings"
 
+	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/egoist/mygo"
+	"github.com/google/uuid"
 )
+
+type traySessionEntry struct {
+	TabID string
+	Title string
+}
+
+type traySnapshot struct {
+	Locale     i18n.Locale
+	MCPRunning bool
+	Machines   []domain.Machine
+	Sessions   []traySessionEntry
+}
+
+type trayCallbacks struct {
+	onShow             func()
+	onNewLocalTerminal func()
+	onSelectSession    func(tabID string)
+	onOpenServer       func(machineID uuid.UUID)
+	onOpenSettings     func()
+}
+
+type appMenuCallbacks struct {
+	onNewLocalTerminal func()
+	onNewServer        func()
+	onOpenSettings     func()
+	onToggleSidebar    func()
+	onNavigate         func(route state.Route)
+	onCloseTabOrWindow func()
+}
 
 type rootViewHooks struct {
 	onApprovalWake func()
-	onTraySync     func(loc i18n.Locale, mcpRunning bool)
+	onTraySync     func(snap traySnapshot)
 }
 
 func isDesktopOS(goos string) bool {
@@ -71,67 +105,229 @@ func wakeMainWindowForApproval(win *mygo.Window) {
 	}
 }
 
-func buildTrayMenuItems(
-	loc i18n.Locale,
-	mcpRunning bool,
-	onShow func(),
-	onOpenSettings func(),
-) []*mygo.MenuItem {
+func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 	showLabel := "Show Tamigo"
+	localTermLabel := "New Local Terminal"
+	sessionsLabel := "Active Sessions"
+	serversLabel := "Servers"
 	settingsLabel := "Settings…"
 	mcpStatus := "MCP Server: Stopped"
-	if mcpRunning {
+	if snap.MCPRunning {
 		mcpStatus = "MCP Server: Running"
 	}
-	if loc == i18n.LocaleZHCN {
+	if snap.Locale == i18n.LocaleZHCN {
 		showLabel = "显示 Tamigo"
+		localTermLabel = "新建本地终端"
+		sessionsLabel = "活动会话"
+		serversLabel = "服务器"
 		settingsLabel = "设置…"
 		mcpStatus = "MCP 服务：已停止"
-		if mcpRunning {
+		if snap.MCPRunning {
 			mcpStatus = "MCP 服务：运行中"
 		}
 	}
-	return []*mygo.MenuItem{
+
+	items := []*mygo.MenuItem{
 		{
 			Label: showLabel,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if onShow != nil {
-					onShow()
+				if cb.onShow != nil {
+					cb.onShow()
+				}
+			},
+		},
+		{
+			Label: localTermLabel,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if cb.onNewLocalTerminal != nil {
+					cb.onNewLocalTerminal()
 				}
 			},
 		},
 		mygo.Separator(),
-		{
+	}
+
+	if len(snap.Sessions) > 0 {
+		sub := make([]*mygo.MenuItem, 0, len(snap.Sessions))
+		for _, sess := range snap.Sessions {
+			tabID := sess.TabID
+			title := strings.TrimSpace(sess.Title)
+			if title == "" {
+				title = "Session"
+			}
+			sub = append(sub, &mygo.MenuItem{
+				Label: title,
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onSelectSession != nil {
+						cb.onSelectSession(tabID)
+					}
+				},
+			})
+		}
+		items = append(items, &mygo.MenuItem{
+			Label:   fmt.Sprintf("%s (%d)", sessionsLabel, len(snap.Sessions)),
+			Submenu: sub,
+		})
+	}
+
+	if len(snap.Machines) > 0 {
+		limit := min(len(snap.Machines), 25)
+		sub := make([]*mygo.MenuItem, 0, limit)
+		for _, m := range snap.Machines[:limit] {
+			mid := m.ID
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = strings.TrimSpace(m.RemoteAddress)
+			}
+			if flag := theme.Flag(name); flag != "" {
+				name = flag + " " + name
+			}
+			sub = append(sub, &mygo.MenuItem{
+				Label: name,
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onOpenServer != nil {
+						cb.onOpenServer(mid)
+					}
+				},
+			})
+		}
+		items = append(items, &mygo.MenuItem{
+			Label:   fmt.Sprintf("%s (%d)", serversLabel, len(snap.Machines)),
+			Submenu: sub,
+		})
+	}
+
+	if len(snap.Sessions) > 0 || len(snap.Machines) > 0 {
+		items = append(items, mygo.Separator())
+	}
+
+	items = append(items,
+		&mygo.MenuItem{
 			Label:    mcpStatus,
 			Disabled: true,
 		},
-		{
+		&mygo.MenuItem{
 			Label: settingsLabel,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if onOpenSettings != nil {
-					onOpenSettings()
+				if cb.onOpenSettings != nil {
+					cb.onOpenSettings()
 				}
 			},
 		},
 		mygo.Separator(),
-		{Role: mygo.RoleQuit},
-	}
+		&mygo.MenuItem{Role: mygo.RoleQuit},
+	)
+	return items
 }
 
-func setupDesktopTray(
-	st *state.AppState,
-	onShow func(),
-	onOpenSettings func(),
-) *mygo.Tray {
+func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
+	sidebarAccel := "Ctrl+Shift+S"
+	if goos == "darwin" {
+		sidebarAccel = "Ctrl+Cmd+S"
+	}
+
+	navItem := func(label, accel string, route state.Route) *mygo.MenuItem {
+		return &mygo.MenuItem{
+			Label:       label,
+			Accelerator: accel,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if cb.onNavigate != nil {
+					cb.onNavigate(route)
+				}
+			},
+		}
+	}
+
+	fileMenu := &mygo.MenuItem{
+		Label: "File",
+		Submenu: []*mygo.MenuItem{
+			{
+				Label:       "New Local Terminal",
+				Accelerator: "CmdOrCtrl+T",
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onNewLocalTerminal != nil {
+						cb.onNewLocalTerminal()
+					}
+				},
+			},
+			{
+				Label:       "New Server…",
+				Accelerator: "CmdOrCtrl+N",
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onNewServer != nil {
+						cb.onNewServer()
+					}
+				},
+			},
+			mygo.Separator(),
+			{
+				Label:       "Settings…",
+				Accelerator: "CmdOrCtrl+,",
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onOpenSettings != nil {
+						cb.onOpenSettings()
+					}
+				},
+			},
+			mygo.Separator(),
+			{
+				Label:       "Close",
+				Accelerator: "CmdOrCtrl+W",
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onCloseTabOrWindow != nil {
+						cb.onCloseTabOrWindow()
+					}
+				},
+			},
+		},
+	}
+
+	viewMenu := &mygo.MenuItem{
+		Label: "View",
+		Submenu: []*mygo.MenuItem{
+			{
+				Label:       "Toggle Sidebar",
+				Accelerator: sidebarAccel,
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onToggleSidebar != nil {
+						cb.onToggleSidebar()
+					}
+				},
+			},
+			mygo.Separator(),
+			navItem("Home", "CmdOrCtrl+1", state.RouteHome),
+			navItem("Servers", "CmdOrCtrl+2", state.RouteServers),
+			navItem("Identities", "CmdOrCtrl+3", state.RouteIdentities),
+			navItem("Snippets", "CmdOrCtrl+4", state.RouteSnippets),
+			navItem("Port Forwards", "CmdOrCtrl+5", state.RoutePortForward),
+			navItem("Terminal", "CmdOrCtrl+6", state.RouteTerminal),
+			navItem("Files", "CmdOrCtrl+7", state.RouteFiles),
+		},
+	}
+
+	items := []*mygo.MenuItem{}
+	if goos == "darwin" {
+		items = append(items, &mygo.MenuItem{Role: mygo.RoleAppMenu})
+	}
+	items = append(items,
+		fileMenu,
+		&mygo.MenuItem{Role: mygo.RoleEditMenu},
+		viewMenu,
+		&mygo.MenuItem{Role: mygo.RoleWindowMenu},
+	)
+	return mygo.NewMenu(items)
+}
+
+func setupDesktopTray(st *state.AppState, cb trayCallbacks) *mygo.Tray {
 	if !isDesktopOS(runtime.GOOS) {
 		return nil
 	}
-	menu := mygo.NewMenu(buildTrayMenuItems(
-		st.Locale.Peek(),
-		st.MCPRunning.Peek(),
-		onShow,
-		onOpenSettings,
-	))
+	snap := traySnapshot{
+		Locale:     st.Locale.Peek(),
+		MCPRunning: st.MCPRunning.Peek(),
+		Machines:   st.Machines.Peek(),
+	}
+	menu := mygo.NewMenu(buildTrayMenuItems(snap, cb))
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:             "tamigo.tray",
 		Icon:           trayIconPNG(),
@@ -144,8 +340,8 @@ func setupDesktopTray(
 		return nil
 	}
 	tray.SetAccessibilityLabel("Tamigo")
-	if runtime.GOOS != "darwin" {
-		tray.OnClick(onShow)
+	if runtime.GOOS != "darwin" && cb.onShow != nil {
+		tray.OnClick(cb.onShow)
 	}
 	return tray
 }
@@ -169,13 +365,10 @@ func trayIconPNG() []byte {
 	}
 
 	// Rounded outer terminal frame (3px stroke, inset from edges for 16pt menu bar balance).
-	// Top and bottom horizontal edges (trimmed corners).
 	fillRect(6, 5, 26, 8)
 	fillRect(6, 24, 26, 27)
-	// Left and right vertical edges.
 	fillRect(3, 8, 6, 24)
 	fillRect(26, 8, 29, 24)
-	// Rounded corner pixels.
 	for _, pt := range [][2]int{
 		{4, 7}, {5, 6}, {5, 7},
 		{27, 7}, {26, 6}, {26, 7},

@@ -63,6 +63,7 @@ type AppState struct {
 	SyncStatus        *ui.Signal[SyncStatusInfo]
 	Locale            *ui.Signal[i18n.Locale]
 	ActiveRoute            *ui.Signal[Route]
+	SidebarCollapsed       *ui.Signal[bool]
 	SelectedMachineID      *ui.Signal[*uuid.UUID]
 	ActiveSessionMachineID *ui.Signal[*uuid.UUID]
 	OpenMonitorIDs         *ui.Signal[[]uuid.UUID]
@@ -188,6 +189,7 @@ func NewAppState(opts Options) (*AppState, error) {
 		SyncStatus:        ui.NewSignalFunc(SyncStatusInfo{Status: domain.BackupStatusOff}, nil),
 		Locale:            ui.NewSignal(cat.Locale()),
 		ActiveRoute:            ui.NewSignal(RouteHome),
+		SidebarCollapsed:       ui.NewSignal(false),
 		SelectedMachineID:      ui.NewSignal[*uuid.UUID](nil),
 		ActiveSessionMachineID: ui.NewSignal[*uuid.UUID](nil),
 		OpenMonitorIDs:         ui.NewSignalFunc([]uuid.UUID{}, nil),
@@ -1090,6 +1092,62 @@ func (s *AppState) ConsumeSFTPRequests() []SFTPRequest {
 		s.SFTPRequests.Set(snap)
 	})
 	return out
+}
+
+// ToggleSidebar collapses or expands the desktop navigation sidebar.
+func (s *AppState) ToggleSidebar() {
+	s.post(func() {
+		s.SidebarCollapsed.Set(!s.SidebarCollapsed.Peek())
+	})
+}
+
+// OpenLocalTerminal enqueues a local shell terminal request and switches to RouteTerminal.
+func (s *AppState) OpenLocalTerminal() {
+	req := TerminalRequest{
+		ID:          s.seq.Add(1),
+		Local:       true,
+		RequestedAt: time.Now().UTC(),
+	}
+	s.reqMu.Lock()
+	s.pendingTermReqs = append(s.pendingTermReqs, req)
+	snap := append([]TerminalRequest(nil), s.pendingTermReqs...)
+	s.reqMu.Unlock()
+
+	s.post(func() {
+		s.TerminalRequests.Set(snap)
+		s.ActiveSessionMachineID.Set(nil)
+		s.ActiveRoute.Set(RouteTerminal)
+	})
+}
+
+// ForgetKnownHostForMachine removes any TOFU known_host entry matching m's address and port.
+// Returns true if an entry was found and removed.
+func (s *AppState) ForgetKnownHostForMachine(m domain.Machine) (bool, error) {
+	addr := strings.TrimSpace(m.RemoteAddress)
+	if addr == "" {
+		return false, nil
+	}
+	port := strings.TrimSpace(m.RemotePort)
+	if port == "" {
+		port = "22"
+	}
+	canonical := fmt.Sprintf("[%s]:%s", addr, port)
+	plain := fmt.Sprintf("%s:%s", addr, port)
+	removed := false
+	for _, kh := range s.vault.KnownHosts() {
+		name := strings.TrimSpace(kh.Name)
+		if strings.EqualFold(name, canonical) || strings.EqualFold(name, plain) || (port == "22" && strings.EqualFold(name, addr)) {
+			if err := s.vault.DeleteKnownHost(kh.ID); err != nil {
+				return removed, err
+			}
+			removed = true
+		}
+	}
+	if removed {
+		s.refreshKnownHosts()
+		s.scheduleAutoSyncIfEnabled()
+	}
+	return removed, nil
 }
 
 // OpenMonitorForMachine adds machineID to OpenMonitorIDs (if not already present)

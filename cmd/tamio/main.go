@@ -24,6 +24,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/vault"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 )
 
 const defaultAppVersion = "0.1.8"
@@ -123,8 +124,26 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 			})
 		}
 		if hooks.onTraySync != nil {
+			termCtrl := terminal.Shared(st)
 			ui.Effect(func() {
-				hooks.onTraySync(st.Locale.Get(), st.MCPRunning.Get())
+				tabs := termCtrl.Tabs.Get()
+				sessions := make([]traySessionEntry, 0, len(tabs))
+				for _, tab := range tabs {
+					title := strings.TrimSpace(tab.Title.Get())
+					if title == "" {
+						title = tab.HostLabel
+					}
+					sessions = append(sessions, traySessionEntry{
+						TabID: tab.ID,
+						Title: title,
+					})
+				}
+				hooks.onTraySync(traySnapshot{
+					Locale:     st.Locale.Get(),
+					MCPRunning: st.MCPRunning.Get(),
+					Machines:   st.Machines.Get(),
+					Sessions:   sessions,
+				})
 			})
 		}
 		app.Shell(st, pages)
@@ -187,9 +206,63 @@ func main() {
 			st.Navigate(state.RouteSettings)
 			showMainWindow(mainWin)
 		}
+		onNewLocalTerminal := func() {
+			st.OpenLocalTerminal()
+			showMainWindow(mainWin)
+		}
+		onSelectSession := func(tabID string) {
+			termCtrl := terminal.Shared(st)
+			termCtrl.SelectTab(tabID)
+			st.Navigate(state.RouteTerminal)
+			showMainWindow(mainWin)
+		}
+		onOpenServer := func(machineID uuid.UUID) {
+			st.OpenTerminalForMachine(machineID)
+			showMainWindow(mainWin)
+		}
 
-		tray = setupDesktopTray(st, onShow, onOpenSettings)
+		trayCB := trayCallbacks{
+			onShow:             onShow,
+			onNewLocalTerminal: onNewLocalTerminal,
+			onSelectSession:    onSelectSession,
+			onOpenServer:       onOpenServer,
+			onOpenSettings:     onOpenSettings,
+		}
+		tray = setupDesktopTray(st, trayCB)
 		keepAlive := shouldKeepAliveOnClose(runtime.GOOS, tray != nil)
+
+		if isDesktopOS(runtime.GOOS) {
+			mygo.App.SetMenu(buildDesktopAppMenu(runtime.GOOS, appMenuCallbacks{
+				onNewLocalTerminal: onNewLocalTerminal,
+				onNewServer: func() {
+					st.Navigate(state.RouteServers)
+					servers.OpenEditor(st, nil)
+					showMainWindow(mainWin)
+				},
+				onOpenSettings:  onOpenSettings,
+				onToggleSidebar: st.ToggleSidebar,
+				onNavigate: func(route state.Route) {
+					st.Navigate(route)
+					showMainWindow(mainWin)
+				},
+				onCloseTabOrWindow: func() {
+					if st.ActiveRoute.Peek() == state.RouteTerminal {
+						termCtrl := terminal.Shared(st)
+						if tab := termCtrl.ActiveTab(); tab != nil {
+							termCtrl.CloseTab(tab.ID)
+							return
+						}
+					}
+					if mainWin != nil {
+						if keepAlive {
+							mainWin.Hide()
+						} else {
+							mainWin.Close()
+						}
+					}
+				},
+			}))
+		}
 
 		if keepAlive {
 			// Keep the process alive in the Dock / tray when the window is closed so
@@ -213,8 +286,8 @@ func main() {
 				wakeMainWindowForApproval(mainWin)
 			}
 			if tray != nil {
-				hooks.onTraySync = func(loc i18n.Locale, mcpRunning bool) {
-					tray.SetMenu(mygo.NewMenu(buildTrayMenuItems(loc, mcpRunning, onShow, onOpenSettings)))
+				hooks.onTraySync = func(snap traySnapshot) {
+					tray.SetMenu(mygo.NewMenu(buildTrayMenuItems(snap, trayCB)))
 				}
 			}
 		}

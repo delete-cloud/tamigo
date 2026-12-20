@@ -61,6 +61,7 @@ type DialPTYFunc func(ctx context.Context, machineID uuid.UUID) (PTYConn, io.Clo
 type Tab struct {
 	ID             string
 	MachineID      uuid.UUID
+	IsLocal        bool
 	HostLabel      string
 	PendingSnippet string
 
@@ -244,6 +245,39 @@ func (c *Controller) defaultDialPTY(ctx context.Context, machineID uuid.UUID) (P
 	return pty, client, nil
 }
 
+// OpenLocalTab opens a new native local shell terminal tab (desktop only).
+func (c *Controller) OpenLocalTab() *Tab {
+	label := "Local Terminal"
+	if c.app != nil && c.app.Locale.Peek() == "zh-CN" {
+		label = "本地终端"
+	}
+	tab := &Tab{
+		ID:            fmt.Sprintf("tab-%d", c.seq.Add(1)),
+		MachineID:     uuid.Nil,
+		IsLocal:       true,
+		HostLabel:     label,
+		Title:         ui.NewSignal(label),
+		Status:        ui.NewSignal(StatusConnecting),
+		StatusMessage: ui.NewSignal("Starting local shell…"),
+		CurrentDir:    ui.NewSignal(""),
+		HostKeyPrompt: ui.NewSignal[*HostKeyPrompt](nil),
+		Renderer:      ui.NewSignal[TerminalRenderer](nil),
+	}
+
+	cur := append([]*Tab(nil), c.Tabs.Peek()...)
+	cur = append(cur, tab)
+	c.Tabs.Set(cur)
+	c.ActiveTabID.Set(tab.ID)
+	c.QuickConnect.Set(false)
+
+	if c.app != nil {
+		c.app.SetActiveSessionMachine(nil)
+	}
+
+	go c.connectTab(tab)
+	return tab
+}
+
 // OpenTab creates a new terminal tab for machineID, activates it, and begins connecting.
 func (c *Controller) OpenTab(machineID uuid.UUID, snippetCode string) *Tab {
 	return c.OpenOrFocusTab(machineID, snippetCode, false)
@@ -360,50 +394,59 @@ func (c *Controller) connectTab(tab *Tab) {
 		tab.StatusMessage.Set("Connecting…")
 	})
 
-	ptyConn, sshCloser, err := c.dialPTY(dialCtx, tab.MachineID)
-	if err != nil {
-		if dialCtx.Err() != nil || !isCurrent() {
-			return
-		}
-		var hkErr *tssh.HostKeyError
-		if errors.As(err, &hkErr) {
-			mismatch := errors.Is(err, tssh.ErrHostKeyMismatch)
-			prompt := &HostKeyPrompt{
-				Host:     hkErr.Host,
-				Port:     hkErr.Port,
-				Mismatch: mismatch,
-				Saved:    hkErr.Saved,
-				Offered:  hkErr.Offered,
-				Message:  hkErr.Error(),
+	var (
+		ptyConn   PTYConn
+		sshCloser io.Closer
+		err       error
+	)
+	if !tab.IsLocal {
+		ptyConn, sshCloser, err = c.dialPTY(dialCtx, tab.MachineID)
+		if err != nil {
+			if dialCtx.Err() != nil || !isCurrent() {
+				return
+			}
+			var hkErr *tssh.HostKeyError
+			if errors.As(err, &hkErr) {
+				mismatch := errors.Is(err, tssh.ErrHostKeyMismatch)
+				prompt := &HostKeyPrompt{
+					Host:     hkErr.Host,
+					Port:     hkErr.Port,
+					Mismatch: mismatch,
+					Saved:    hkErr.Saved,
+					Offered:  hkErr.Offered,
+					Message:  hkErr.Error(),
+				}
+				c.post(func() {
+					if !isCurrent() {
+						return
+					}
+					tab.HostKeyPrompt.Set(prompt)
+					tab.Status.Set(StatusHostKeyPrompt)
+					if mismatch {
+						tab.StatusMessage.Set("Host key mismatch — connection refused")
+					} else {
+						tab.StatusMessage.Set("Verify server host key fingerprint")
+					}
+				})
+				return
 			}
 			c.post(func() {
 				if !isCurrent() {
 					return
 				}
-				tab.HostKeyPrompt.Set(prompt)
-				tab.Status.Set(StatusHostKeyPrompt)
-				if mismatch {
-					tab.StatusMessage.Set("Host key mismatch — connection refused")
-				} else {
-					tab.StatusMessage.Set("Verify server host key fingerprint")
-				}
+				tab.Status.Set(StatusError)
+				tab.StatusMessage.Set(err.Error())
 			})
 			return
 		}
-		c.post(func() {
-			if !isCurrent() {
-				return
-			}
-			tab.Status.Set(StatusError)
-			tab.StatusMessage.Set(err.Error())
-		})
-		return
 	}
 
 	tab.mu.Lock()
 	if tab.closed || tab.dialSeq != mySeq {
 		tab.mu.Unlock()
-		_ = ptyConn.Close()
+		if ptyConn != nil {
+			_ = ptyConn.Close()
+		}
 		if sshCloser != nil {
 			_ = sshCloser.Close()
 		}
@@ -420,6 +463,7 @@ func (c *Controller) connectTab(tab *Tab) {
 
 	rend, err := c.rendererFactory(ptyConn, RendererCallbacks{
 		SessionID: tab.ID,
+		Local:     tab.IsLocal,
 		Prefs:     prefs,
 		PostFn:    c.post,
 		OnDirChange: func(dir string) {
@@ -463,7 +507,9 @@ func (c *Controller) connectTab(tab *Tab) {
 				}
 			})
 		} else {
-			_ = ptyConn.Close()
+			if ptyConn != nil {
+				_ = ptyConn.Close()
+			}
 			if sshCloser != nil {
 				_ = sshCloser.Close()
 			}
@@ -475,7 +521,9 @@ func (c *Controller) connectTab(tab *Tab) {
 	if tab.closed || tab.dialSeq != mySeq {
 		tab.mu.Unlock()
 		_ = rend.Close()
-		_ = ptyConn.Close()
+		if ptyConn != nil {
+			_ = ptyConn.Close()
+		}
 		if sshCloser != nil {
 			_ = sshCloser.Close()
 		}
@@ -687,7 +735,7 @@ func (c *Controller) ApplyFontSize(size int) {
 // OpenSFTPForActiveTab jumps to the Files page rooted at the active tab's OSC 7 directory.
 func (c *Controller) OpenSFTPForActiveTab() {
 	tab := c.ActiveTab()
-	if tab == nil || c.app == nil {
+	if tab == nil || tab.IsLocal || tab.MachineID == uuid.Nil || c.app == nil {
 		return
 	}
 	c.app.OpenSFTPAtPath(tab.MachineID, tab.CurrentDir.Peek())
@@ -701,7 +749,7 @@ func (c *Controller) CloseTabsForMachine(machineID uuid.UUID) {
 	c.post(func() {
 		var toClose []string
 		for _, tab := range c.Tabs.Peek() {
-			if tab.MachineID == machineID {
+			if !tab.IsLocal && tab.MachineID == machineID {
 				toClose = append(toClose, tab.ID)
 			}
 		}

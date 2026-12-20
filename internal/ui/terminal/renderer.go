@@ -18,6 +18,7 @@ type PTYConn interface {
 // title updates, and session exit) back into the tab controller.
 type RendererCallbacks struct {
 	SessionID   string
+	Local       bool
 	Prefs       domain.Preferences
 	PostFn      func(func())
 	OnDirChange func(dir string)

@@ -3,6 +3,7 @@ package terminal
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -200,6 +201,10 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			}
 			uiCtx.Post(func() {
 				for _, req := range app.ConsumeTerminalRequests() {
+					if req.Local {
+						ctrl.OpenLocalTab()
+						continue
+					}
 					ctrl.OpenOrFocusTab(req.MachineID, req.SnippetCode, req.ReuseExisting)
 				}
 			})
@@ -532,10 +537,20 @@ func renderQuickConnectPanel(app *state.AppState, ctrl *Controller, isCompact fu
 					})
 				})
 
-				// Saved servers list for opening new sessions.
+				// Saved servers list + Local Terminal for opening new sessions.
 				if app != nil {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
 						theme.CapsLabel("New Terminal", s.Color{})
+						if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+							localLabel := "Local Terminal"
+							if app.Locale.Peek() == i18n.LocaleZHCN {
+								localLabel = "本地终端"
+							}
+							btn := theme.ButtonWith(localLabel, theme.IconLaptop, theme.ButtonPrimary, theme.ButtonSmall, func() {
+								ctrl.OpenLocalTab()
+							})
+							btn.Label(localLabel)
+						}
 						ui.Show(func() bool { return len(app.Machines.Get()) == 0 }, func() {
 							ui.Text("No saved servers.").Style(theme.FHelp)
 							theme.SmallButton("Open Servers", theme.ButtonSecondary, func() {
@@ -614,6 +629,16 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 						"",
 						nil,
 					)
+					if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+						localLabel := "New Local Terminal"
+						if app != nil && app.Locale.Peek() == i18n.LocaleZHCN {
+							localLabel = "新建本地终端"
+						}
+						btn := theme.ButtonWith(localLabel, theme.IconLaptop, theme.ButtonSecondary, theme.ButtonRegular, func() {
+							ctrl.OpenLocalTab()
+						})
+						btn.Label(localLabel)
+					}
 					if app != nil {
 						ui.Show(func() bool { return len(app.Machines.Get()) > 0 }, func() {
 							ui.Row().Style(s.Gap(theme.S2), s.Wrap(true), s.Justify(s.Center)).Children(func() {

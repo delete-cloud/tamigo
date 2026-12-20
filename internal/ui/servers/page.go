@@ -29,6 +29,7 @@ type controller struct {
 	query         *ui.Signal[string]
 	selectedGroup *ui.Signal[string]
 	selectedID    *ui.Signal[uuid.UUID]
+	selectedIDs   *ui.Signal[map[uuid.UUID]bool]
 	redaction     *ui.Signal[domain.RedactedLevel]
 
 	// ~/.ssh/config import sheet signals.
@@ -44,12 +45,96 @@ func newController(app *state.AppState) *controller {
 		query:            ui.NewSignal(""),
 		selectedGroup:    ui.NewSignal(groupAll),
 		selectedID:       ui.NewSignal(uuid.Nil),
+		selectedIDs:      ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
 		redaction:        ui.NewSignal(domain.RedactedNone),
 		importOpen:       ui.NewSignal(false),
 		importText:       ui.NewSignal(""),
 		importErr:        ui.NewSignal(""),
 		importCandidates: ui.NewSignalFunc([]importCandidate{}, nil),
 	}
+}
+
+func (c *controller) toggleMultiSelect(id uuid.UUID) {
+	cur := c.selectedIDs.Peek()
+	next := make(map[uuid.UUID]bool, len(cur)+1)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	if next[id] {
+		delete(next, id)
+	} else {
+		next[id] = true
+	}
+	c.selectedIDs.Set(next)
+}
+
+func (c *controller) clearMultiSelect() {
+	if len(c.selectedIDs.Peek()) > 0 {
+		c.selectedIDs.Set(map[uuid.UUID]bool{})
+	}
+}
+
+func (c *controller) toggleSelectAll(list []domain.Machine) {
+	cur := c.selectedIDs.Peek()
+	allSelected := len(list) > 0
+	for _, m := range list {
+		if !cur[m.ID] {
+			allSelected = false
+			break
+		}
+	}
+	if allSelected {
+		c.selectedIDs.Set(map[uuid.UUID]bool{})
+		return
+	}
+	next := make(map[uuid.UUID]bool, len(list))
+	for _, m := range list {
+		next[m.ID] = true
+	}
+	c.selectedIDs.Set(next)
+}
+
+func (c *controller) selectedMachines(list []domain.Machine) []domain.Machine {
+	cur := c.selectedIDs.Peek()
+	if len(cur) == 0 {
+		return nil
+	}
+	out := make([]domain.Machine, 0, len(cur))
+	for _, m := range list {
+		if cur[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (c *controller) duplicateMachine(src domain.Machine) {
+	dup := src
+	dup.ID = uuid.New()
+	if strings.TrimSpace(dup.Name) != "" {
+		dup.Name = strings.TrimSpace(dup.Name) + " Copy"
+	} else {
+		dup.Name = strings.TrimSpace(dup.RemoteAddress) + " Copy"
+	}
+	dup.LastBanner = ""
+	dup.LastConnection = time.Time{}
+	if src.AssociatedIdentity != nil {
+		cp := *src.AssociatedIdentity
+		dup.AssociatedIdentity = &cp
+	}
+	if src.Attachment != nil {
+		dup.Attachment = make(map[string]string, len(src.Attachment))
+		for k, v := range src.Attachment {
+			dup.Attachment[k] = v
+		}
+	}
+	if err := c.app.SaveMachine(dup); err != nil {
+		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
+		return
+	}
+	c.app.ShowToast("Duplicated server "+dup.Name, theme.ToneOK)
 }
 
 var (
@@ -357,7 +442,7 @@ func (c *controller) openQuickTerminal() {
 func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSize ui.Reader[ui.Size]) {
 	detailWidth := func() float32 {
 		w := winSize.Get().Width
-		if !theme.IsCompact(w) {
+		if !theme.IsCompact(w) && !c.app.SidebarCollapsed.Get() {
 			w -= theme.SidebarSpan
 		}
 		return w
@@ -368,8 +453,98 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 	showLastUsed := ui.NewMemo(func() bool { return detailWidth() >= 1120 })
 
 	theme.CardChrome(func() {
+		// Batch action bar shown whenever one or more servers are multi-selected.
+		ui.Show(func() bool { return len(c.selectedIDs.Get()) > 0 }, func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.PaddingX(theme.S3),
+				s.PaddingY(theme.S2),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(theme.S2),
+				s.Wrap(true),
+				s.Background(theme.CAccentFill),
+				s.Radius(theme.RadiusLG),
+			).Children(func() {
+				ui.Text(func() string {
+					return fmt.Sprintf("%d selected", len(c.selectedIDs.Get()))
+				}).Style(theme.FBodyStrong, s.TextColor(theme.CAccent))
+				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+					theme.ButtonWith("Open Terminals", theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, func() {
+						selected := c.selectedMachines(filteredMemo.Peek())
+						for _, m := range selected {
+							c.app.OpenTerminalForMachine(m.ID)
+						}
+						c.clearMultiSelect()
+					})
+					theme.ButtonWith("Copy Addresses", theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
+						selected := c.selectedMachines(filteredMemo.Peek())
+						addrs := make([]string, 0, len(selected))
+						for _, m := range selected {
+							if a := strings.TrimSpace(m.RemoteAddress); a != "" {
+								addrs = append(addrs, a)
+							}
+						}
+						if len(addrs) > 0 {
+							ui.Current().WriteClipboard(strings.Join(addrs, "\n"))
+							c.app.ShowToast(fmt.Sprintf("Copied %d addresses", len(addrs)), theme.ToneOK)
+						}
+					})
+					theme.ButtonWith("Delete Selected", theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, func() {
+						selected := c.selectedMachines(filteredMemo.Peek())
+						deleted := 0
+						for _, m := range selected {
+							if err := c.app.DeleteMachine(m.ID); err != nil {
+								c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
+								break
+							}
+							deleted++
+						}
+						c.clearMultiSelect()
+						if deleted > 0 {
+							c.app.ShowToast(fmt.Sprintf("Deleted %d servers", deleted), theme.ToneOK)
+						}
+					})
+					theme.SmallButton("Clear", theme.ButtonGhost, func() {
+						c.clearMultiSelect()
+					})
+				})
+			})
+		})
+
 		// Table Header Row
 		ui.Row().Style(tableHeaderRowStyle).Children(func() {
+			ui.ButtonBase().Label("Select All Servers").Tooltip("Select or deselect all visible servers").Style(
+				s.Width(20),
+				s.Height(20),
+				s.Shrink(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Radius(5),
+				s.Cursor(s.CursorPointer),
+				s.Background(s.Transparent),
+				s.Hover(s.Background(theme.CFill7)),
+			).OnClick(func() {
+				c.toggleSelectAll(filteredMemo.Peek())
+			}).Children(func() {
+				ui.Show(func() bool {
+					list := filteredMemo.Get()
+					sel := c.selectedIDs.Get()
+					if len(list) == 0 {
+						return false
+					}
+					for _, m := range list {
+						if !sel[m.ID] {
+							return false
+						}
+					}
+					return true
+				}, func() {
+					theme.Icon(theme.IconSquareCheck, 14, theme.CAccent)
+				}, func() {
+					theme.Icon(theme.IconSquare, 14, s.Palette.TextMuted)
+				})
+			})
 			ui.Row().Style(s.Grow(1), s.MinWidth(180)).Children(func() {
 				theme.CapsLabel("Name", s.Color{})
 			})
@@ -441,7 +616,7 @@ func (c *controller) desktopRow(
 	row := ui.Row().Style(
 		tableBodyRowStyle,
 		s.Background(func() s.Color {
-			if c.selectedID.Get() == machine.ID {
+			if c.selectedID.Get() == machine.ID || c.selectedIDs.Get()[machine.ID] {
 				return theme.CRowSelected
 			}
 			return s.Transparent
@@ -456,6 +631,27 @@ func (c *controller) desktopRow(
 	})
 
 	row.Children(func() {
+		// Multi-select checkbox for batch operations.
+		ui.ButtonBase().Label("Select "+title).Style(
+			s.Width(20),
+			s.Height(20),
+			s.Shrink(0),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Radius(5),
+			s.Cursor(s.CursorPointer),
+			s.Background(s.Transparent),
+			s.Hover(s.Background(theme.CFill7)),
+		).OnClick(func() {
+			c.toggleMultiSelect(machine.ID)
+		}).Children(func() {
+			ui.Show(func() bool { return c.selectedIDs.Get()[machine.ID] }, func() {
+				theme.Icon(theme.IconSquareCheck, 14, theme.CAccent)
+			}, func() {
+				theme.Icon(theme.IconSquare, 14, s.Palette.TextMuted)
+			})
+		})
+
 		// Name + Flag + Group Pill + Second-line Tags/Comment (clipped to prevent column overlap)
 		ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Overflow(s.Clip), s.Gap(2)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
@@ -711,10 +907,32 @@ func (c *controller) buildContextMenu(menu *ui.Menu, m domain.Machine) {
 		id := machine.ID
 		OpenEditor(c.app, &id)
 	})
-	menu.Item("Copy SSH Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+	menu.Item("Duplicate").Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+		c.duplicateMachine(machine)
+	})
+	menu.Item("Copy Address").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		addr := strings.TrimSpace(machine.RemoteAddress)
+		if addr != "" {
+			ui.Current().WriteClipboard(addr)
+			c.app.ShowToast("Copied address "+addr, theme.ToneOK)
+		}
+	})
+	menu.Item("Copy SSH Command").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
 		cmd := machine.SSHCommand(nil, true)
 		ui.Current().WriteClipboard(cmd)
 		c.app.ShowToast("Copied SSH command", theme.ToneOK)
+	})
+	menu.Item("Forget Host Key").Icon(theme.MenuIcon(theme.IconKeyRound)).OnClick(func() {
+		removed, err := c.app.ForgetKnownHostForMachine(machine)
+		if err != nil {
+			c.app.ShowToast("Forget host key failed: "+err.Error(), theme.ToneDanger)
+			return
+		}
+		if removed {
+			c.app.ShowToast("Removed saved host key for "+displayMachineName(machine), theme.ToneOK)
+		} else {
+			c.app.ShowToast("No saved host key for "+displayMachineName(machine), theme.ToneNeutral)
+		}
 	})
 	menu.Separator()
 	menu.Item("Delete").Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
