@@ -72,7 +72,7 @@ var settingsCategories = []settingsCategory{
 		icon:     theme.IconInfo,
 		labelEN:  "About",
 		labelZH:  "关于",
-		keywords: "about tamigo version license mit opendal ghostty lucide attributions",
+		keywords: "about tamigo version license mitnc mit opendal ghostty lucide attributions",
 	},
 }
 

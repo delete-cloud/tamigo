@@ -12,7 +12,7 @@
   <a href="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="#支持平台"><img alt="macOS | Windows | Linux | iOS | Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-52617a"></a>
   <a href="#opendal-加密同步"><img alt="Apache OpenDAL" src="https://img.shields.io/badge/storage-Apache%20OpenDAL-5b58e6"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-18785e"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-c93c37"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> ｜ <a href="#快速开始">快速开始</a> · <a href="#支持平台">支持平台</a> · <a href="#opendal-加密同步">OpenDAL 同步</a> · <a href="#内置-mcp-服务">MCP 服务</a> · <a href="#文档">文档</a></p>
@@ -167,6 +167,6 @@ cargo test --manifest-path internal/opendalnative/desktopffi/rust/Cargo.toml
 go test -race -count=1 ./... && go vet ./... && go tool mygo vet
 ```
 
-## 开源许可与致谢
+## 许可协议与致谢
 
-本项目基于 [MIT License](LICENSE) 开源，受 **Tamio / catussh / Rayon** 启发，基于 **[MyGo](https://mygo.run)**、**[Apache OpenDAL](https://opendal.apache.org/)** 与 **Ghostty（`libghostty-vt`）** 构建。完整第三方归属声明请参阅 [NOTICE](NOTICE)。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 许可协议，受 **Tamio / catussh / Rayon** 启发，基于 **[MyGo](https://mygo.run)**、**[Apache OpenDAL](https://opendal.apache.org/)** 与 **Ghostty（`libghostty-vt`）** 构建。完整第三方归属声明请参阅 [NOTICE](NOTICE)。

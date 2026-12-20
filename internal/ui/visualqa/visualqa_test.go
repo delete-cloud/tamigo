@@ -349,11 +349,13 @@ func assertBrandingAndSecurity(t *testing.T, screen string, texts []string) {
 			}
 		}
 		if strings.Contains(strings.ToLower(txt), "tamio") {
-			// Allowed legacy Tamio v2 import labels, MIT attribution, and libtamio_opendal runtime status
+			// Allowed legacy Tamio v2 import labels, Tamio attribution, and libtamio_opendal runtime status
 			allowed := strings.Contains(txt, "Tamio v2") ||
 				strings.Contains(txt, "Tamio v0.2") ||
 				strings.Contains(txt, "Based on Tamio") ||
 				strings.Contains(txt, "基于 Tamio") ||
+				strings.Contains(txt, "Inspired by Tamio") ||
+				strings.Contains(txt, "受 Tamio") ||
 				strings.Contains(txt, "Tamio / Rayon") ||
 				strings.Contains(txt, "libtamio_opendal") ||
 				strings.Contains(txt, "delete-cloud/tamio-mygo")

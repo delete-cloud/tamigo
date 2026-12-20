@@ -2,7 +2,7 @@
 name = "tamio-opendal"
 version = "0.1.8"
 edition = "2021"
-license = "MIT"
+license-file = "../../../../LICENSE"
 description = "Thin cross-platform C FFI wrapper over Apache OpenDAL 0.60 for Tamio"
 
 [lib]

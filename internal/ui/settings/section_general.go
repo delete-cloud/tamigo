@@ -651,10 +651,10 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 		nil,
 		func() {
 			theme.FormRow(
-				trLoc(loc, "License", "开源协议"),
-				trLoc(loc, "Based on Tamio (MIT License). See NOTICE for full attributions.", "基于 Tamio（MIT 开源协议）。完整致谢见 NOTICE。"),
+				trLoc(loc, "License", "许可协议"),
+				trLoc(loc, "Licensed under MITNC-1.0 (MIT + NO CLAUDE). Inspired by Tamio (MIT); see NOTICE for full attributions.", "采用 MITNC-1.0（MIT + NO CLAUDE）许可协议。受 Tamio（MIT）启发，完整致谢见 NOTICE。"),
 				func() {
-					theme.Tag("MIT License", theme.IconShieldCheck, theme.TagNeutral)
+					theme.Tag("MITNC-1.0", theme.IconShieldCheck, theme.TagNeutral)
 				},
 			)
 		},

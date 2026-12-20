@@ -12,7 +12,7 @@
   <a href="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/tamio-mygo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="#platforms"><img alt="macOS | Windows | Linux | iOS | Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-52617a"></a>
   <a href="#encrypted-sync-with-apache-opendal"><img alt="Apache OpenDAL" src="https://img.shields.io/badge/storage-Apache%20OpenDAL-5b58e6"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-18785e"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-c93c37"></a>
 </p>
 
 <p align="center"><a href="#quick-start">Quick Start</a> · <a href="#platforms">Platforms</a> · <a href="#encrypted-sync-with-apache-opendal">OpenDAL Sync</a> · <a href="#built-in-mcp-server">MCP Server</a> · <a href="#docs">Docs</a> · <a href="README.zh-CN.md">简体中文</a></p>
@@ -169,4 +169,4 @@ go test -race -count=1 ./... && go vet ./... && go tool mygo vet
 
 ## License & Acknowledgments
 
-Licensed under the [MIT License](LICENSE). Inspired by **Tamio / catussh / Rayon**, built with **[MyGo](https://mygo.run)**, **[Apache OpenDAL](https://opendal.apache.org/)**, and **Ghostty (`libghostty-vt`)**. See [NOTICE](NOTICE) for full third-party attributions.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Inspired by **Tamio / catussh / Rayon**, built with **[MyGo](https://mygo.run)**, **[Apache OpenDAL](https://opendal.apache.org/)**, and **Ghostty (`libghostty-vt`)**. See [NOTICE](NOTICE) for full third-party attributions.
