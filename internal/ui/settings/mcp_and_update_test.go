@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/delete-cloud/tamio-mygo/skills"
+	"github.com/delete-cloud/tamigo/skills"
 )
 
 func TestMCPSetupHelpersAndSkillInstall(t *testing.T) {

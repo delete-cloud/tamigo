@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/delete-cloud/tamio-mygo/skills"
+	"github.com/delete-cloud/tamigo/skills"
 )
 
 // ResolveTamigoMCPCommand finds the best runnable path for tamigo-mcp:

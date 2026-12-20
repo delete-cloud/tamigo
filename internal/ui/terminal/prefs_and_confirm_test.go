@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	pluginterm "github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"

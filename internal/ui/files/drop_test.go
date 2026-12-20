@@ -5,12 +5,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/i18n"
-	"github.com/delete-cloud/tamio-mygo/internal/sftp"
-	"github.com/delete-cloud/tamio-mygo/internal/store"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/sftp"
+	"github.com/delete-cloud/tamigo/internal/store"
+	"github.com/delete-cloud/tamigo/internal/ui/files"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/google/uuid"
 )
 

@@ -3,9 +3,9 @@ package app_test
 import (
 	"testing"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/app"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/ui/app"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
