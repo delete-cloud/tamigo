@@ -14,7 +14,7 @@ import (
 
 // CurrentAppVersion is the running Tamigo application version shown in Settings -> About
 // and compared against GitHub Releases during in-app update checks.
-const CurrentAppVersion = "0.1.8"
+const CurrentAppVersion = "0.1.9"
 
 // LatestReleaseAPIURL is the GitHub Releases endpoint checked by "Check for Updates".
 const LatestReleaseAPIURL = "https://api.github.com/repos/delete-cloud/tamigo/releases/latest"
