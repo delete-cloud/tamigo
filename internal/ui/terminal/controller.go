@@ -9,10 +9,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	tssh "github.com/delete-cloud/tamigo/internal/ssh"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )

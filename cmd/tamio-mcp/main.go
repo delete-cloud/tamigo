@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/mcp"
+	"github.com/delete-cloud/tamigo/internal/mcp"
 )
 
 var (

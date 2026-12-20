@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/google/uuid"
 )
 

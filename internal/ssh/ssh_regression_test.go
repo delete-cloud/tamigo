@@ -19,7 +19,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 )
 
 func TestPTYSessionCloseDoesNotLeakGoroutinesWithUnreadOutput(t *testing.T) {

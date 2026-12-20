@@ -4,11 +4,11 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/delete-cloud/tamio-mygo/internal/i18n"
-	"github.com/delete-cloud/tamio-mygo/internal/store"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/terminal"
+	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/store"
+	"github.com/delete-cloud/tamigo/internal/ui/files"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )

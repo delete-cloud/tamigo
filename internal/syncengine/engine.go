@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/backup"
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/backup"
+	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/oklog/ulid/v2"
 )
 

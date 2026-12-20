@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/i18n"
-	"github.com/delete-cloud/tamio-mygo/internal/opendalnative"
-	uiapp "github.com/delete-cloud/tamio-mygo/internal/ui/app"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/state"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/opendalnative"
+	uiapp "github.com/delete-cloud/tamigo/internal/ui/app"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -682,7 +682,7 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 		func() {
 			theme.FormRow(
 				trLoc(loc, "Repository", "代码仓库"),
-				"https://github.com/delete-cloud/tamio-mygo",
+				"https://github.com/delete-cloud/tamigo",
 				nil,
 			)
 		},

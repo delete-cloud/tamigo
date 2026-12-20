@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 )
 
 // CommandRunner executes a command over SSH (satisfied directly by *ssh.Client).

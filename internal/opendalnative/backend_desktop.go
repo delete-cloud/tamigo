@@ -10,7 +10,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/delete-cloud/tamio-mygo/internal/opendalnative/desktopffi"
+	"github.com/delete-cloud/tamigo/internal/opendalnative/desktopffi"
 	"github.com/egoist/mygo/ffi"
 )
 

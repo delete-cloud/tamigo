@@ -18,7 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 )
 
 const (

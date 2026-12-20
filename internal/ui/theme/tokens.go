@@ -8,7 +8,7 @@
 package theme
 
 import (
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )

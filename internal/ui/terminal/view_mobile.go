@@ -12,7 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 )
 
 func almostEqual(a, b, tol float64) bool {

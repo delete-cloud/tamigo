@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/backup"
+	"github.com/delete-cloud/tamigo/internal/backup"
 )
 
 func TestMapStatusErrorAllCodes(t *testing.T) {

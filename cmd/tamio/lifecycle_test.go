@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/i18n"
-	"github.com/delete-cloud/tamio-mygo/internal/mcp"
-	"github.com/delete-cloud/tamio-mygo/internal/store"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/files"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/terminal"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/mcp"
+	"github.com/delete-cloud/tamigo/internal/store"
+	"github.com/delete-cloud/tamigo/internal/ui/files"
+	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )

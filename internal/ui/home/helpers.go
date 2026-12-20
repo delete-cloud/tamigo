@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	"github.com/delete-cloud/tamio-mygo/internal/monitor"
-	"github.com/delete-cloud/tamio-mygo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/monitor"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 )
 
 // CountryFlag extracts a flag emoji from a Tamio-style server label (e.g. "JP Tokyo",

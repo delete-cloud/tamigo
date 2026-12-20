@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/domain"
 )
 
 func shortTempDir(t *testing.T) string {

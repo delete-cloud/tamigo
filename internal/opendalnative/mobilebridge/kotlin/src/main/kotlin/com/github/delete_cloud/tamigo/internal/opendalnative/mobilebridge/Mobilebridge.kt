@@ -1,4 +1,4 @@
-package com.github.delete_cloud.tamio_mygo.internal.opendalnative.mobilebridge
+package com.github.delete_cloud.tamigo.internal.opendalnative.mobilebridge
 
 import dev.mygo.NativeException
 

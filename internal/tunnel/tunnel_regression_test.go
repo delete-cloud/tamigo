@@ -16,8 +16,8 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 )
 
 // startStallingDirectTCPIPServer accepts SSH connections and intentionally stalls

@@ -7,7 +7,7 @@
 
 #include "tamio_opendal.h"
 
-#define JNI_FN(name) Java_com_github_delete_1cloud_tamio_1mygo_internal_opendalnative_mobilebridge_TamioOpenDAL_##name
+#define JNI_FN(name) Java_com_github_delete_1cloud_tamigo_internal_opendalnative_mobilebridge_TamioOpenDAL_##name
 
 /*
  * Writes a raw byte slice into out_box[0] as a Java byte[].

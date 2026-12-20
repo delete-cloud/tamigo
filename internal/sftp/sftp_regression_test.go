@@ -21,8 +21,8 @@ import (
 	pkgsftp "github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/delete-cloud/tamio-mygo/internal/domain"
-	tssh "github.com/delete-cloud/tamio-mygo/internal/ssh"
+	"github.com/delete-cloud/tamigo/internal/domain"
+	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 )
 
 func TestDownloadPathTraversalAndSymlinkProtection(t *testing.T) {

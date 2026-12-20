@@ -7,7 +7,7 @@ plugins {
 }
 
 android {
-    namespace = "com.github.delete_cloud.tamio_mygo.internal.opendalnative.mobilebridge"
+    namespace = "com.github.delete_cloud.tamigo.internal.opendalnative.mobilebridge"
     externalNativeBuild {
         cmake {
             path = file("src/main/c/CMakeLists.txt")
