@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -161,6 +162,9 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 }
 
 func main() {
+	if handled, code := updater.MaybeRunRelaunchHelper(os.Args); handled {
+		os.Exit(code)
+	}
 	if updater.PrepareStartupUpdate(resolveAppVersion()) {
 		return
 	}
@@ -275,7 +279,17 @@ func main() {
 						}
 					}
 					if mainWin != nil {
-						if keepAlive {
+						if isDesktopOS(runtime.GOOS) {
+			var confirmOnce sync.Once
+			mainWin.OnShow(func() {
+				confirmOnce.Do(func() {
+					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
+						st.ShowToast(warn, theme.ToneWarn)
+					}
+				})
+			})
+		}
+		if keepAlive {
 							mainWin.Hide()
 						} else {
 							mainWin.Close()
@@ -285,6 +299,16 @@ func main() {
 			}))
 		}
 
+		if isDesktopOS(runtime.GOOS) {
+			var confirmOnce sync.Once
+			mainWin.OnShow(func() {
+				confirmOnce.Do(func() {
+					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
+						st.ShowToast(warn, theme.ToneWarn)
+					}
+				})
+			})
+		}
 		if keepAlive {
 			// Keep the process alive in the Dock / tray when the window is closed so
 			// MCP, port forwards, SSH sessions, and live monitoring continue running.
@@ -309,9 +333,6 @@ func main() {
 			var mountedOnce sync.Once
 			hooks.onMounted = func() {
 				mountedOnce.Do(func() {
-					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
-						st.ShowToast(warn, theme.ToneWarn)
-					}
 					st.CheckForUpdates(true)
 				})
 			}
@@ -335,6 +356,16 @@ func main() {
 			StateKey:             "main",
 			Content:              ui.View(buildRootViewWithHooks(st, true, &mainWin, hooks)),
 		})
+		if isDesktopOS(runtime.GOOS) {
+			var confirmOnce sync.Once
+			mainWin.OnShow(func() {
+				confirmOnce.Do(func() {
+					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
+						st.ShowToast(warn, theme.ToneWarn)
+					}
+				})
+			})
+		}
 		if keepAlive {
 			mainWin.OnClose(func(e *mygo.CloseEvent) {
 				handleMainWindowClose(e.Quitting, keepAlive, e.PreventDefault, mainWin.Hide)

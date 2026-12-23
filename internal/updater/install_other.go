@@ -14,6 +14,11 @@ func CanSelfUpdateInPlace() bool {
 	return false
 }
 
+// MaybeRunRelaunchHelper is a no-op on non-macOS platforms.
+func MaybeRunRelaunchHelper(_ []string) (bool, int) {
+	return false, 0
+}
+
 // PrepareStartupUpdate is a no-op on non-macOS platforms.
 func PrepareStartupUpdate(_ string) bool {
 	return false

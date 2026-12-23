@@ -59,12 +59,21 @@ func (s *AppState) CheckForUpdatesWith(
 	}
 	if s.updateChecking {
 		promote := !silent && !s.updateCheckVisible
+		gen := s.updateCheckGen
 		if promote {
 			s.updateCheckVisible = true
 		}
 		s.updateMu.Unlock()
 		if promote {
 			s.post(func() {
+				// Guard against the worker completing between unlock and UI callback
+				// execution so a stale promotion cannot leave Checking stuck true.
+				s.updateMu.Lock()
+				stillActive := s.updateChecking && s.updateCheckGen == gen
+				s.updateMu.Unlock()
+				if !stillActive {
+					return
+				}
 				cur := s.UpdateState.Peek()
 				cur.Checking = true
 				cur.Error = ""
@@ -76,10 +85,18 @@ func (s *AppState) CheckForUpdatesWith(
 	}
 	s.updateChecking = true
 	s.updateCheckVisible = !silent
+	s.updateCheckGen++
+	gen := s.updateCheckGen
 	s.updateMu.Unlock()
 
 	if !silent {
 		s.post(func() {
+			s.updateMu.Lock()
+			stillActive := s.updateChecking && s.updateCheckGen == gen
+			s.updateMu.Unlock()
+			if !stillActive {
+				return
+			}
 			cur := s.UpdateState.Peek()
 			cur.Checking = true
 			cur.Error = ""
@@ -98,6 +115,10 @@ func (s *AppState) CheckForUpdatesWith(
 		visible := s.updateCheckVisible
 		s.updateChecking = false
 		s.updateCheckVisible = false
+		if err == nil {
+			resCopy := res
+			s.latestUpdateInfo = &resCopy
+		}
 		s.updateMu.Unlock()
 
 		s.post(func() {
@@ -145,13 +166,7 @@ func (s *AppState) StartUpdateInstallWith(
 		s.updateMu.Unlock()
 		return
 	}
-	info := s.AvailableUpdate.Peek()
-	if info == nil || !info.UpdateAvailable {
-		cur := s.UpdateState.Peek()
-		if cur.Info != nil && cur.Info.UpdateAvailable {
-			info = cur.Info
-		}
-	}
+	info := s.latestUpdateInfo
 	if info == nil || !info.UpdateAvailable {
 		s.updateMu.Unlock()
 		return
@@ -186,7 +201,6 @@ func (s *AppState) StartUpdateInstallWith(
 			})
 		})
 
-		var toastMsg string
 		s.post(func() {
 			cur := s.UpdateState.Peek()
 			if err != nil {
@@ -198,7 +212,6 @@ func (s *AppState) StartUpdateInstallWith(
 				cur.Error = err.Error()
 				cur.ErrorAction = UpdateActionInstall
 				s.UpdateState.Set(cur)
-				toastMsg = "Update failed: " + err.Error()
 				return
 			}
 			if scheduled {
@@ -221,9 +234,11 @@ func (s *AppState) StartUpdateInstallWith(
 			cur.Stage = updater.StageIdle
 			s.UpdateState.Set(cur)
 		})
-		// Call ShowToast outside s.post to avoid re-entering sigMu in headless mode.
-		if toastMsg != "" {
-			s.ShowToast(toastMsg, theme.ToneDanger)
+		// Derive the toast message from the immutable err outside s.post so there
+		// is no data race with an asynchronous UI dispatcher and no sigMu re-entry
+		// deadlock in headless mode.
+		if err != nil {
+			s.ShowToast("Update failed: "+err.Error(), theme.ToneDanger)
 		}
 	}()
 }

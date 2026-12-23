@@ -107,7 +107,9 @@ type AppState struct {
 	updateMu           sync.Mutex
 	updateChecking     bool
 	updateCheckVisible bool
+	updateCheckGen     uint64
 	updateInstalling   bool
+	latestUpdateInfo   *updater.ReleaseInfo
 
 	syncMu          sync.Mutex
 	syncRunMu       sync.Mutex
@@ -514,6 +516,9 @@ func (s *AppState) SetAvailableUpdate(info *updater.ReleaseInfo) {
 		v := *info
 		cp = &v
 	}
+	s.updateMu.Lock()
+	s.latestUpdateInfo = cp
+	s.updateMu.Unlock()
 	s.post(func() {
 		s.AvailableUpdate.Set(cp)
 		cur := s.UpdateState.Peek()

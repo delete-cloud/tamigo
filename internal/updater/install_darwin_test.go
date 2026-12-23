@@ -4,10 +4,12 @@ package updater
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParseCodeSignOutputFailClosed(t *testing.T) {
@@ -49,6 +51,94 @@ TeamIdentifier=ABCD123456
 	}
 }
 
+func TestDeveloperIDRequirementSyntaxMatchesMacCodesign(t *testing.T) {
+	req := developerIDRequirement(expectedMacBundleID, "ABCD123456")
+	if !strings.HasPrefix(req, "=") {
+		t.Fatalf("codesign -R inline requirement must start with '=': %q", req)
+	}
+	if !strings.Contains(req, `anchor apple generic`) || !strings.Contains(req, `certificate leaf[subject.OU] = "ABCD123456"`) {
+		t.Fatalf("unexpected requirement string: %q", req)
+	}
+
+	// Verify against real /usr/bin/codesign that "=" inline -R syntax parses
+	// (an ad-hoc signed Mach-O fails the Apple anchor policy, NOT syntax parsing).
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmpBin := filepath.Join(t.TempDir(), "probe-bin")
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatalf("ReadFile(exe): %v", err)
+	}
+	if err := os.WriteFile(tmpBin, data, 0o755); err != nil {
+		t.Fatalf("WriteFile(tmpBin): %v", err)
+	}
+	if out, err := exec.Command("codesign", "--force", "-s", "-", "-i", expectedMacBundleID, tmpBin).CombinedOutput(); err != nil {
+		t.Fatalf("codesign adhoc failed: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command("codesign", "--verify", "--strict", "-R", `=identifier "`+expectedMacBundleID+`"`, tmpBin).CombinedOutput(); err != nil {
+		t.Fatalf("codesign -R '=' inline requirement failed: %v (%s)", err, string(out))
+	}
+	out, err := exec.Command("codesign", "--verify", "--strict", "-R", req, tmpBin).CombinedOutput()
+	if err == nil {
+		t.Fatal("ad-hoc binary must NOT satisfy Apple Developer ID requirement")
+	}
+	if strings.Contains(string(out), "invalid requirement") || strings.Contains(string(out), "No such file") {
+		t.Fatalf("codesign rejected requirement syntax instead of policy: %s", string(out))
+	}
+}
+
+func TestResolveValidatedTxPathsRejectsTraversalAndForeignDirs(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "Applications")
+	targetApp := filepath.Join(appDir, "Tamigo.app")
+	if err := os.MkdirAll(targetApp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	valid := updateTransaction{
+		BundleDir:  appDir,
+		BundleName: "Tamigo.app",
+		BackupDir:  ".tamigo-stage-abc123",
+	}
+	if gotTarget, gotParent, gotBackup, err := resolveValidatedTxPaths(valid, targetApp); err != nil {
+		t.Fatalf("valid tx rejected: %v", err)
+	} else if gotTarget != targetApp || gotParent != filepath.Join(appDir, ".tamigo-stage-abc123") || gotBackup != filepath.Join(gotParent, "Tamigo.app") {
+		t.Fatalf("unexpected resolved paths: %q %q %q", gotTarget, gotParent, gotBackup)
+	}
+
+	badTxs := []struct {
+		name           string
+		tx             updateTransaction
+		expectedTarget string
+	}{
+		{"relative_bundle_dir", updateTransaction{BundleDir: "Applications", BundleName: "Tamigo.app", BackupDir: ".tamigo-stage-1"}, ""},
+		{"bundle_name_traversal", updateTransaction{BundleDir: appDir, BundleName: "../Tamigo.app", BackupDir: ".tamigo-stage-1"}, ""},
+		{"backup_dir_traversal", updateTransaction{BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: "../important"}, ""},
+		{"backup_dir_wrong_prefix", updateTransaction{BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: "Users"}, ""},
+		{"backup_dir_absolute", updateTransaction{BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: "/tmp/.tamigo-stage-1"}, ""},
+		{"mismatched_running_bundle", valid, filepath.Join(root, "Other", "Tamigo.app")},
+	}
+	for _, tc := range badTxs {
+		if _, _, _, err := resolveValidatedTxPaths(tc.tx, tc.expectedTarget); err == nil {
+			t.Fatalf("%s: expected validation error", tc.name)
+		}
+	}
+
+	// Symlink backupParent must also be rejected.
+	symParent := filepath.Join(appDir, ".tamigo-stage-sym")
+	victim := filepath.Join(root, "victim")
+	_ = os.MkdirAll(victim, 0o755)
+	if err := os.Symlink(victim, symParent); err != nil {
+		t.Fatal(err)
+	}
+	symTx := updateTransaction{BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: ".tamigo-stage-sym"}
+	if _, _, _, err := resolveValidatedTxPaths(symTx, targetApp); err == nil {
+		t.Fatal("symlink backupParent must be rejected")
+	}
+}
+
 func makeFakeBundle(t *testing.T, path, marker string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(path, "Contents", "MacOS"), 0o755); err != nil {
@@ -77,362 +167,265 @@ func makeStubOpen(t *testing.T, dir, scriptBody string) string {
 	return p
 }
 
-func TestSwapHelperHappyPathRetainsBackupUntilConfirm(t *testing.T) {
+func TestAtomicSwapDirsSwapsInSingleSyscall(t *testing.T) {
 	root := t.TempDir()
-	stateDir := filepath.Join(root, "state")
-	appParent := filepath.Join(root, "Applications")
-	workDir := filepath.Join(root, "work")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	targetApp := filepath.Join(appParent, "Tamigo.app")
-	stageParent := filepath.Join(appParent, ".tamigo-stage-1")
-	stagedApp := filepath.Join(stageParent, "Tamigo.app")
-	backupParent := filepath.Join(appParent, ".tamigo-backup-1")
-	backupApp := filepath.Join(backupParent, "Tamigo.app")
-	makeFakeBundle(t, targetApp, "0.1.9")
-	makeFakeBundle(t, stagedApp, "0.1.10")
-	if err := os.MkdirAll(backupParent, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	appA := filepath.Join(root, "Tamigo.app")
+	stageParent := filepath.Join(root, ".tamigo-stage-swap")
+	appB := filepath.Join(stageParent, "Tamigo.app")
+	makeFakeBundle(t, appA, "0.1.9")
+	makeFakeBundle(t, appB, "0.1.10")
 
-	mcpDir := filepath.Join(root, "bin")
-	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
-		t.Fatal(err)
+	if err := atomicSwapDirs(appB, appA); err != nil {
+		t.Fatalf("atomicSwapDirs: %v", err)
 	}
-	mcpDst := filepath.Join(mcpDir, "tamigo-mcp")
-	mcpStaged := filepath.Join(mcpDir, ".tamigo-mcp.staged")
-	if err := os.WriteFile(mcpDst, []byte("old-mcp"), 0o755); err != nil {
-		t.Fatal(err)
+	if got := readBundleMarker(t, appA); got != "0.1.10" {
+		t.Fatalf("after swap appA = %q, want 0.1.10", got)
 	}
-	if err := os.WriteFile(mcpStaged, []byte("new-mcp"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	txPath := filepath.Join(stateDir, "tx.json")
-	txStatePath := filepath.Join(stateDir, "tx.state")
-	lockPath := filepath.Join(stateDir, "started.lock")
-	errLog := filepath.Join(stateDir, "last-update.log")
-	tx := updateTransaction{
-		FromVersion:  "0.1.9",
-		ToVersion:    "0.1.10",
-		TargetApp:    targetApp,
-		BackupApp:    backupApp,
-		BackupParent: backupParent,
-		StagedApp:    stagedApp,
-		StageParent:  stageParent,
-		ErrLog:       errLog,
-	}
-	if err := writeTransactionAtomic(txPath, tx); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeTextAtomic(txStatePath, "prepared\n"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Stub open creates started.lock (simulating the new binary reaching main()).
-	openLog := filepath.Join(root, "open.log")
-	openBin := makeStubOpen(t, root, `echo "$1" >> "`+openLog+`"; touch "`+lockPath+`"; exit 0`)
-
-	cmd := buildSwapCommand(swapSpec{
-		PID:          0,
-		TargetApp:    targetApp,
-		StagedApp:    stagedApp,
-		BackupApp:    backupApp,
-		StageParent:  stageParent,
-		WorkDir:      workDir,
-		MCPDst:       mcpDst,
-		MCPStaged:    mcpStaged,
-		ErrLog:       errLog,
-		TxStateFile:  txStatePath,
-		StartedLock:  lockPath,
-		OpenBin:      openBin,
-		HealthChecks: 10,
-	})
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("swap helper failed: %v (%s)", err, string(out))
-	}
-
-	if got := readBundleMarker(t, targetApp); got != "0.1.10" {
-		t.Fatalf("targetApp version = %q, want 0.1.10", got)
-	}
-	// Backup MUST still exist until ConfirmStartupUpdate runs!
-	if got := readBundleMarker(t, backupApp); got != "0.1.9" {
-		t.Fatalf("backupApp must be retained until startup confirmation, got %q", got)
-	}
-	if gotMCP, err := os.ReadFile(mcpDst); err != nil || string(gotMCP) != "new-mcp" {
-		t.Fatalf("mcpDst = %q err=%v, want new-mcp", string(gotMCP), err)
-	}
-	if _, err := os.Stat(stageParent); !os.IsNotExist(err) {
-		t.Fatalf("stageParent should be cleaned, err=%v", err)
-	}
-	if gotState := strings.TrimSpace(readTextFileQuiet(txStatePath)); gotState != "launched" {
-		t.Fatalf("tx.state = %q, want launched", gotState)
-	}
-
-	// ConfirmStartupUpdate removes backupParent and transaction files cleanly.
-	if warn := confirmStartupUpdateIn(stateDir, "0.1.10"); warn != "" {
-		t.Fatalf("unexpected startup warning: %q", warn)
-	}
-	if _, err := os.Stat(backupParent); !os.IsNotExist(err) {
-		t.Fatalf("backupParent should be removed after ConfirmStartupUpdate, err=%v", err)
-	}
-	if _, err := os.Stat(txPath); !os.IsNotExist(err) {
-		t.Fatalf("tx.json should be removed after ConfirmStartupUpdate, err=%v", err)
+	if got := readBundleMarker(t, appB); got != "0.1.9" {
+		t.Fatalf("after swap appB (backup) = %q, want 0.1.9", got)
 	}
 }
 
-func TestSwapHelperRollsBackOnOpenFailureAndPreMainCrash(t *testing.T) {
+func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCleansBackup(t *testing.T) {
+	t.Cleanup(func() { releaseStartedLock("") })
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	appDir := filepath.Join(root, "Applications")
+	targetApp := filepath.Join(appDir, "Tamigo.app")
+	stageParent := filepath.Join(appDir, ".tamigo-stage-happy")
+	stagedApp := filepath.Join(stageParent, "Tamigo.app")
+	makeFakeBundle(t, targetApp, "0.1.9")
+	makeFakeBundle(t, stagedApp, "0.1.10")
+
+	mcpDir := filepath.Join(root, "bin")
+	_ = os.MkdirAll(mcpDir, 0o755)
+	mcpDst := filepath.Join(mcpDir, "tamigo-mcp")
+	_ = os.WriteFile(mcpDst, []byte("old-mcp"), 0o755)
+	_ = os.WriteFile(filepath.Join(stageParent, stagedMCPName), []byte("new-mcp"), 0o755)
+
+	tx := updateTransaction{
+		FromVersion:  "0.1.9",
+		ToVersion:    "0.1.10",
+		BundleDir:    appDir,
+		BundleName:   "Tamigo.app",
+		BackupDir:    filepath.Base(stageParent),
+		HasStagedMCP: true,
+	}
+	if err := writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicSwapDirs(stagedApp, targetApp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub open simulates launching v0.1.10 which enters PrepareStartupUpdate.
+	lockPath := filepath.Join(stateDir, "started.lock")
+	openBin := makeStubOpen(t, root, `touch "`+lockPath+`"; exit 0`)
+	if err := runRelaunchHelper(0, stateDir, openBin, time.Second, time.Second); err != nil {
+		t.Fatalf("runRelaunchHelper: %v", err)
+	}
+	// Remove stub-created lock so PrepareStartupUpdate can acquire cleanly in-process.
+	_ = os.Remove(lockPath)
+
+	// MCP MUST NOT be replaced yet before window confirmation!
+	if gotMCP, _ := os.ReadFile(mcpDst); string(gotMCP) != "old-mcp" {
+		t.Fatalf("MCP must wait until ConfirmStartupUpdate, got %q", string(gotMCP))
+	}
+	// Backup MUST still be intact until ConfirmStartupUpdate!
+	if got := readBundleMarker(t, stagedApp); got != "0.1.9" {
+		t.Fatalf("backup must remain intact until confirmation, got %q", got)
+	}
+
+	// Simulate v0.1.10 startup -> PrepareStartupUpdate -> Window.OnShow -> ConfirmStartupUpdate.
+	if relaunched := prepareStartupUpdateIn(stateDir, targetApp, "0.1.10", openBin); relaunched {
+		t.Fatal("first start must not roll back")
+	}
+	if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", mcpDst); warn != "" {
+		t.Fatalf("unexpected confirmation warning: %q", warn)
+	}
+	if gotMCP, err := os.ReadFile(mcpDst); err != nil || string(gotMCP) != "new-mcp" {
+		t.Fatalf("MCP should be updated after ConfirmStartupUpdate, got %q err=%v", string(gotMCP), err)
+	}
+	if _, err := os.Stat(stageParent); !os.IsNotExist(err) {
+		t.Fatalf("backup stageParent should be cleaned after confirmation, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "tx.json")); !os.IsNotExist(err) {
+		t.Fatalf("tx.json should be removed after confirmation, err=%v", err)
+	}
+}
+
+func TestRelaunchHelperRollsBackOnOpenFailureAndPreMainCrash(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		openScript   string
-		healthChecks int
-		wantLogSub   string
+		name       string
+		openScript string
 	}{
-		{
-			name:         "open_fails_immediately",
-			openScript:   `if [ ! -f "$0.failed_once" ]; then touch "$0.failed_once"; exit 1; fi; exit 0`,
-			healthChecks: 5,
-			wantLogSub:   "failed to launch",
-		},
-		{
-			name:         "pre_main_dyld_crash",
-			openScript:   `exit 0`, // never creates started.lock
-			healthChecks: 2,
-			wantLogSub:   "failed to start",
-		},
+		{"open_fails", `if [ ! -f "$0.once" ]; then touch "$0.once"; exit 1; fi; exit 0`},
+		{"pre_main_crash", `exit 0`}, // never creates started.lock
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			stateDir := filepath.Join(root, "state")
-			appParent := filepath.Join(root, "Applications")
-			workDir := filepath.Join(root, "work")
-			_ = os.MkdirAll(stateDir, 0o700)
-			_ = os.MkdirAll(workDir, 0o700)
-			targetApp := filepath.Join(appParent, "Tamigo.app")
-			stageParent := filepath.Join(appParent, ".tamigo-stage-1")
+			appDir := filepath.Join(root, "Applications")
+			targetApp := filepath.Join(appDir, "Tamigo.app")
+			stageParent := filepath.Join(appDir, ".tamigo-stage-fail")
 			stagedApp := filepath.Join(stageParent, "Tamigo.app")
-			backupParent := filepath.Join(appParent, ".tamigo-backup-1")
-			backupApp := filepath.Join(backupParent, "Tamigo.app")
 			makeFakeBundle(t, targetApp, "0.1.9")
 			makeFakeBundle(t, stagedApp, "0.1.10")
-			_ = os.MkdirAll(backupParent, 0o700)
 
-			mcpDir := filepath.Join(root, "bin")
-			_ = os.MkdirAll(mcpDir, 0o755)
-			mcpDst := filepath.Join(mcpDir, "tamigo-mcp")
-			mcpStaged := filepath.Join(mcpDir, ".tamigo-mcp.staged")
-			_ = os.WriteFile(mcpDst, []byte("old-mcp"), 0o755)
-			_ = os.WriteFile(mcpStaged, []byte("new-mcp"), 0o755)
-
-			txStatePath := filepath.Join(stateDir, "tx.state")
-			lockPath := filepath.Join(stateDir, "started.lock")
-			errLog := filepath.Join(stateDir, "last-update.log")
-			_ = writeTextAtomic(txStatePath, "prepared\n")
+			tx := updateTransaction{
+				FromVersion: "0.1.9",
+				ToVersion:   "0.1.10",
+				BundleDir:   appDir,
+				BundleName:  "Tamigo.app",
+				BackupDir:   filepath.Base(stageParent),
+			}
+			_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), tx)
+			if err := atomicSwapDirs(stagedApp, targetApp); err != nil {
+				t.Fatal(err)
+			}
 
 			openBin := makeStubOpen(t, root, tc.openScript)
-			cmd := buildSwapCommand(swapSpec{
-				PID:          0,
-				TargetApp:    targetApp,
-				StagedApp:    stagedApp,
-				BackupApp:    backupApp,
-				StageParent:  stageParent,
-				WorkDir:      workDir,
-				MCPDst:       mcpDst,
-				MCPStaged:    mcpStaged,
-				ErrLog:       errLog,
-				TxStateFile:  txStatePath,
-				StartedLock:  lockPath,
-				OpenBin:      openBin,
-				HealthChecks: tc.healthChecks,
-			})
-			if err := cmd.Run(); err == nil {
-				t.Fatal("expected swap helper to exit non-zero after rollback")
-			}
+			_ = runRelaunchHelper(0, stateDir, openBin, time.Second, 250*time.Millisecond)
 
-			// Original bundle and original MCP must both remain intact.
 			if got := readBundleMarker(t, targetApp); got != "0.1.9" {
-				t.Fatalf("expected rollback to 0.1.9, got %q", got)
+				t.Fatalf("expected atomic rollback to 0.1.9, got %q", got)
 			}
-			if gotMCP, err := os.ReadFile(mcpDst); err != nil || string(gotMCP) != "old-mcp" {
-				t.Fatalf("MCP must not be overwritten on rollback, got %q err=%v", string(gotMCP), err)
+			if _, err := os.Stat(stageParent); !os.IsNotExist(err) {
+				t.Fatalf("broken bundle stageParent should be cleaned after successful rollback, err=%v", err)
 			}
-			if logText := readTextFileQuiet(errLog); !strings.Contains(logText, tc.wantLogSub) {
-				t.Fatalf("expected errlog to contain %q, got %q", tc.wantLogSub, logText)
+			if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.9", ""); !strings.Contains(warn, "restored v0.1.9") {
+				t.Fatalf("expected rollback diagnostic on restored 0.1.9 startup, got %q", warn)
 			}
 		})
 	}
 }
 
-func TestSwapHelperPreservesMCPFailureDiagnostic(t *testing.T) {
+func TestRollbackNeverDeletesAppIfBackupAlreadyConfirmedOrMissing(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
-	appParent := filepath.Join(root, "Applications")
-	workDir := filepath.Join(root, "work")
-	_ = os.MkdirAll(stateDir, 0o700)
-	_ = os.MkdirAll(workDir, 0o700)
-	targetApp := filepath.Join(appParent, "Tamigo.app")
-	stageParent := filepath.Join(appParent, ".tamigo-stage-1")
+	appDir := filepath.Join(root, "Applications")
+	targetApp := filepath.Join(appDir, "Tamigo.app")
+	stageParent := filepath.Join(appDir, ".tamigo-stage-gone")
+	makeFakeBundle(t, targetApp, "0.1.10")
+
+	// Backup dir is missing (e.g. removed externally or already confirmed).
+	tx := updateTransaction{
+		FromVersion: "0.1.9",
+		ToVersion:   "0.1.10",
+		BundleDir:   appDir,
+		BundleName:  "Tamigo.app",
+		BackupDir:   filepath.Base(stageParent),
+	}
+	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), tx)
+
+	if err := rollbackUnderLock(stateDir, "", defaultMacOpenBin, "test", false); err == nil {
+		t.Fatal("expected rollback error when backup is missing")
+	}
+	// Critical safety invariant: targetApp MUST STILL EXIST intact!
+	if got := readBundleMarker(t, targetApp); got != "0.1.10" {
+		t.Fatalf("targetApp must never be deleted when rollback fails, got %q", got)
+	}
+}
+
+func TestPrepareStartupUpdateCrashRollbackOwnershipAndMCPFailureWarning(t *testing.T) {
+	t.Cleanup(func() { releaseStartedLock("") })
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	appDir := filepath.Join(root, "Applications")
+	targetApp := filepath.Join(appDir, "Tamigo.app")
+	stageParent := filepath.Join(appDir, ".tamigo-stage-crash")
 	stagedApp := filepath.Join(stageParent, "Tamigo.app")
-	backupParent := filepath.Join(appParent, ".tamigo-backup-1")
-	backupApp := filepath.Join(backupParent, "Tamigo.app")
 	makeFakeBundle(t, targetApp, "0.1.9")
 	makeFakeBundle(t, stagedApp, "0.1.10")
-	_ = os.MkdirAll(backupParent, 0o700)
 
-	// Make mcpDst a symlink so the pre-replace safety check rejects it and logs a warning.
-	mcpDir := filepath.Join(root, "bin")
-	_ = os.MkdirAll(mcpDir, 0o755)
-	realMCP := filepath.Join(mcpDir, "real-mcp")
-	_ = os.WriteFile(realMCP, []byte("old-mcp"), 0o755)
-	mcpDst := filepath.Join(mcpDir, "tamigo-mcp")
-	if err := os.Symlink(realMCP, mcpDst); err != nil {
+	tx := updateTransaction{
+		FromVersion: "0.1.9",
+		ToVersion:   "0.1.10",
+		BundleDir:   appDir,
+		BundleName:  "Tamigo.app",
+		BackupDir:   filepath.Base(stageParent),
+	}
+	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), tx)
+	if err := atomicSwapDirs(stagedApp, targetApp); err != nil {
 		t.Fatal(err)
 	}
-	mcpStaged := filepath.Join(mcpDir, ".tamigo-mcp.staged")
-	_ = os.WriteFile(mcpStaged, []byte("new-mcp"), 0o755)
 
-	txPath := filepath.Join(stateDir, "tx.json")
-	txStatePath := filepath.Join(stateDir, "tx.state")
-	lockPath := filepath.Join(stateDir, "started.lock")
-	errLog := filepath.Join(stateDir, "last-update.log")
-	_ = writeTransactionAtomic(txPath, updateTransaction{
-		FromVersion:  "0.1.9",
-		ToVersion:    "0.1.10",
-		TargetApp:    targetApp,
-		BackupApp:    backupApp,
-		BackupParent: backupParent,
-		ErrLog:       errLog,
-	})
-	_ = writeTextAtomic(txStatePath, "prepared\n")
+	openBin := makeStubOpen(t, root, `exit 0`)
 
-	openBin := makeStubOpen(t, root, `touch "`+lockPath+`"; exit 0`)
-	cmd := buildSwapCommand(swapSpec{
-		PID:          0,
-		TargetApp:    targetApp,
-		StagedApp:    stagedApp,
-		BackupApp:    backupApp,
-		StageParent:  stageParent,
-		WorkDir:      workDir,
-		MCPDst:       mcpDst,
-		MCPStaged:    mcpStaged,
-		ErrLog:       errLog,
-		TxStateFile:  txStatePath,
-		StartedLock:  lockPath,
-		OpenBin:      openBin,
-		HealthChecks: 5,
-	})
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("swap helper failed: %v (%s)", err, string(out))
+	// First start of 0.1.10 acquires started.lock and sets Started=true + ownsStartupLock=true.
+	if relaunched := prepareStartupUpdateIn(stateDir, targetApp, "0.1.10", openBin); relaunched {
+		t.Fatal("first start must not roll back")
 	}
 
-	// ErrLog MUST be preserved and then returned & cleared by ConfirmStartupUpdate.
-	warn := confirmStartupUpdateIn(stateDir, "0.1.10")
-	if !strings.Contains(warn, "tamigo-mcp") {
-		t.Fatalf("expected MCP failure warning to survive to ConfirmStartupUpdate, got %q", warn)
+	// Simulate a concurrent non-owner trying to confirm while the owner is still booting:
+	// temporarily drop ownsStartupLock without releasing started.lock.
+	startupLockMu.Lock()
+	ownsStartupLock = false
+	startupLockMu.Unlock()
+	if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", ""); warn != "" {
+		t.Fatalf("non-owner confirm returned warning %q", warn)
 	}
-	if _, err := os.Stat(errLog); !os.IsNotExist(err) {
-		t.Fatalf("errLog should be cleared after being surfaced, err=%v", err)
+	// Backup MUST STILL exist because non-owner is not allowed to confirm!
+	if got := readBundleMarker(t, stagedApp); got != "0.1.9" {
+		t.Fatalf("non-owner confirmation deleted backup, got %q", got)
 	}
-}
 
-func TestPrepareStartupUpdateRecoversInterruptedSwap(t *testing.T) {
-	root := t.TempDir()
-	stateDir := filepath.Join(root, "state")
-	appParent := filepath.Join(root, "Applications")
-	_ = os.MkdirAll(stateDir, 0o700)
-
-	targetApp := filepath.Join(appParent, "Tamigo.app") // missing because SIGKILL struck mid-swap!
-	backupParent := filepath.Join(appParent, ".tamigo-backup-1")
-	backupApp := filepath.Join(backupParent, "Tamigo.app")
-	stageParent := filepath.Join(appParent, ".tamigo-stage-1")
-	stagedApp := filepath.Join(stageParent, "Tamigo.app")
-	makeFakeBundle(t, backupApp, "0.1.9")
-	makeFakeBundle(t, stagedApp, "0.1.10")
-
-	errLog := filepath.Join(stateDir, "last-update.log")
-	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), updateTransaction{
-		FromVersion:  "0.1.9",
-		ToVersion:    "0.1.10",
-		TargetApp:    targetApp,
-		BackupApp:    backupApp,
-		BackupParent: backupParent,
-		StagedApp:    stagedApp,
-		StageParent:  stageParent,
-		ErrLog:       errLog,
-	})
-	_ = writeTextAtomic(filepath.Join(stateDir, "tx.state"), "swapping\n")
-
-	if relaunched := prepareStartupUpdateIn(stateDir, "0.1.9", ""); relaunched {
-		t.Fatal("interrupted swap recovery should restore in place and return false")
-	}
-	if got := readBundleMarker(t, targetApp); got != "0.1.9" {
-		t.Fatalf("targetApp should be restored to 0.1.9, got %q", got)
-	}
-	if warn := confirmStartupUpdateIn(stateDir, "0.1.9"); !strings.Contains(warn, "interrupted update") {
-		t.Fatalf("expected interrupted update warning, got %q", warn)
-	}
-}
-
-func TestPrepareStartupUpdateRollsBackAfterCrashBeforeConfirm(t *testing.T) {
-	root := t.TempDir()
-	stateDir := filepath.Join(root, "state")
-	appParent := filepath.Join(root, "Applications")
-	_ = os.MkdirAll(stateDir, 0o700)
-
-	targetApp := filepath.Join(appParent, "Tamigo.app")
-	backupParent := filepath.Join(appParent, ".tamigo-backup-1")
-	backupApp := filepath.Join(backupParent, "Tamigo.app")
-	makeFakeBundle(t, targetApp, "0.1.10")
-	makeFakeBundle(t, backupApp, "0.1.9")
-
-	errLog := filepath.Join(stateDir, "last-update.log")
-	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), updateTransaction{
-		FromVersion:  "0.1.9",
-		ToVersion:    "0.1.10",
-		TargetApp:    targetApp,
-		BackupApp:    backupApp,
-		BackupParent: backupParent,
-		ErrLog:       errLog,
-		Started:      false,
-	})
-	_ = writeTextAtomic(filepath.Join(stateDir, "tx.state"), "launched\n")
-
-	relaunchMarker := filepath.Join(root, "relaunched.txt")
-	openBin := makeStubOpen(t, root, `echo "$@" > "`+relaunchMarker+`"; exit 0`)
-
-	// First start of 0.1.10 acquires started.lock and marks Started=true.
-	if relaunched := prepareStartupUpdateIn(stateDir, "0.1.10", openBin); relaunched {
-		t.Fatal("first start should not roll back")
-	}
-	// While first start is still holding started.lock, a concurrent launch must NOT roll back.
+	// Verify flock is held, so a concurrent PrepareStartupUpdate does not roll back.
 	lf, err := os.OpenFile(filepath.Join(stateDir, "started.lock"), os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if flockErr := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); flockErr == nil {
 		_ = lf.Close()
-		t.Fatal("expected started.lock to be held by first start")
+		t.Fatal("started.lock must remain locked while first start is alive")
 	}
 	_ = lf.Close()
-	if relaunched := prepareStartupUpdateIn(stateDir, "0.1.10", openBin); relaunched {
-		t.Fatal("concurrent second instance while first is booting must not roll back")
-	}
 
-	// Simulate first start crashing before ConfirmStartupUpdate (OS releases flock).
+	// Simulate first start crashing before OnShow (OS releases flock).
 	releaseStartedLock("")
 
-	// Next launch of 0.1.10 sees Started=true and free lock -> rolls back to 0.1.9 and relaunches!
-	if relaunched := prepareStartupUpdateIn(stateDir, "0.1.10", openBin); !relaunched {
-		t.Fatal("second launch after unconfirmed crash must roll back and relaunch previous version")
+	// Next launch sees Started=true and free lock -> rolls back atomically to 0.1.9!
+	if relaunched := prepareStartupUpdateIn(stateDir, targetApp, "0.1.10", openBin); !relaunched {
+		t.Fatal("second launch after crash before OnShow must roll back and relaunch")
 	}
 	if got := readBundleMarker(t, targetApp); got != "0.1.9" {
 		t.Fatalf("expected rollback to 0.1.9, got %q", got)
 	}
-	if warn := confirmStartupUpdateIn(stateDir, "0.1.9"); !strings.Contains(warn, "Rolled back failed update to v0.1.10") {
-		t.Fatalf("expected rollback notice on restored 0.1.9 startup, got %q", warn)
+	if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.9", ""); !strings.Contains(warn, "Rolled back failed update to v0.1.10") {
+		t.Fatalf("expected rollback warning on 0.1.9 startup, got %q", warn)
+	}
+
+	// Verify MCP failure during ConfirmStartupUpdate returns a warning instead of losing diagnostics.
+	stageParent2 := filepath.Join(appDir, ".tamigo-stage-mcpwarn")
+	stagedApp2 := filepath.Join(stageParent2, "Tamigo.app")
+	makeFakeBundle(t, stagedApp2, "0.1.11")
+	_ = os.WriteFile(filepath.Join(stageParent2, stagedMCPName), []byte("new-mcp"), 0o755)
+	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), updateTransaction{
+		FromVersion:  "0.1.9",
+		ToVersion:    "0.1.11",
+		BundleDir:    appDir,
+		BundleName:   "Tamigo.app",
+		BackupDir:    filepath.Base(stageParent2),
+		HasStagedMCP: true,
+	})
+	if err := atomicSwapDirs(stagedApp2, targetApp); err != nil {
+		t.Fatal(err)
+	}
+	// Point mcpDst at a symlink so commitStagedMCP rejects it safely and surfaces a warning.
+	mcpDir := filepath.Join(root, "bin2")
+	_ = os.MkdirAll(mcpDir, 0o755)
+	realMCP := filepath.Join(mcpDir, "real-mcp")
+	_ = os.WriteFile(realMCP, []byte("old-mcp"), 0o755)
+	symMCP := filepath.Join(mcpDir, "tamigo-mcp")
+	_ = os.Symlink(realMCP, symMCP)
+
+	if prepareStartupUpdateIn(stateDir, targetApp, "0.1.11", openBin) {
+		t.Fatal("unexpected rollback")
+	}
+	warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.11", symMCP)
+	if !strings.Contains(warn, "tamigo-mcp") {
+		t.Fatalf("expected MCP replacement warning on startup confirmation, got %q", warn)
 	}
 }
