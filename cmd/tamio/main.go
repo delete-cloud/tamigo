@@ -279,17 +279,7 @@ func main() {
 						}
 					}
 					if mainWin != nil {
-						if isDesktopOS(runtime.GOOS) {
-			var confirmOnce sync.Once
-			mainWin.OnShow(func() {
-				confirmOnce.Do(func() {
-					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
-						st.ShowToast(warn, theme.ToneWarn)
-					}
-				})
-			})
-		}
-		if keepAlive {
+						if keepAlive {
 							mainWin.Hide()
 						} else {
 							mainWin.Close()
@@ -299,16 +289,6 @@ func main() {
 			}))
 		}
 
-		if isDesktopOS(runtime.GOOS) {
-			var confirmOnce sync.Once
-			mainWin.OnShow(func() {
-				confirmOnce.Do(func() {
-					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
-						st.ShowToast(warn, theme.ToneWarn)
-					}
-				})
-			})
-		}
 		if keepAlive {
 			// Keep the process alive in the Dock / tray when the window is closed so
 			// MCP, port forwards, SSH sessions, and live monitoring continue running.
