@@ -112,7 +112,7 @@ func TestOversizedMetadataRedirectAndAmbiguousChecksumsRejected(t *testing.T) {
 		_, _ = w.Write(bytes.Repeat([]byte("a"), int(MaxMetadataBytes)+10))
 	}))
 	defer bigSrv.Close()
-	if _, _, err := FetchChecksums(context.Background(), bigSrv.Client(), bigSrv.URL, ""); err == nil {
+	if _, err := FetchChecksums(context.Background(), bigSrv.Client(), bigSrv.URL, ""); err == nil {
 		t.Fatal("expected oversized metadata error")
 	}
 
@@ -154,16 +154,16 @@ func TestManifestEd25519SignatureVerification(t *testing.T) {
 	defer func() { ReleaseSigningPublicKeyHex = prev }()
 
 	// Valid signature passes.
-	sums, verified, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", srv.URL+"/SHA256SUMS.txt.sig")
-	if err != nil || !verified || sums["tamigo-0.2.0-macos-arm64.dmg"] == "" {
-		t.Fatalf("expected verified manifest, got sums=%v verified=%v err=%v", sums, verified, err)
+	sums, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", srv.URL+"/SHA256SUMS.txt.sig")
+	if err != nil || sums["tamigo-0.2.0-macos-arm64.dmg"] == "" {
+		t.Fatalf("expected verified manifest, got sums=%v err=%v", sums, err)
 	}
 	// Missing signature fails when pinned.
-	if _, _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", ""); err == nil {
+	if _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", ""); err == nil {
 		t.Fatal("expected error when signature URL is missing with pinned key")
 	}
 	// Bad signature fails.
-	if _, _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", srv.URL+"/bad.sig"); err == nil {
+	if _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", srv.URL+"/bad.sig"); err == nil {
 		t.Fatal("expected error on invalid Ed25519 signature")
 	}
 }
@@ -222,7 +222,7 @@ func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	fetchedSums, _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", "")
+	fetchedSums, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", "")
 	if err != nil {
 		t.Fatalf("FetchChecksums: %v", err)
 	}
@@ -263,11 +263,41 @@ func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
 		t.Fatalf("extracted binary mismatch: got %q", gotBin)
 	}
 
-	// Canceled context must abort extraction cleanly.
+	// Canceled context must abort extraction cleanly and not leave destPath behind.
 	cCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := ExtractTarGzBinary(cCtx, goodDst, "tamigo-mcp", extractedDst, 1<<20); err == nil {
+	canceledDst := filepath.Join(t.TempDir(), "bin", "tamigo-mcp-canceled")
+	if err := ExtractTarGzBinary(cCtx, goodDst, "tamigo-mcp", canceledDst, 1<<20); err == nil {
 		t.Fatal("expected cancellation error")
+	}
+	if _, statErr := os.Stat(canceledDst); !os.IsNotExist(statErr) {
+		t.Fatalf("canceled extraction must not create destination file, statErr=%v", statErr)
+	}
+
+	// Mid-copy cancellation via ctxReader must abort promptly and clean up.
+	var bigBuf bytes.Buffer
+	bigGW := gzip.NewWriter(&bigBuf)
+	bigTW := tar.NewWriter(bigGW)
+	bigPayload := bytes.Repeat([]byte("A"), 256*1024)
+	_ = bigTW.WriteHeader(&tar.Header{Name: "tamigo-mcp", Mode: 0o755, Size: int64(len(bigPayload)), Typeflag: tar.TypeReg})
+	_, _ = bigTW.Write(bigPayload)
+	_ = bigTW.Close()
+	_ = bigGW.Close()
+	bigArchive := filepath.Join(t.TempDir(), "big.tar.gz")
+	if err := os.WriteFile(bigArchive, bigBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	midCtx, midCancel := context.WithCancel(context.Background())
+	defer midCancel()
+	// Verify ctxReader stops mid-stream once canceled.
+	cr := &ctxReader{ctx: midCtx, r: bytes.NewReader(bigPayload)}
+	buf := make([]byte, 1024)
+	if n, err := cr.Read(buf); err != nil || n != 1024 {
+		t.Fatalf("first ctxReader read = (%d, %v), want (1024, nil)", n, err)
+	}
+	midCancel()
+	if _, err := cr.Read(buf); err == nil {
+		t.Fatal("expected ctxReader to fail immediately after cancellation")
 	}
 }
 

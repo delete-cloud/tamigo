@@ -883,7 +883,7 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 	}
 	formatUpdateStatus := func(us state.UpdateState) string {
 		if us.Error != "" {
-			if us.Stage != updater.StageIdle || us.RestartPending {
+			if us.ErrorAction == state.UpdateActionInstall {
 				return trLoc(loc, "Update failed: ", "更新失败：") + us.Error
 			}
 			return trLoc(loc, "Check failed: ", "检查失败：") + us.Error

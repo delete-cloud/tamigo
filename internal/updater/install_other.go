@@ -14,6 +14,16 @@ func CanSelfUpdateInPlace() bool {
 	return false
 }
 
+// PrepareStartupUpdate is a no-op on non-macOS platforms.
+func PrepareStartupUpdate(_ string) bool {
+	return false
+}
+
+// ConfirmStartupUpdate is a no-op on non-macOS platforms.
+func ConfirmStartupUpdate(_ string) string {
+	return ""
+}
+
 // StageAndScheduleInstall is currently implemented for macOS .app bundles;
 // other platforms direct users to the official GitHub Release page.
 func StageAndScheduleInstall(

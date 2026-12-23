@@ -104,9 +104,10 @@ type AppState struct {
 	quitFn func()
 	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
 
-	updateMu         sync.Mutex
-	updateChecking   bool
-	updateInstalling bool
+	updateMu           sync.Mutex
+	updateChecking     bool
+	updateCheckVisible bool
+	updateInstalling   bool
 
 	syncMu          sync.Mutex
 	syncRunMu       sync.Mutex

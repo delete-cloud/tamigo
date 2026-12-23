@@ -75,7 +75,6 @@ type ReleaseInfo struct {
 	MCPAssetURL        string
 	ChecksumsURL       string
 	ChecksumsSigURL    string
-	SignatureVerified  bool
 	PublisherKeyPinned bool
 }
 
@@ -382,36 +381,34 @@ func decodeEd25519Signature(raw []byte) ([]byte, error) {
 
 // FetchChecksums downloads SHA256SUMS.txt (and verifies SHA256SUMS.txt.sig when
 // ReleaseSigningPublicKeyHex is configured) and returns the parsed checksum map.
-func FetchChecksums(ctx context.Context, client *http.Client, checksumsURL, sigURL string) (map[string]string, bool, error) {
+func FetchChecksums(ctx context.Context, client *http.Client, checksumsURL, sigURL string) (map[string]string, error) {
 	u, _ := url.Parse(checksumsURL)
 	loopback := loopbackOrigin(u)
 	dlClient := secureHTTPClient(client, loopback, 30*time.Second)
 
 	rawManifest, err := fetchBoundedBytes(ctx, dlClient, checksumsURL, MaxMetadataBytes)
 	if err != nil {
-		return nil, false, fmt.Errorf("updater: fetch checksums: %w", err)
+		return nil, fmt.Errorf("updater: fetch checksums: %w", err)
 	}
 
-	verifiedSig := false
 	if pubHex := strings.TrimSpace(ReleaseSigningPublicKeyHex); pubHex != "" {
 		if strings.TrimSpace(sigURL) == "" {
-			return nil, false, fmt.Errorf("updater: release is missing required SHA256SUMS.txt.sig signature")
+			return nil, fmt.Errorf("updater: release is missing required SHA256SUMS.txt.sig signature")
 		}
 		sigBytes, err := fetchBoundedBytes(ctx, dlClient, sigURL, MaxMetadataBytes)
 		if err != nil {
-			return nil, false, fmt.Errorf("updater: fetch manifest signature: %w", err)
+			return nil, fmt.Errorf("updater: fetch manifest signature: %w", err)
 		}
 		if err := VerifyManifestSignature(rawManifest, sigBytes, pubHex); err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		verifiedSig = true
 	}
 
 	sums, err := ParseSHA256Sums(string(rawManifest))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return sums, verifiedSig, nil
+	return sums, nil
 }
 
 func fetchBoundedBytes(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, error) {
@@ -636,7 +633,7 @@ func ExtractTarGzBinary(ctx context.Context, archivePath, targetName, destPath s
 			}
 		}()
 
-		written, copyErr := io.Copy(tmp, io.LimitReader(tr, maxBytes+1))
+		written, copyErr := io.Copy(tmp, &ctxReader{ctx: ctx, r: io.LimitReader(tr, maxBytes+1)})
 		if copyErr != nil {
 			_ = tmp.Close()
 			return fmt.Errorf("updater: extract %q: %w", targetName, copyErr)
@@ -645,6 +642,10 @@ func ExtractTarGzBinary(ctx context.Context, archivePath, targetName, destPath s
 			_ = tmp.Close()
 			return fmt.Errorf("updater: extracted %q exceeds limit %d", targetName, maxBytes)
 		}
+		if err := ctx.Err(); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("updater: extract canceled before commit: %w", err)
+		}
 		if err := tmp.Chmod(0o755); err != nil {
 			_ = tmp.Close()
 			return fmt.Errorf("updater: chmod %q: %w", targetName, err)
@@ -652,12 +653,34 @@ func ExtractTarGzBinary(ctx context.Context, archivePath, targetName, destPath s
 		if err := tmp.Close(); err != nil {
 			return fmt.Errorf("updater: close temp binary: %w", err)
 		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("updater: extract canceled before commit: %w", err)
+		}
 		if err := os.Rename(tmpPath, destPath); err != nil {
 			return fmt.Errorf("updater: replace %q: %w", destPath, err)
 		}
 		cleanup = false
 		return nil
 	}
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.r.Read(p)
+	if err != nil {
+		return n, err
+	}
+	if ctxErr := c.ctx.Err(); ctxErr != nil {
+		return n, ctxErr
+	}
+	return n, nil
 }
 
 // ResolveMacAppBundle inspects exePath and returns the enclosing .app bundle

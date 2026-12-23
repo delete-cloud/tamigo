@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
@@ -22,6 +23,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/internal/ui/vault"
+	"github.com/delete-cloud/tamigo/internal/updater"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -159,6 +161,9 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 }
 
 func main() {
+	if updater.PrepareStartupUpdate(resolveAppVersion()) {
+		return
+	}
 	var appState *state.AppState
 
 	mygo.App.WhenReady(func() {
@@ -301,8 +306,14 @@ func main() {
 			hooks.onApprovalWake = func() {
 				wakeMainWindowForApproval(mainWin)
 			}
+			var mountedOnce sync.Once
 			hooks.onMounted = func() {
-				st.CheckForUpdates(true)
+				mountedOnce.Do(func() {
+					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
+						st.ShowToast(warn, theme.ToneWarn)
+					}
+					st.CheckForUpdates(true)
+				})
 			}
 			if tray != nil {
 				hooks.onTraySync = func(snap traySnapshot) {
