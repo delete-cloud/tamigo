@@ -48,7 +48,7 @@ var settingsCategories = []settingsCategory{
 		icon:     theme.IconSettings,
 		labelEN:  "Appearance",
 		labelZH:  "外观与语言",
-		keywords: "appearance theme light dark system frosted glass language english chinese font size terminal ghostty cursor osc52 clipboard copy select option alt auto open confirm monitor interval hidden files biometric lock",
+		keywords: "appearance theme light dark system frosted glass language english chinese font size terminal ghostty cursor contrast minimum osc52 clipboard copy select option alt auto open confirm monitor interval hidden files biometric lock",
 	},
 	{
 		id:       tabSSH,

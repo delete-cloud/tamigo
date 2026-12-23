@@ -169,6 +169,27 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 		}
 	})
 
+	minContrastSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).MinimumContrast)
+	ui.Watch(func() float32 {
+		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).MinimumContrast
+	}, func(want, _ float32) {
+		if minContrastSig.Peek() != want {
+			minContrastSig.Set(want)
+		}
+	})
+	ui.Watch(minContrastSig.Get, func(sel, _ float32) {
+		cur := domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).MinimumContrast
+		if sel != cur {
+			if err := app.UpdatePreferences(func(p *domain.Preferences) {
+				p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
+					gs.MinimumContrast = sel
+				})
+			}); err != nil {
+				app.ShowToast(err.Error(), theme.ToneDanger)
+			}
+		}
+	})
+
 	terminalRows := []func(){
 		func() {
 			renderPrefStepperRow(app, loc,
@@ -198,6 +219,20 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 						{Value: "Rose Pine", Label: "Rose Pine"},
 						{Value: "One Half Dark", Label: "One Half Dark"},
 					})
+				},
+			)
+		},
+		func() {
+			theme.FormRow(
+				trLoc(loc, "Minimum contrast", "终端最小对比度"),
+				trLoc(loc, "Raise readability of low-contrast ANSI text against its background (updates open tabs immediately).", "自动提升低对比度 ANSI 文本相对背景的可读性（立即应用到已打开标签页）。"),
+				func() {
+					theme.Segmented(minContrastSig, []theme.Option[float32]{
+						{Value: 1, Label: trLoc(loc, "Off", "关闭")},
+						{Value: 1.5, Label: "1.5"},
+						{Value: 3, Label: "3.0"},
+						{Value: 4.5, Label: "4.5"},
+					}, false)
 				},
 			)
 		},

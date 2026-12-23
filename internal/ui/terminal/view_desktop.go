@@ -21,8 +21,10 @@ type desktopGhosttyRenderer struct {
 }
 
 // tamigoTerminalTheme builds Tamigo's default Ghostty palette using concrete
-// sRGB colors (never style.LightDark / style.Palette tokens, because
-// plugins/terminal reads Color.R/G/B directly without theme resolution).
+// sRGB colors. plugins/terminal pushes VT colors (Foreground, Background,
+// Cursor, Palette) via raw Color.R/G/B without resolving style.LightDark or
+// style.Palette tokens; keeping every field concrete avoids blacked-out ANSI
+// colors and stays independent of painter internals.
 func tamigoTerminalTheme(dark bool) *pluginterm.Theme {
 	bg := s.Hex("#16171A")
 	if dark {
@@ -109,11 +111,12 @@ func buildDesktopTerminalOptions(conn PTYConn, cb RendererCallbacks) pluginterm.
 		Font: pluginterm.Font{
 			Size: fontSize,
 		},
-		Theme:        lightTheme,
-		DarkTheme:    darkTheme,
-		Cursor:       resolveCursorStyle(gs.CursorStyle),
-		OptionAsAlt:  gs.OptionAsAlt,
-		CopyOnSelect: resolveCopyOnSelect(gs.CopyOnSelect),
+		Theme:           lightTheme,
+		DarkTheme:       darkTheme,
+		Cursor:          resolveCursorStyle(gs.CursorStyle),
+		MinimumContrast: gs.MinimumContrast,
+		OptionAsAlt:     gs.OptionAsAlt,
+		CopyOnSelect:    resolveCopyOnSelect(gs.CopyOnSelect),
 		// OSC 52 clipboard guard: strictly deny silent reads; deny writes by default
 		// unless explicitly enabled by the user in Terminal settings.
 		NoClipboardWrite: !gs.AllowClipboardWrite,
@@ -192,6 +195,7 @@ func (r *desktopGhosttyRenderer) ApplyPreferences(prefs domain.Preferences) {
 	gs := domain.ParseGhosttySettings(prefs.GhosttyConfig)
 	lightTheme, darkTheme := resolveTerminalThemes(gs.Theme)
 	r.term.SetTheme(lightTheme, darkTheme)
+	r.term.SetMinimumContrast(gs.MinimumContrast)
 	r.term.SetCopyOnSelect(resolveCopyOnSelect(gs.CopyOnSelect))
 }
 

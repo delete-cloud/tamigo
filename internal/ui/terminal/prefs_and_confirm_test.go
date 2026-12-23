@@ -4,7 +4,11 @@ package terminal
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"math"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -37,6 +41,7 @@ func TestBuildDesktopTerminalOptionsAppliesThemeCursorAndOSC52(t *testing.T) {
 	customPrefs.GhosttyConfig = domain.UpdateGhosttySettings(nil, func(gs *domain.GhosttySettings) {
 		gs.Theme = "Catppuccin Mocha"
 		gs.CursorStyle = domain.TerminalCursorBar
+		gs.MinimumContrast = 3
 		gs.AllowClipboardWrite = true
 		gs.CopyOnSelect = true
 		gs.OptionAsAlt = true
@@ -44,6 +49,9 @@ func TestBuildDesktopTerminalOptionsAppliesThemeCursorAndOSC52(t *testing.T) {
 	customOpts := buildDesktopTerminalOptions(&mockPTY{}, RendererCallbacks{Prefs: customPrefs})
 	if customOpts.Font.Size != 16 {
 		t.Fatalf("Font.Size = %v, want 16", customOpts.Font.Size)
+	}
+	if customOpts.MinimumContrast != 3 {
+		t.Fatalf("MinimumContrast = %v, want 3", customOpts.MinimumContrast)
 	}
 	if customOpts.NoClipboardWrite {
 		t.Fatal("expected NoClipboardWrite=false when AllowClipboardWrite=true")
@@ -76,39 +84,94 @@ func TestBuildDesktopTerminalOptionsAppliesThemeCursorAndOSC52(t *testing.T) {
 	}
 }
 
-func assertConcreteColor(t *testing.T, name string, c s.Color) {
+func assertConcreteColor(t *testing.T, name string, c s.Color, requireSet bool) {
 	t.Helper()
-	// MyGo's style.LightDark / style.Palette colors carry a non-zero internal
-	// token and leave R=G=B=0. plugins/terminal reads c.R, c.G, c.B directly,
-	// so any unresolved adaptive/token color silently turns into pure black.
-	concrete := s.RGBA(c.R, c.G, c.B, float32(c.A)/255.0)
-	if c != concrete {
+	if !c.IsSet() {
+		if requireSet {
+			t.Errorf("%s is unset; expected a concrete RGB color", name)
+		}
+		return
+	}
+	// MyGo's style.LightDark / style.Palette colors carry an unresolved theme
+	// token (c.Themed() == true) and leave R=G=B=0. plugins/terminal converts
+	// VT colors using raw R/G/B, so any themed token turns into pure black.
+	if c.Themed() {
 		t.Errorf("%s is an unresolved adaptive/token style.Color (R=%d G=%d B=%d A=%d); plugins/terminal requires concrete RGB colors", name, c.R, c.G, c.B, c.A)
 	}
 }
 
-func TestTamigoTerminalThemeUsesConcreteRGBColors(t *testing.T) {
-	light, dark := resolveTerminalThemes("tamigo")
-	if light == nil || dark == nil {
-		t.Fatal("tamigo theme must return non-nil light and dark themes")
-	}
-	for label, th := range map[string]*pluginterm.Theme{"light": light, "dark": dark} {
-		assertConcreteColor(t, label+".Foreground", th.Foreground)
-		assertConcreteColor(t, label+".Background", th.Background)
-		assertConcreteColor(t, label+".Cursor", th.Cursor)
-		assertConcreteColor(t, label+".CursorText", th.CursorText)
-		assertConcreteColor(t, label+".Selection", th.Selection)
-		if th.Background.R == 0 && th.Background.G == 0 && th.Background.B == 0 {
-			t.Errorf("%s.Background resolved to pure #000000", label)
+func sameRGB(a, b s.Color) bool {
+	return a.R == b.R && a.G == b.G && a.B == b.B
+}
+
+func wcagContrast(a, b s.Color) float64 {
+	lum := func(c s.Color) float64 {
+		lin := func(u uint8) float64 {
+			f := float64(u) / 255.0
+			if f <= 0.04045 {
+				return f / 12.92
+			}
+			return math.Pow((f+0.055)/1.055, 2.4)
 		}
-		for i, c := range th.Palette {
-			assertConcreteColor(t, label+".Palette", c)
-			if i >= 1 && c.R == 0 && c.G == 0 && c.B == 0 {
-				t.Errorf("%s.Palette[%d] is pure #000000 (invisible on dark background)", label, i)
+		return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
+	}
+	la, lb := lum(a), lum(b)
+	if la < lb {
+		la, lb = lb, la
+	}
+	return (la + 0.05) / (lb + 0.05)
+}
+
+func TestTamigoTerminalThemeUsesConcreteRGBColors(t *testing.T) {
+	for _, name := range []string{"", "tamigo", "does-not-exist"} {
+		light, dark := resolveTerminalThemes(name)
+		if light == nil || dark == nil {
+			t.Fatalf("resolveTerminalThemes(%q) must return non-nil light and dark themes", name)
+		}
+		if !sameRGB(light.Background, s.Hex("#16171A")) {
+			t.Errorf("theme %q light.Background = #%02X%02X%02X, want #16171A", name, light.Background.R, light.Background.G, light.Background.B)
+		}
+		if !sameRGB(dark.Background, s.Hex("#121316")) {
+			t.Errorf("theme %q dark.Background = #%02X%02X%02X, want #121316", name, dark.Background.R, dark.Background.G, dark.Background.B)
+		}
+		for label, th := range map[string]*pluginterm.Theme{"light": light, "dark": dark} {
+			prefix := fmt.Sprintf("%q.%s", name, label)
+			assertConcreteColor(t, prefix+".Foreground", th.Foreground, true)
+			assertConcreteColor(t, prefix+".Background", th.Background, true)
+			assertConcreteColor(t, prefix+".Cursor", th.Cursor, false)
+			assertConcreteColor(t, prefix+".CursorText", th.CursorText, false)
+			assertConcreteColor(t, prefix+".Selection", th.Selection, false)
+			if th.Selection.A == 0 || th.Selection.A == 255 {
+				t.Errorf("%s.Selection alpha = %d, want translucent (0 < A < 255)", prefix, th.Selection.A)
 			}
-			if c == th.Background {
-				t.Errorf("%s.Palette[%d] equals Background %v (invisible text)", label, i, th.Background)
+			for i, c := range th.Palette {
+				assertConcreteColor(t, fmt.Sprintf("%s.Palette[%d]", prefix, i), c, true)
+				if sameRGB(c, th.Background) {
+					t.Errorf("%s.Palette[%d] RGB (#%02X%02X%02X) equals Background", prefix, i, c.R, c.G, c.B)
+				}
+				ratio := wcagContrast(c, th.Background)
+				minRatio := 4.5
+				if i == 0 {
+					minRatio = 1.3
+				}
+				if ratio < minRatio {
+					t.Errorf("%s.Palette[%d] (#%02X%02X%02X) contrast vs bg = %.2f:1, want >= %.1f:1", prefix, i, c.R, c.G, c.B, ratio, minRatio)
+				}
 			}
+		}
+	}
+
+	// Verify mobile_term.html ansiPalette stays in lockstep with desktop tamigoTerminalTheme.
+	rawHTML, err := os.ReadFile("mobile_term.html")
+	if err != nil {
+		t.Fatalf("read mobile_term.html: %v", err)
+	}
+	htmlStr := string(rawHTML)
+	desktop := tamigoTerminalTheme(true)
+	for i, c := range desktop.Palette {
+		wantHex := fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+		if !strings.Contains(htmlStr, wantHex) {
+			t.Errorf("mobile_term.html missing desktop Palette[%d] color %s", i, wantHex)
 		}
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -244,6 +246,7 @@ const (
 type GhosttySettings struct {
 	Theme               string
 	CursorStyle         TerminalCursorStyle
+	MinimumContrast     float32
 	AllowClipboardWrite bool
 	CopyOnSelect        bool
 	OptionAsAlt         bool
@@ -254,10 +257,21 @@ func DefaultGhosttySettings() GhosttySettings {
 	return GhosttySettings{
 		Theme:               "tamigo",
 		CursorStyle:         TerminalCursorBlock,
+		MinimumContrast:     1,
 		AllowClipboardWrite: false,
 		CopyOnSelect:        false,
 		OptionAsAlt:         false,
 	}
+}
+
+func clampMinimumContrast(v float32) float32 {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v < 1 {
+		return 1
+	}
+	if v > 21 {
+		return 21
+	}
+	return v
 }
 
 // ParseGhosttySettings extracts structured terminal settings from a Ghostty config blob.
@@ -288,6 +302,10 @@ func ParseGhosttySettings(raw []byte) GhosttySettings {
 			case string(TerminalCursorUnderline):
 				gs.CursorStyle = TerminalCursorUnderline
 			}
+		case "minimum-contrast":
+			if f, err := strconv.ParseFloat(val, 32); err == nil {
+				gs.MinimumContrast = clampMinimumContrast(float32(f))
+			}
 		case "clipboard-write":
 			gs.AllowClipboardWrite = strings.EqualFold(val, "allow")
 		case "copy-on-select":
@@ -316,6 +334,7 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 	default:
 		gs.CursorStyle = TerminalCursorBlock
 	}
+	gs.MinimumContrast = clampMinimumContrast(gs.MinimumContrast)
 
 	clipWrite := "deny"
 	if gs.AllowClipboardWrite {
@@ -333,6 +352,7 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 	managedOrder := []string{
 		"theme",
 		"cursor-style",
+		"minimum-contrast",
 		"clipboard-write",
 		"copy-on-select",
 		"macos-option-as-alt",
@@ -340,6 +360,7 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 	managedValues := map[string]string{
 		"theme":               gs.Theme,
 		"cursor-style":        string(gs.CursorStyle),
+		"minimum-contrast":    strconv.FormatFloat(float64(gs.MinimumContrast), 'g', -1, 32),
 		"clipboard-write":     clipWrite,
 		"copy-on-select":      copySel,
 		"macos-option-as-alt": optAlt,
