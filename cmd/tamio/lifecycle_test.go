@@ -124,15 +124,16 @@ func TestTrayIconPNG(t *testing.T) {
 }
 
 func TestBuildTrayMenuItems(t *testing.T) {
-	var showed, openedLocal, openedSettings int
+	var showed, openedLocal, openedSettings, checkedUpdates int
 	var selectedTab string
 	var openedServer uuid.UUID
 	srvID := uuid.New()
 
 	itemsEN := buildTrayMenuItems(
 		traySnapshot{
-			Locale:     i18n.LocaleEN,
-			MCPRunning: true,
+			Locale:        i18n.LocaleEN,
+			MCPRunning:    true,
+			UpdateVersion: "0.2.0",
 			Machines: []domain.Machine{
 				{ID: srvID, Name: "prod-sg", RemoteAddress: "10.0.0.1", RemotePort: "22"},
 			},
@@ -146,10 +147,11 @@ func TestBuildTrayMenuItems(t *testing.T) {
 			onSelectSession:    func(tabID string) { selectedTab = tabID },
 			onOpenServer:       func(machineID uuid.UUID) { openedServer = machineID },
 			onOpenSettings:     func() { openedSettings++ },
+			onCheckUpdates:     func() { checkedUpdates++ },
 		},
 	)
-	if len(itemsEN) != 10 {
-		t.Fatalf("len(itemsEN) = %d, want 10", len(itemsEN))
+	if len(itemsEN) != 11 {
+		t.Fatalf("len(itemsEN) = %d, want 11", len(itemsEN))
 	}
 	if itemsEN[0].Label != "Show Tamigo" {
 		t.Fatalf("itemsEN[0].Label = %q, want %q", itemsEN[0].Label, "Show Tamigo")
@@ -169,8 +171,11 @@ func TestBuildTrayMenuItems(t *testing.T) {
 	if itemsEN[7].Label != "Settings…" {
 		t.Fatalf("itemsEN[7].Label = %q, want %q", itemsEN[7].Label, "Settings…")
 	}
-	if itemsEN[9].Role != mygo.RoleQuit {
-		t.Fatalf("itemsEN[9].Role = %q, want %q", itemsEN[9].Role, mygo.RoleQuit)
+	if itemsEN[8].Label != "Update Available (v0.2.0)…" {
+		t.Fatalf("itemsEN[8].Label = %q, want %q", itemsEN[8].Label, "Update Available (v0.2.0)…")
+	}
+	if itemsEN[10].Role != mygo.RoleQuit {
+		t.Fatalf("itemsEN[10].Role = %q, want %q", itemsEN[10].Role, mygo.RoleQuit)
 	}
 
 	itemsEN[0].Click(itemsEN[0], nil)
@@ -178,16 +183,17 @@ func TestBuildTrayMenuItems(t *testing.T) {
 	itemsEN[3].Submenu[0].Click(itemsEN[3].Submenu[0], nil)
 	itemsEN[4].Submenu[0].Click(itemsEN[4].Submenu[0], nil)
 	itemsEN[7].Click(itemsEN[7], nil)
-	if showed != 1 || openedLocal != 1 || openedSettings != 1 || selectedTab != "tab-1" || openedServer != srvID {
-		t.Fatalf("callbacks: showed=%d local=%d settings=%d tab=%q srv=%s", showed, openedLocal, openedSettings, selectedTab, openedServer)
+	itemsEN[8].Click(itemsEN[8], nil)
+	if showed != 1 || openedLocal != 1 || openedSettings != 1 || checkedUpdates != 1 || selectedTab != "tab-1" || openedServer != srvID {
+		t.Fatalf("callbacks: showed=%d local=%d settings=%d updates=%d tab=%q srv=%s", showed, openedLocal, openedSettings, checkedUpdates, selectedTab, openedServer)
 	}
 
 	itemsZH := buildTrayMenuItems(traySnapshot{
 		Locale:     i18n.LocaleZHCN,
 		MCPRunning: false,
 	}, trayCallbacks{})
-	if len(itemsZH) != 7 {
-		t.Fatalf("len(itemsZH) without sessions/servers = %d, want 7", len(itemsZH))
+	if len(itemsZH) != 8 {
+		t.Fatalf("len(itemsZH) without sessions/servers = %d, want 8", len(itemsZH))
 	}
 	if itemsZH[0].Label != "显示 Tamigo" {
 		t.Fatalf("itemsZH[0].Label = %q, want %q", itemsZH[0].Label, "显示 Tamigo")
@@ -198,15 +204,19 @@ func TestBuildTrayMenuItems(t *testing.T) {
 	if itemsZH[3].Label != "MCP 服务：已停止" || !itemsZH[3].Disabled {
 		t.Fatalf("itemsZH[3] = {Label:%q, Disabled:%v}, want 已停止 + Disabled", itemsZH[3].Label, itemsZH[3].Disabled)
 	}
+	if itemsZH[5].Label != "检查更新…" {
+		t.Fatalf("itemsZH[5].Label = %q, want %q", itemsZH[5].Label, "检查更新…")
+	}
 }
 
 func TestBuildDesktopAppMenu(t *testing.T) {
-	var localCalls, newServerCalls, settingsCalls, sidebarCalls, closeCalls int
+	var localCalls, newServerCalls, settingsCalls, updateCalls, sidebarCalls, closeCalls int
 	var navigated []state.Route
 	cb := appMenuCallbacks{
 		onNewLocalTerminal: func() { localCalls++ },
 		onNewServer:        func() { newServerCalls++ },
 		onOpenSettings:     func() { settingsCalls++ },
+		onCheckUpdates:     func() { updateCalls++ },
 		onToggleSidebar:    func() { sidebarCalls++ },
 		onNavigate:         func(route state.Route) { navigated = append(navigated, route) },
 		onCloseTabOrWindow: func() { closeCalls++ },
@@ -222,8 +232,8 @@ func TestBuildDesktopAppMenu(t *testing.T) {
 	}
 	fileItems := items[1].Submenu
 	viewItems := items[3].Submenu
-	if fileItems[0].Accelerator != "Cmd+T" || fileItems[1].Accelerator != "Cmd+N" || fileItems[5].Accelerator != "Cmd+W" {
-		t.Fatalf("unexpected macOS File accelerators: %q, %q, %q", fileItems[0].Accelerator, fileItems[1].Accelerator, fileItems[5].Accelerator)
+	if fileItems[0].Accelerator != "Cmd+T" || fileItems[1].Accelerator != "Cmd+N" || fileItems[6].Accelerator != "Cmd+W" {
+		t.Fatalf("unexpected macOS File accelerators: %q, %q, %q", fileItems[0].Accelerator, fileItems[1].Accelerator, fileItems[6].Accelerator)
 	}
 	if viewItems[0].Accelerator != "Ctrl+Cmd+S" || viewItems[2].Accelerator != "Cmd+1" {
 		t.Fatalf("unexpected macOS View accelerators: %q, %q", viewItems[0].Accelerator, viewItems[2].Accelerator)
@@ -232,12 +242,13 @@ func TestBuildDesktopAppMenu(t *testing.T) {
 	fileItems[0].Click(fileItems[0], nil)
 	fileItems[1].Click(fileItems[1], nil)
 	fileItems[3].Click(fileItems[3], nil)
-	fileItems[5].Click(fileItems[5], nil)
+	fileItems[4].Click(fileItems[4], nil)
+	fileItems[6].Click(fileItems[6], nil)
 	viewItems[0].Click(viewItems[0], nil)
 	viewItems[2].Click(viewItems[2], nil) // Home
 	viewItems[8].Click(viewItems[8], nil) // Files
-	if localCalls != 1 || newServerCalls != 1 || settingsCalls != 1 || closeCalls != 1 || sidebarCalls != 1 {
-		t.Fatalf("menu callbacks: local=%d srv=%d settings=%d close=%d sidebar=%d", localCalls, newServerCalls, settingsCalls, closeCalls, sidebarCalls)
+	if localCalls != 1 || newServerCalls != 1 || settingsCalls != 1 || updateCalls != 1 || closeCalls != 1 || sidebarCalls != 1 {
+		t.Fatalf("menu callbacks: local=%d srv=%d settings=%d updates=%d close=%d sidebar=%d", localCalls, newServerCalls, settingsCalls, updateCalls, closeCalls, sidebarCalls)
 	}
 	if len(navigated) != 2 || navigated[0] != state.RouteHome || navigated[1] != state.RouteFiles {
 		t.Fatalf("navigated = %+v, want [home files]", navigated)
@@ -249,8 +260,8 @@ func TestBuildDesktopAppMenu(t *testing.T) {
 		t.Fatalf("linux top-level menu items = %d (first=%q), want 4 starting with File", len(linuxItems), linuxItems[0].Label)
 	}
 	linuxFile := linuxItems[0].Submenu
-	if linuxFile[0].Accelerator != "Ctrl+Shift+T" || linuxFile[1].Accelerator != "Ctrl+Shift+N" || linuxFile[5].Accelerator != "Ctrl+Shift+W" {
-		t.Fatalf("linux/windows must use Ctrl+Shift to avoid stealing terminal Ctrl+W/T/N, got %q, %q, %q", linuxFile[0].Accelerator, linuxFile[1].Accelerator, linuxFile[5].Accelerator)
+	if linuxFile[0].Accelerator != "Ctrl+Shift+T" || linuxFile[1].Accelerator != "Ctrl+Shift+N" || linuxFile[6].Accelerator != "Ctrl+Shift+W" {
+		t.Fatalf("linux/windows must use Ctrl+Shift to avoid stealing terminal Ctrl+W/T/N, got %q, %q, %q", linuxFile[0].Accelerator, linuxFile[1].Accelerator, linuxFile[6].Accelerator)
 	}
 	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" || linuxItems[2].Submenu[2].Accelerator != "Ctrl+Shift+1" {
 		t.Fatalf("unexpected linux View accelerators: %q, %q", linuxItems[2].Submenu[0].Accelerator, linuxItems[2].Submenu[2].Accelerator)

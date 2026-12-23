@@ -23,6 +23,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/syncengine"
 	"github.com/delete-cloud/tamigo/internal/tunnel"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -78,6 +79,8 @@ type AppState struct {
 	Locked                 *ui.Signal[bool]
 	TerminalRequests       *ui.Signal[[]TerminalRequest]
 	SFTPRequests           *ui.Signal[[]SFTPRequest]
+	AvailableUpdate        *ui.Signal[*updater.ReleaseInfo]
+	SettingsTabRequest     *ui.Signal[string]
 
 	vault       *store.VaultStore
 	catalog     *i18n.Catalog
@@ -97,6 +100,7 @@ type AppState struct {
 
 	postMu sync.RWMutex
 	postFn func(func())
+	quitFn func()
 	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
 
 	syncMu          sync.Mutex
@@ -204,6 +208,8 @@ func NewAppState(opts Options) (*AppState, error) {
 		Locked:                 ui.NewSignal(false),
 		TerminalRequests:       ui.NewSignalFunc([]TerminalRequest{}, nil),
 		SFTPRequests:           ui.NewSignalFunc([]SFTPRequest{}, nil),
+		AvailableUpdate:        ui.NewSignalFunc[*updater.ReleaseInfo](nil, nil),
+		SettingsTabRequest:     ui.NewSignal(""),
 
 		vault:         opts.Vault,
 		catalog:       cat,
@@ -491,6 +497,48 @@ func (s *AppState) scheduleAutoSyncIfEnabled() {
 // AppVersion returns the running Tamigo application version string.
 func (s *AppState) AppVersion() string {
 	return s.serverVer
+}
+
+// SetAvailableUpdate updates the cached latest-release info shown in Settings -> About,
+// the sidebar badge, and the desktop tray menu.
+func (s *AppState) SetAvailableUpdate(info *updater.ReleaseInfo) {
+	var cp *updater.ReleaseInfo
+	if info != nil {
+		v := *info
+		cp = &v
+	}
+	s.post(func() { s.AvailableUpdate.Set(cp) })
+}
+
+// OpenSettingsTab navigates to Settings and switches to tab (e.g. "about", "mcp").
+func (s *AppState) OpenSettingsTab(tab string) {
+	s.post(func() {
+		if strings.TrimSpace(tab) != "" {
+			s.SettingsTabRequest.Set(strings.TrimSpace(tab))
+		}
+		s.ActiveRoute.Set(RouteSettings)
+	})
+}
+
+// SetQuitFunc registers the desktop application's graceful quit callback
+// (used by the in-app updater after staging a verified update for relaunch).
+func (s *AppState) SetQuitFunc(fn func()) {
+	s.postMu.Lock()
+	s.quitFn = fn
+	s.postMu.Unlock()
+}
+
+// RequestQuit invokes the registered application quit callback, returning false
+// when running headless or on platforms without a programmatic quit handler.
+func (s *AppState) RequestQuit() bool {
+	s.postMu.RLock()
+	fn := s.quitFn
+	s.postMu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	fn()
+	return true
 }
 
 // SaveMachine validates and persists a Machine, refreshing Machines signal.

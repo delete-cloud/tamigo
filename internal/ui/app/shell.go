@@ -541,6 +541,42 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 				s.Gap(6),
 			).Children(func() {
 				renderSidebarStatusFooter(app)
+				ui.Show(func() bool {
+					u := app.AvailableUpdate.Get()
+					return u != nil && u.UpdateAvailable && u.LatestVersion != ""
+				}, func() {
+					ui.ButtonBase().Label("Update Available").Style(
+						s.Width(s.Fill),
+						s.Height(26),
+						s.PaddingX(theme.S2),
+						s.Radius(8),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(theme.S2),
+						s.Background(theme.CAccentFill),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(theme.CFill11)),
+					).OnClick(func() {
+						app.OpenSettingsTab("about")
+					}).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+							theme.Icon(theme.IconDownload, 12, theme.CAccent)
+							ui.Text(func() string {
+								if app.Locale.Get() == i18n.LocaleZHCN {
+									return "发现新版本"
+								}
+								return "Update Available"
+							}).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), s.TextColor(theme.CAccent), s.SingleLine(true))
+						})
+						ui.Text(func() string {
+							if u := app.AvailableUpdate.Get(); u != nil && u.LatestVersion != "" {
+								return "v" + u.LatestVersion
+							}
+							return ""
+						}).Style(s.FontSize(theme.FontCaption), s.Font("monospace"), s.TextColor(theme.CAccent), s.SingleLine(true))
+					})
+				})
 				renderSidebarPlaceRow(app, sidebarItemSpec{
 					route: state.RouteSettings,
 					icon:  theme.IconSettings,

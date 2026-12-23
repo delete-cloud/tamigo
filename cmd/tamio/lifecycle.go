@@ -24,10 +24,11 @@ type traySessionEntry struct {
 }
 
 type traySnapshot struct {
-	Locale     i18n.Locale
-	MCPRunning bool
-	Machines   []domain.Machine
-	Sessions   []traySessionEntry
+	Locale        i18n.Locale
+	MCPRunning    bool
+	UpdateVersion string
+	Machines      []domain.Machine
+	Sessions      []traySessionEntry
 }
 
 type trayCallbacks struct {
@@ -36,12 +37,14 @@ type trayCallbacks struct {
 	onSelectSession    func(tabID string)
 	onOpenServer       func(machineID uuid.UUID)
 	onOpenSettings     func()
+	onCheckUpdates     func()
 }
 
 type appMenuCallbacks struct {
 	onNewLocalTerminal func()
 	onNewServer        func()
 	onOpenSettings     func()
+	onCheckUpdates     func()
 	onToggleSidebar    func()
 	onNavigate         func(route state.Route)
 	onCloseTabOrWindow func()
@@ -111,6 +114,10 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 	sessionsLabel := "Active Sessions"
 	serversLabel := "Servers"
 	settingsLabel := "Settings…"
+	checkUpdateLabel := "Check for Updates…"
+	if v := strings.TrimSpace(snap.UpdateVersion); v != "" {
+		checkUpdateLabel = fmt.Sprintf("Update Available (v%s)…", strings.TrimPrefix(v, "v"))
+	}
 	mcpStatus := "MCP Server: Stopped"
 	if snap.MCPRunning {
 		mcpStatus = "MCP Server: Running"
@@ -121,6 +128,10 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 		sessionsLabel = "活动会话"
 		serversLabel = "服务器"
 		settingsLabel = "设置…"
+		checkUpdateLabel = "检查更新…"
+		if v := strings.TrimSpace(snap.UpdateVersion); v != "" {
+			checkUpdateLabel = fmt.Sprintf("发现新版本 (v%s)…", strings.TrimPrefix(v, "v"))
+		}
 		mcpStatus = "MCP 服务：已停止"
 		if snap.MCPRunning {
 			mcpStatus = "MCP 服务：运行中"
@@ -214,6 +225,14 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 				}
 			},
 		},
+		&mygo.MenuItem{
+			Label: checkUpdateLabel,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if cb.onCheckUpdates != nil {
+					cb.onCheckUpdates()
+				}
+			},
+		},
 		mygo.Separator(),
 		&mygo.MenuItem{Role: mygo.RoleQuit},
 	)
@@ -274,6 +293,14 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					if cb.onOpenSettings != nil {
 						cb.onOpenSettings()
+					}
+				},
+			},
+			{
+				Label: "Check for Updates…",
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if cb.onCheckUpdates != nil {
+						cb.onCheckUpdates()
 					}
 				},
 			},

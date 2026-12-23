@@ -164,6 +164,24 @@ func Page(app *state.AppState) ui.Element {
 		}
 	}
 
+	if app != nil {
+		applyRequestedTab := func(req string) {
+			switch req {
+			case tabBackup, tabAppearance, tabSSH, tabMCP, tabAbout:
+				selectCategory(req)
+				app.SettingsTabRequest.Set("")
+			}
+		}
+		if initialReq := app.SettingsTabRequest.Peek(); initialReq != "" {
+			applyRequestedTab(initialReq)
+		}
+		ui.Watch(app.SettingsTabRequest.Get, func(req, _ string) {
+			if req != "" {
+				applyRequestedTab(req)
+			}
+		})
+	}
+
 	categoryTitle := func(id string, loc i18n.Locale) string {
 		for _, c := range settingsCategories {
 			if c.id == id {

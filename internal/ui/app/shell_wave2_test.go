@@ -6,6 +6,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/ui/app"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -72,5 +73,27 @@ func TestShellSidebarCollapseAndSessionDirectClose(t *testing.T) {
 	}
 	if st.ActiveRoute.Peek() != state.RouteHome {
 		t.Fatalf("ActiveRoute after closing active session = %q, want home", st.ActiveRoute.Peek())
+	}
+
+	// Setting AvailableUpdate surfaces the sidebar update pill and clicking it opens Settings -> About.
+	st.SetAvailableUpdate(&updater.ReleaseInfo{
+		CurrentVersion:  "0.1.9",
+		LatestVersion:   "0.1.10",
+		UpdateAvailable: true,
+		ReleaseURL:      "https://github.com/delete-cloud/tamigo/releases/tag/v0.1.10",
+	})
+	tt.Frame()
+	if !tt.HasText("v0.1.10") {
+		t.Fatalf("expected sidebar update pill showing v0.1.10, got %v", tt.Texts())
+	}
+	if err := tt.Click("Update Available"); err != nil {
+		t.Fatalf("Click(Update Available): %v", err)
+	}
+	tt.Frame()
+	if st.ActiveRoute.Peek() != state.RouteSettings || st.SettingsTabRequest.Peek() != "about" {
+		t.Fatalf("route=%q tabReq=%q, want settings/about", st.ActiveRoute.Peek(), st.SettingsTabRequest.Peek())
+	}
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
 	}
 }

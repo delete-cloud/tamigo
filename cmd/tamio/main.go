@@ -22,6 +22,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/internal/ui/vault"
+	"github.com/delete-cloud/tamigo/internal/updater"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -138,11 +139,16 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 						Title: title,
 					})
 				}
+				updateVer := ""
+				if u := st.AvailableUpdate.Get(); u != nil && u.UpdateAvailable {
+					updateVer = u.LatestVersion
+				}
 				hooks.onTraySync(traySnapshot{
-					Locale:     st.Locale.Get(),
-					MCPRunning: st.MCPRunning.Get(),
-					Machines:   st.Machines.Get(),
-					Sessions:   sessions,
+					Locale:        st.Locale.Get(),
+					MCPRunning:    st.MCPRunning.Get(),
+					UpdateVersion: updateVer,
+					Machines:      st.Machines.Get(),
+					Sessions:      sessions,
 				})
 			})
 		}
@@ -164,8 +170,19 @@ func main() {
 			log.Fatalf("tamigo: bootstrap failed: %v", err)
 		}
 		appState = st
+		st.SetQuitFunc(mygo.App.Quit)
 		st.StartLiveMonitor()
 		st.TriggerAutoSyncNow()
+		if isDesktopOS(runtime.GOOS) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				res, err := updater.CheckLatestRelease(ctx, nil, updater.LatestReleaseAPIURL, st.AppVersion())
+				if err == nil && res.UpdateAvailable {
+					st.SetAvailableUpdate(&res)
+				}
+			}()
+		}
 
 		mygo.App.OnDidResignActive(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -206,6 +223,10 @@ func main() {
 			st.Navigate(state.RouteSettings)
 			showMainWindow(mainWin)
 		}
+		onCheckUpdates := func() {
+			st.OpenSettingsTab("about")
+			showMainWindow(mainWin)
+		}
 		onNewLocalTerminal := func() {
 			st.OpenLocalTerminal()
 			showMainWindow(mainWin)
@@ -227,6 +248,7 @@ func main() {
 			onSelectSession:    onSelectSession,
 			onOpenServer:       onOpenServer,
 			onOpenSettings:     onOpenSettings,
+			onCheckUpdates:     onCheckUpdates,
 		}
 		tray = setupDesktopTray(st, trayCB)
 		keepAlive := shouldKeepAliveOnClose(runtime.GOOS, tray != nil)
@@ -240,6 +262,7 @@ func main() {
 					showMainWindow(mainWin)
 				},
 				onOpenSettings:  onOpenSettings,
+				onCheckUpdates:  onCheckUpdates,
 				onToggleSidebar: st.ToggleSidebar,
 				onNavigate: func(route state.Route) {
 					st.Navigate(route)

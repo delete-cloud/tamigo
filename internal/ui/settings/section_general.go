@@ -15,6 +15,7 @@ import (
 	uiapp "github.com/delete-cloud/tamigo/internal/ui/app"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/updater"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -869,77 +870,214 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 		})
 	})
 
+	var initialUpdateInfo *updater.ReleaseInfo
+	initialUpdateStatus := ""
+	if app != nil {
+		if existing := app.AvailableUpdate.Peek(); existing != nil && existing.UpdateAvailable {
+			cp := *existing
+			initialUpdateInfo = &cp
+			initialUpdateStatus = trLoc(loc, "Update available: v", "发现新版本：v") + cp.LatestVersion
+		}
+	}
+
 	updateChecking := ui.NewSignal(false)
-	updateStatus := ui.NewSignal("")
-	updateReleaseURL := ui.NewSignal("")
-	updateAvailable := ui.NewSignal(false)
+	updateInstalling := ui.NewSignal(false)
+	updateStatus := ui.NewSignal(initialUpdateStatus)
+	updateInfo := ui.NewSignalFunc(initialUpdateInfo, nil)
+
+	if app != nil {
+		ui.Watch(app.AvailableUpdate.Get, func(next, _ *updater.ReleaseInfo) {
+			if next != nil && next.UpdateAvailable && !updateInstalling.Peek() {
+				cp := *next
+				updateInfo.Set(&cp)
+				updateStatus.Set(trNow(app, "Update available: v", "发现新版本：v") + cp.LatestVersion)
+			}
+		})
+	}
+
+	canInPlaceFor := func(info *updater.ReleaseInfo) bool {
+		return info != nil &&
+			info.UpdateAvailable &&
+			updater.CanSelfUpdateInPlace() &&
+			info.AssetURL != "" &&
+			info.ChecksumsURL != ""
+	}
+	canInPlaceInstall := func() bool {
+		return canInPlaceFor(updateInfo.Get())
+	}
 
 	// Group 1: Runtime & License
 	renderGroup(
 		trLoc(loc, "Runtime & License", "运行时与协议"),
 		nil,
 		func() {
-			theme.FormRow(
-				trLoc(loc, "Software Updates", "检查更新"),
-				trLoc(loc, "Check GitHub Releases for newer versions of Tamigo.", "检查 GitHub Releases 上是否有新版 Tamigo。"),
-				func() {
-					ui.Row().Style(rowWrapStyle).Children(func() {
-						ui.Show(func() bool { return updateStatus.Get() != "" }, func() {
-							ui.Text(updateStatus.Get).Style(theme.FHelp, s.TextColor(func() s.Color {
-								if updateAvailable.Get() {
-									return theme.CAccent
-								}
-								return s.Palette.TextMuted
-							}))
-						})
-						ui.Show(func() bool { return updateAvailable.Get() && updateReleaseURL.Get() != "" }, func() {
-							theme.ButtonWith(trLoc(loc, "Open Release", "打开下载页"), theme.IconExternalLink, theme.ButtonPrimary, theme.ButtonSmall, func() {
-								if uiCtx := ui.Current(); uiCtx != nil {
-									uiCtx.OpenURL(updateReleaseURL.Peek())
-								}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+				theme.FormRow(
+					trLoc(loc, "Software Updates", "软件更新"),
+					trLoc(loc, "Check GitHub Releases, verify SHA-256 checksums, and update Tamigo in place on macOS.", "检查 GitHub Releases、校验 SHA-256 并在 macOS 上一键下载更新与重启。"),
+					func() {
+						ui.Row().Style(rowWrapStyle).Children(func() {
+							ui.Show(func() bool { return updateStatus.Get() != "" }, func() {
+								ui.Text(updateStatus.Get).Style(theme.FHelp, s.TextColor(func() s.Color {
+									if info := updateInfo.Get(); info != nil && info.UpdateAvailable {
+										return theme.CAccent
+									}
+									return s.Palette.TextMuted
+								}))
 							})
-						})
-						checkBtn := theme.ButtonWith(func() string {
-							if updateChecking.Get() {
-								return trLoc(loc, "Checking…", "检查中…")
-							}
-							return trLoc(loc, "Check for Updates", "检查更新")
-						}, theme.IconRefreshCW, theme.ButtonSecondary, theme.ButtonSmall, func() {
-							if updateChecking.Peek() {
-								return
-							}
-							uiCtx := ui.Current()
-							if uiCtx == nil {
-								return
-							}
-							updateChecking.Set(true)
-							updateStatus.Set("")
-							updateAvailable.Set(false)
-							updateReleaseURL.Set("")
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-								defer cancel()
-								res, err := CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, appVer)
-								uiCtx.Post(func() {
-									updateChecking.Set(false)
-									if err != nil {
-										updateStatus.Set(trNow(app, "Check failed: ", "检查失败：") + err.Error())
+
+							ui.Show(canInPlaceInstall, func() {
+								installBtn := theme.ButtonWith(func() string {
+									if updateInstalling.Get() {
+										return trLoc(loc, "Updating…", "正在更新…")
+									}
+									return trLoc(loc, "Update & Restart", "立即更新并重启")
+								}, theme.IconDownload, theme.ButtonPrimary, theme.ButtonSmall, func() {
+									if updateInstalling.Peek() || updateChecking.Peek() {
 										return
 									}
-									if res.UpdateAvailable {
-										updateAvailable.Set(true)
-										updateReleaseURL.Set(res.ReleaseURL)
-										updateStatus.Set(trNow(app, "Update available: v", "发现新版本：v") + res.LatestVersion)
-									} else {
-										updateStatus.Set(trNow(app, "Up to date (v", "已是最新版本 (v") + res.CurrentVersion + ")")
+									info := updateInfo.Peek()
+									if info == nil || !info.UpdateAvailable {
+										return
+									}
+									uiCtx := ui.Current()
+									if uiCtx == nil {
+										return
+									}
+									infoCopy := *info
+									updateInstalling.Set(true)
+									updateStatus.Set(trNow(app, "Fetching SHA256SUMS.txt…", "正在获取校验文件…"))
+									go func() {
+										ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+										defer cancel()
+										scheduled, err := updater.StageAndScheduleInstall(ctx, nil, infoCopy, func(stage updater.ProgressStage, dl, total int64) {
+											var msg string
+											switch stage {
+											case updater.StageChecksums:
+												msg = trNow(app, "Fetching SHA256SUMS.txt…", "正在获取 SHA256 校验文件…")
+											case updater.StageDownloading:
+												if total > 0 {
+													msg = fmt.Sprintf("%s %.1f / %.1f MB…",
+														trNow(app, "Downloading", "正在下载"),
+														float64(dl)/(1024*1024),
+														float64(total)/(1024*1024),
+													)
+												} else if dl > 0 {
+													msg = fmt.Sprintf("%s %.1f MB…",
+														trNow(app, "Downloading", "正在下载"),
+														float64(dl)/(1024*1024),
+													)
+												} else {
+													msg = trNow(app, "Downloading release…", "正在下载安装包…")
+												}
+											case updater.StageVerifying:
+												msg = trNow(app, "Verifying SHA-256 & signature…", "正在校验 SHA-256 与签名…")
+											case updater.StageInstalling:
+												msg = trNow(app, "Installing & restarting…", "正在安装并准备重启…")
+											}
+											uiCtx.Post(func() {
+												updateStatus.Set(msg)
+											})
+										})
+										uiCtx.Post(func() {
+											if err != nil {
+												updateInstalling.Set(false)
+												updateStatus.Set(trNow(app, "Update failed: ", "更新失败：") + err.Error())
+												if app != nil {
+													app.ShowToast(trNow(app, "Update failed: ", "更新失败：")+err.Error(), theme.ToneDanger)
+												}
+												return
+											}
+											if scheduled {
+												updateStatus.Set(trNow(app, "Restarting into v", "正在重启到 v") + infoCopy.LatestVersion + "…")
+												if app == nil || !app.RequestQuit() {
+													updateInstalling.Set(false)
+													updateStatus.Set(trNow(app, "Update staged — quit Tamigo to finish installing.", "更新已就绪，请退出 Tamigo 以完成替换并重启。"))
+												}
+											}
+										})
+									}()
+								})
+								installBtn.Disabled(func() bool { return updateInstalling.Get() || updateChecking.Get() })
+							})
+
+							ui.Show(func() bool {
+								info := updateInfo.Get()
+								return info != nil && info.UpdateAvailable && info.ReleaseURL != ""
+							}, func() {
+								variant := theme.ButtonPrimary
+								if canInPlaceFor(updateInfo.Peek()) {
+									variant = theme.ButtonSecondary
+								}
+								theme.ButtonWith(trLoc(loc, "Open Release", "打开下载页"), theme.IconExternalLink, variant, theme.ButtonSmall, func() {
+									info := updateInfo.Peek()
+									if info != nil && info.ReleaseURL != "" {
+										if uiCtx := ui.Current(); uiCtx != nil {
+											uiCtx.OpenURL(info.ReleaseURL)
+										}
 									}
 								})
-							}()
+							})
+
+							checkBtn := theme.ButtonWith(func() string {
+								if updateChecking.Get() {
+									return trLoc(loc, "Checking…", "检查中…")
+								}
+								return trLoc(loc, "Check for Updates", "检查更新")
+							}, theme.IconRefreshCW, theme.ButtonSecondary, theme.ButtonSmall, func() {
+								if updateChecking.Peek() || updateInstalling.Peek() {
+									return
+								}
+								uiCtx := ui.Current()
+								if uiCtx == nil {
+									return
+								}
+								updateChecking.Set(true)
+								updateStatus.Set("")
+								go func() {
+									ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+									defer cancel()
+									res, err := CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, appVer)
+									uiCtx.Post(func() {
+										updateChecking.Set(false)
+										if err != nil {
+											updateStatus.Set(trNow(app, "Check failed: ", "检查失败：") + err.Error())
+											return
+										}
+										resCopy := res
+										updateInfo.Set(&resCopy)
+										if res.UpdateAvailable {
+											if app != nil {
+												app.SetAvailableUpdate(&resCopy)
+											}
+											updateStatus.Set(trNow(app, "Update available: v", "发现新版本：v") + res.LatestVersion)
+										} else {
+											if app != nil {
+												app.SetAvailableUpdate(nil)
+											}
+											updateStatus.Set(trNow(app, "Up to date (v", "已是最新版本 (v") + res.CurrentVersion + ")")
+										}
+									})
+								}()
+							})
+							checkBtn.Disabled(func() bool { return updateChecking.Get() || updateInstalling.Get() })
 						})
-						checkBtn.Disabled(updateChecking.Get)
+					},
+				)
+				ui.Show(func() bool {
+					info := updateInfo.Get()
+					return info != nil && info.UpdateAvailable && strings.TrimSpace(info.ReleaseNotes) != ""
+				}, func() {
+					ui.Box().Style(sunkenCodeBoxStyle, s.MarginBottom(theme.S3)).Children(func() {
+						ui.Text(func() string {
+							if info := updateInfo.Get(); info != nil {
+								return info.ReleaseNotes
+							}
+							return ""
+						}).Style(theme.FHelp)
 					})
-				},
-			)
+				})
+			})
 		},
 		func() {
 			theme.FormRow(
