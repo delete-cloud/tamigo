@@ -337,13 +337,27 @@ func main() {
 			Content:              ui.View(buildRootViewWithHooks(st, true, &mainWin, hooks)),
 		})
 		if isDesktopOS(runtime.GOOS) {
-			var confirmOnce sync.Once
+			var confirmMu sync.Mutex
+			var confirmed bool
+			var confirmAttempts int
 			mainWin.OnShow(func() {
-				confirmOnce.Do(func() {
-					if warn := updater.ConfirmStartupUpdate(resolveAppVersion()); warn != "" {
-						st.ShowToast(warn, theme.ToneWarn)
-					}
-				})
+				confirmMu.Lock()
+				if confirmed || confirmAttempts >= 3 {
+					confirmMu.Unlock()
+					return
+				}
+				confirmAttempts++
+				confirmMu.Unlock()
+
+				warn, ok := updater.ConfirmStartupUpdate(resolveAppVersion())
+				if ok {
+					confirmMu.Lock()
+					confirmed = true
+					confirmMu.Unlock()
+				}
+				if warn != "" {
+					st.ShowToast(warn, theme.ToneWarn)
+				}
 			})
 		}
 		if keepAlive {

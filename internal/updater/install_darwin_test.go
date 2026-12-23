@@ -68,8 +68,6 @@ func TestDeveloperIDRequirementSyntaxMatchesMacCodesignTN3127(t *testing.T) {
 		}
 	}
 
-	// Verify against real /usr/bin/codesign that the TN3127 "=" inline requirement
-	// parses cleanly (an ad-hoc binary fails policy, NOT syntax parsing).
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -157,13 +155,21 @@ func makeFakeBundle(t *testing.T, path, marker string) {
 	}
 }
 
+func readFakeBundleVer(path string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(path, "Contents", "version.txt"))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
 func readBundleMarker(t *testing.T, path string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(path, "Contents", "version.txt"))
+	v, err := readFakeBundleVer(path)
 	if err != nil {
 		t.Fatalf("readBundleMarker(%s): %v", path, err)
 	}
-	return string(b)
+	return v
 }
 
 func makeStubOpen(t *testing.T, dir, scriptBody string) string {
@@ -190,12 +196,8 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 		makeFakeBundle(t, stagedApp, "0.1.10")
 
 		tx := updateTransaction{
-			TxID:        "tx-revfail",
-			FromVersion: "0.1.9",
-			ToVersion:   "0.1.10",
-			BundleDir:   appDir,
-			BundleName:  "Tamigo.app",
-			BackupDir:   filepath.Base(stageParent),
+			TxID: "tx-revfail", FromVersion: "0.1.9", ToVersion: "0.1.10",
+			BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
 		}
 		swapCalls := 0
 		flakySwap := func(a, b string) error {
@@ -207,16 +209,12 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 		}
 		transferred, err := commitSwapAndLaunchHelper(
 			stateDir, targetApp, stageParent, stagedApp, "/nonexistent/helper", 0, tx,
-			flakySwap,
+			readFakeBundleVer, flakySwap,
 			func(string, ...string) error { return errors.New("spawn failed") },
 		)
-		if err == nil {
-			t.Fatal("expected error on helper spawn failure")
+		if err == nil || !transferred {
+			t.Fatalf("expected error + ownership transfer, got transferred=%v err=%v", transferred, err)
 		}
-		if !transferred {
-			t.Fatal("ownership must transfer immediately after initial swap so caller defer never deletes backup")
-		}
-		// Backup (now holding 0.1.9) and tx.json MUST BOTH SURVIVE!
 		if got := readBundleMarker(t, stagedApp); got != "0.1.9" {
 			t.Fatalf("backup in stageParent was destroyed! got %q", got)
 		}
@@ -225,7 +223,44 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 		}
 	})
 
-	// Case 2: Overlapping second installation is rejected while first tx is active.
+	// Case 2: New app acquires started.lock during helper-spawn failure -> guarded
+	// rollback yields to the running new app instead of ripping it out!
+	t.Run("helper_start_failure_yields_when_new_app_claimed_startup", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		appDir := filepath.Join(root, "Applications")
+		targetApp := filepath.Join(appDir, "Tamigo.app")
+		stageParent := filepath.Join(appDir, ".tamigo-stage-raced")
+		stagedApp := filepath.Join(stageParent, "Tamigo.app")
+		makeFakeBundle(t, targetApp, "0.1.9")
+		makeFakeBundle(t, stagedApp, "0.1.10")
+
+		tx := updateTransaction{
+			TxID: "tx-raced", FromVersion: "0.1.9", ToVersion: "0.1.10",
+			BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
+		}
+		transferred, err := commitSwapAndLaunchHelper(
+			stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx,
+			readFakeBundleVer, atomicSwapDirs,
+			func(string, ...string) error {
+				// Simulate user launching the swapped new 0.1.10 before helper error returns.
+				_ = os.WriteFile(filepath.Join(stateDir, "started.lock"), nil, 0o600)
+				return errors.New("spawn failed")
+			},
+		)
+		if err == nil || !transferred {
+			t.Fatalf("expected error + ownership transfer, got transferred=%v err=%v", transferred, err)
+		}
+		// Guarded rollback must NOT have rolled back 0.1.10!
+		if got := readBundleMarker(t, targetApp); got != "0.1.10" {
+			t.Fatalf("guarded rollback clobbered active new app: got %q", got)
+		}
+		if got := readBundleMarker(t, stagedApp); got != "0.1.9" {
+			t.Fatalf("backup must remain intact for active new app, got %q", got)
+		}
+	})
+
+	// Case 3: Overlapping active installation rejected; mismatched TxID & self-bundle rejected.
 	t.Run("rejects_overlapping_installation_and_binds_txid", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
@@ -246,7 +281,7 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 		var launchedArgs []string
 		transferred, err := commitSwapAndLaunchHelper(
 			stateDir, targetApp, stageParent1, stagedApp1, "fake-exe", 123, tx1,
-			atomicSwapDirs,
+			readFakeBundleVer, atomicSwapDirs,
 			func(_ string, args ...string) error {
 				launchedArgs = append([]string{}, args...)
 				return nil
@@ -259,30 +294,76 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 			t.Fatalf("unexpected helper args: %v", launchedArgs)
 		}
 
-		// Second overlapping installation MUST be rejected without disturbing tx1.
+		// targetApp is now 0.1.10 (!= FromVersion 0.1.9), so tx1 is genuinely active.
 		tx2 := updateTransaction{
 			TxID: "tx-second", FromVersion: "0.1.9", ToVersion: "0.1.11",
 			BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent2),
 		}
 		transferred2, err := commitSwapAndLaunchHelper(
 			stateDir, targetApp, stageParent2, stagedApp2, "fake-exe", 456, tx2,
-			atomicSwapDirs,
+			readFakeBundleVer, atomicSwapDirs,
 			func(string, ...string) error { return nil },
 		)
 		if err == nil || transferred2 {
 			t.Fatalf("overlapping install must fail cleanly, got transferred=%v err=%v", transferred2, err)
 		}
-		// Helper with mismatched txID must be a clean no-op.
 		if err := runRelaunchHelper(0, "tx-wrong", stateDir, stagedApp1, defaultMacOpenBin, time.Second, 50*time.Millisecond); err != nil {
 			t.Fatalf("mismatched txID helper should be a no-op, got %v", err)
 		}
-		// Helper claiming wrong backup bundle must be rejected.
 		if err := runRelaunchHelper(0, "tx-first", stateDir, stagedApp2, defaultMacOpenBin, time.Second, 50*time.Millisecond); err == nil {
 			t.Fatal("helper with mismatched self backup bundle must fail validation")
 		}
-		// Original swapped targetApp (0.1.10) remains untouched.
 		if got := readBundleMarker(t, targetApp); got != "0.1.10" {
 			t.Fatalf("targetApp was disturbed: %q", got)
+		}
+	})
+
+	// Case 4: Interrupted before initial swap OR after rollback swap leaves stale
+	// tx.json with targetApp still at FromVersion -> reconciled cleanly so future
+	// updates are NEVER permanently blocked!
+	t.Run("reconciles_stale_pre_swap_and_post_rollback_transactions", func(t *testing.T) {
+		for _, sub := range []string{"interrupted_before_swap", "interrupted_after_rollback"} {
+			t.Run(sub, func(t *testing.T) {
+				root := t.TempDir()
+				stateDir := filepath.Join(root, "state")
+				appDir := filepath.Join(root, "Applications")
+				targetApp := filepath.Join(appDir, "Tamigo.app")
+				staleStage := filepath.Join(appDir, ".tamigo-stage-stale")
+				staleBackupApp := filepath.Join(staleStage, "Tamigo.app")
+				makeFakeBundle(t, targetApp, "0.1.9")
+				if sub == "interrupted_before_swap" {
+					makeFakeBundle(t, staleBackupApp, "0.1.10")
+				}
+				staleTx := updateTransaction{
+					TxID: "tx-stale", FromVersion: "0.1.9", ToVersion: "0.1.10",
+					BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(staleStage),
+					Started: sub == "interrupted_after_rollback",
+				}
+				_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), staleTx)
+
+				// Subsequent installation of 0.1.11 reconciles stale tx and succeeds!
+				newStage := filepath.Join(appDir, ".tamigo-stage-fresh")
+				newStagedApp := filepath.Join(newStage, "Tamigo.app")
+				makeFakeBundle(t, newStagedApp, "0.1.11")
+				freshTx := updateTransaction{
+					TxID: "tx-fresh", FromVersion: "0.1.9", ToVersion: "0.1.11",
+					BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(newStage),
+				}
+				transferred, err := commitSwapAndLaunchHelper(
+					stateDir, targetApp, newStage, newStagedApp, "fake-exe", 0, freshTx,
+					readFakeBundleVer, atomicSwapDirs,
+					func(string, ...string) error { return nil },
+				)
+				if err != nil || !transferred {
+					t.Fatalf("stale tx blocked subsequent update: transferred=%v err=%v", transferred, err)
+				}
+				if got := readBundleMarker(t, targetApp); got != "0.1.11" {
+					t.Fatalf("expected fresh 0.1.11 installed, got %q", got)
+				}
+				if _, statErr := os.Stat(staleStage); !os.IsNotExist(statErr) {
+					t.Fatalf("stale unswapped stage dir should be cleaned, err=%v", statErr)
+				}
+			})
 		}
 	})
 }
@@ -306,15 +387,11 @@ func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCrashAfterCommitDoesNotRo
 	_ = os.WriteFile(filepath.Join(stageParent, stagedMCPName), []byte("new-mcp"), 0o755)
 
 	tx := updateTransaction{
-		TxID:         "tx-happy",
-		FromVersion:  "0.1.9",
-		ToVersion:    "0.1.10",
-		BundleDir:    appDir,
-		BundleName:   "Tamigo.app",
-		BackupDir:    filepath.Base(stageParent),
+		TxID: "tx-happy", FromVersion: "0.1.9", ToVersion: "0.1.10",
+		BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
 		HasStagedMCP: true,
 	}
-	if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
+	if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx, readFakeBundleVer, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -325,7 +402,6 @@ func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCrashAfterCommitDoesNotRo
 	}
 	_ = os.Remove(lockPath)
 
-	// MCP and backup remain untouched before window confirmation.
 	if gotMCP, _ := os.ReadFile(mcpDst); string(gotMCP) != "old-mcp" {
 		t.Fatalf("MCP must wait until ConfirmStartupUpdate, got %q", string(gotMCP))
 	}
@@ -336,8 +412,22 @@ func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCrashAfterCommitDoesNotRo
 	if relaunched := prepareStartupUpdateIn(stateDir, targetApp, "0.1.10", openBin, mcpDst); relaunched {
 		t.Fatal("first start must not roll back")
 	}
-	if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", mcpDst); warn != "" {
-		t.Fatalf("unexpected confirmation warning: %q", warn)
+
+	// Simulate transient persistence failure (read-only stateDir) during ConfirmStartupUpdate:
+	// must surface warning + confirmed=false so caller can retry, then succeed once writable!
+	if err := os.Chmod(stateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	warnFail, confirmedFail := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", mcpDst)
+	_ = os.Chmod(stateDir, 0o700)
+	if confirmedFail || warnFail == "" {
+		t.Fatalf("expected confirmed=false + warning on persistence failure, got warn=%q confirmed=%v", warnFail, confirmedFail)
+	}
+
+	// Retry once writable succeeds cleanly.
+	warn, confirmed := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", mcpDst)
+	if !confirmed || warn != "" {
+		t.Fatalf("unexpected retry confirmation result: warn=%q confirmed=%v", warn, confirmed)
 	}
 	if gotMCP, err := os.ReadFile(mcpDst); err != nil || string(gotMCP) != "new-mcp" {
 		t.Fatalf("MCP should be updated after ConfirmStartupUpdate, got %q err=%v", string(gotMCP), err)
@@ -346,27 +436,17 @@ func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCrashAfterCommitDoesNotRo
 		t.Fatalf("backup stageParent should be cleaned after confirmation, err=%v", err)
 	}
 
-	// Simulate an interruption right after Committed=true was written (before
-	// cleanup finished): next PrepareStartupUpdate must finish cleanup and NEVER roll back!
+	// Simulate crash right after Committed=true: next startup finishes cleanup & NEVER rolls back.
 	stageParent2 := filepath.Join(appDir, ".tamigo-stage-postcommit")
 	stagedApp2 := filepath.Join(stageParent2, "Tamigo.app")
 	makeFakeBundle(t, stagedApp2, "0.1.10")
 	_ = os.WriteFile(filepath.Join(stageParent2, stagedMCPName), []byte("mcp-0.1.11"), 0o755)
-	if err := os.WriteFile(filepath.Join(targetApp, "Contents", "version.txt"), []byte("0.1.11"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	txCommitted := updateTransaction{
-		TxID:         "tx-postcommit",
-		FromVersion:  "0.1.10",
-		ToVersion:    "0.1.11",
-		BundleDir:    appDir,
-		BundleName:   "Tamigo.app",
-		BackupDir:    filepath.Base(stageParent2),
-		HasStagedMCP: true,
-		Started:      true,
-		Committed:    true,
-	}
-	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), txCommitted)
+	_ = os.WriteFile(filepath.Join(targetApp, "Contents", "version.txt"), []byte("0.1.11"), 0o644)
+	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), updateTransaction{
+		TxID: "tx-postcommit", FromVersion: "0.1.10", ToVersion: "0.1.11",
+		BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent2),
+		HasStagedMCP: true, Started: true, Committed: true,
+	})
 
 	if relaunched := prepareStartupUpdateIn(stateDir, targetApp, "0.1.11", openBin, mcpDst); relaunched {
 		t.Fatal("committed transaction must NEVER roll back on subsequent startup")
@@ -401,14 +481,10 @@ func TestRelaunchHelperRollsBackOnOpenFailureAndPreMainCrash(t *testing.T) {
 			makeFakeBundle(t, stagedApp, "0.1.10")
 
 			tx := updateTransaction{
-				TxID:        "tx-fail",
-				FromVersion: "0.1.9",
-				ToVersion:   "0.1.10",
-				BundleDir:   appDir,
-				BundleName:  "Tamigo.app",
-				BackupDir:   filepath.Base(stageParent),
+				TxID: "tx-fail", FromVersion: "0.1.9", ToVersion: "0.1.10",
+				BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
 			}
-			if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
+			if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx, readFakeBundleVer, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 
@@ -421,8 +497,8 @@ func TestRelaunchHelperRollsBackOnOpenFailureAndPreMainCrash(t *testing.T) {
 			if _, err := os.Stat(stageParent); !os.IsNotExist(err) {
 				t.Fatalf("broken bundle stageParent should be cleaned after successful rollback, err=%v", err)
 			}
-			if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.9", ""); !strings.Contains(warn, "restored v0.1.9") {
-				t.Fatalf("expected rollback diagnostic on restored 0.1.9 startup, got %q", warn)
+			if warn, ok := confirmStartupUpdateIn(stateDir, targetApp, "0.1.9", ""); !ok || !strings.Contains(warn, "restored v0.1.9") {
+				t.Fatalf("expected rollback diagnostic on restored 0.1.9 startup, got warn=%q ok=%v", warn, ok)
 			}
 		})
 	}
@@ -437,12 +513,8 @@ func TestRollbackNeverDeletesAppIfBackupAlreadyConfirmedOrMissing(t *testing.T) 
 	makeFakeBundle(t, targetApp, "0.1.10")
 
 	tx := updateTransaction{
-		TxID:        "tx-gone",
-		FromVersion: "0.1.9",
-		ToVersion:   "0.1.10",
-		BundleDir:   appDir,
-		BundleName:  "Tamigo.app",
-		BackupDir:   filepath.Base(stageParent),
+		TxID: "tx-gone", FromVersion: "0.1.9", ToVersion: "0.1.10",
+		BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
 	}
 	_ = writeTransactionAtomic(filepath.Join(stateDir, "tx.json"), tx)
 
@@ -467,14 +539,10 @@ func TestPrepareStartupUpdateCrashRollbackOwnershipAndMCPFailureWarning(t *testi
 	makeFakeBundle(t, stagedApp, "0.1.10")
 
 	tx := updateTransaction{
-		TxID:        "tx-crash",
-		FromVersion: "0.1.9",
-		ToVersion:   "0.1.10",
-		BundleDir:   appDir,
-		BundleName:  "Tamigo.app",
-		BackupDir:   filepath.Base(stageParent),
+		TxID: "tx-crash", FromVersion: "0.1.9", ToVersion: "0.1.10",
+		BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
 	}
-	if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
+	if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx, readFakeBundleVer, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -488,7 +556,7 @@ func TestPrepareStartupUpdateCrashRollbackOwnershipAndMCPFailureWarning(t *testi
 	startupLockMu.Lock()
 	ownsStartupLock = false
 	startupLockMu.Unlock()
-	if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", ""); warn != "" {
+	if warn, _ := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", ""); warn != "" {
 		t.Fatalf("non-owner confirm returned warning %q", warn)
 	}
 	if got := readBundleMarker(t, stagedApp); got != "0.1.9" {
@@ -514,8 +582,8 @@ func TestPrepareStartupUpdateCrashRollbackOwnershipAndMCPFailureWarning(t *testi
 	if got := readBundleMarker(t, targetApp); got != "0.1.9" {
 		t.Fatalf("expected rollback to 0.1.9, got %q", got)
 	}
-	if warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.9", ""); !strings.Contains(warn, "Rolled back failed update to v0.1.10") {
-		t.Fatalf("expected rollback warning on 0.1.9 startup, got %q", warn)
+	if warn, ok := confirmStartupUpdateIn(stateDir, targetApp, "0.1.9", ""); !ok || !strings.Contains(warn, "Rolled back failed update to v0.1.10") {
+		t.Fatalf("expected rollback warning on 0.1.9 startup, got warn=%q ok=%v", warn, ok)
 	}
 
 	// MCP failure during ConfirmStartupUpdate returns a warning instead of losing diagnostics.
@@ -524,15 +592,11 @@ func TestPrepareStartupUpdateCrashRollbackOwnershipAndMCPFailureWarning(t *testi
 	makeFakeBundle(t, stagedApp2, "0.1.11")
 	_ = os.WriteFile(filepath.Join(stageParent2, stagedMCPName), []byte("new-mcp"), 0o755)
 	tx2 := updateTransaction{
-		TxID:         "tx-mcpwarn",
-		FromVersion:  "0.1.9",
-		ToVersion:    "0.1.11",
-		BundleDir:    appDir,
-		BundleName:   "Tamigo.app",
-		BackupDir:    filepath.Base(stageParent2),
+		TxID: "tx-mcpwarn", FromVersion: "0.1.9", ToVersion: "0.1.11",
+		BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent2),
 		HasStagedMCP: true,
 	}
-	if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent2, stagedApp2, "fake-exe", 0, tx2, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
+	if _, err := commitSwapAndLaunchHelper(stateDir, targetApp, stageParent2, stagedApp2, "fake-exe", 0, tx2, readFakeBundleVer, atomicSwapDirs, func(string, ...string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	mcpDir := filepath.Join(root, "bin2")
@@ -545,8 +609,8 @@ func TestPrepareStartupUpdateCrashRollbackOwnershipAndMCPFailureWarning(t *testi
 	if prepareStartupUpdateIn(stateDir, targetApp, "0.1.11", openBin, symMCP) {
 		t.Fatal("unexpected rollback")
 	}
-	warn := confirmStartupUpdateIn(stateDir, targetApp, "0.1.11", symMCP)
-	if !strings.Contains(warn, "tamigo-mcp") {
-		t.Fatalf("expected MCP replacement warning on startup confirmation, got %q", warn)
+	warn, ok := confirmStartupUpdateIn(stateDir, targetApp, "0.1.11", symMCP)
+	if !ok || !strings.Contains(warn, "tamigo-mcp") {
+		t.Fatalf("expected MCP replacement warning on startup confirmation, got warn=%q ok=%v", warn, ok)
 	}
 }

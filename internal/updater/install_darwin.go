@@ -198,6 +198,10 @@ func runRelaunchHelper(parentPID int, expectedTxID, stateDir, selfBackupBundle, 
 // or startup already succeeded, and atomically swaps backupApp back into
 // targetApp via RENAME_SWAP. If swap fails, NEITHER bundle is deleted.
 func rollbackUnderLock(stateDir, expectedTxID, expectedTarget, expectedBackup, openBin, reason string, relaunch bool) error {
+	return rollbackUnderLockWith(stateDir, expectedTxID, expectedTarget, expectedBackup, openBin, reason, relaunch, atomicSwapDirs)
+}
+
+func rollbackUnderLockWith(stateDir, expectedTxID, expectedTarget, expectedBackup, openBin, reason string, relaunch bool, swapFn func(string, string) error) error {
 	unlock, err := lockTx(stateDir)
 	if err != nil {
 		return err
@@ -218,12 +222,10 @@ func rollbackUnderLock(stateDir, expectedTxID, expectedTarget, expectedBackup, o
 	if tx.Committed {
 		return nil // Already committed on healthy window show.
 	}
-	// If the new app reached main() before helper took tx.lock, hand off
-	// ownership to PrepareStartupUpdate / ConfirmStartupUpdate.
-	if expectedTarget == "" {
-		if _, statErr := os.Stat(lockPath); statErr == nil {
-			return nil
-		}
+	// If the new app reached main() and created started.lock before we took
+	// tx.lock, hand off ownership to PrepareStartupUpdate / ConfirmStartupUpdate.
+	if _, statErr := os.Stat(lockPath); statErr == nil {
+		return nil
 	}
 
 	targetApp, backupParent, backupApp, err := resolveValidatedTxPaths(tx, expectedTarget)
@@ -239,7 +241,7 @@ func rollbackUnderLock(stateDir, expectedTxID, expectedTarget, expectedBackup, o
 		return fmt.Errorf("target or backup bundle missing")
 	}
 
-	if err := atomicSwapDirs(backupApp, targetApp); err != nil {
+	if err := swapFn(backupApp, targetApp); err != nil {
 		writeDiagnostic(errLogPath, "Update rollback swap failed; both bundles preserved on disk.")
 		return fmt.Errorf("atomic rollback swap failed: %w", err)
 	}
@@ -262,6 +264,72 @@ func rollbackUnderLock(stateDir, expectedTxID, expectedTarget, expectedBackup, o
 		_ = cmd.Process.Release()
 	}
 	return nil
+}
+
+// reconcileStaleTxLocked inspects an existing tx.json while tx.lock is held.
+// If the running bundle is still (or already back) at tx.FromVersion, the
+// transaction is not committed, and no live startup instance holds started.lock,
+// the leftover transaction came from an interruption before the initial swap or
+// after a completed rollback swap and is reconciled cleanly so future updates
+// are never permanently blocked.
+func reconcileStaleTxLocked(stateDir, runningApp, currentVersion string, readVerFn func(string) (string, error)) bool {
+	txPath := filepath.Join(stateDir, "tx.json")
+	lockPath := filepath.Join(stateDir, "started.lock")
+
+	tx, err := readTransaction(txPath)
+	if err != nil {
+		return false
+	}
+	if tx.Committed {
+		return false
+	}
+	// If another live process currently holds started.lock, never reconcile.
+	if lf, openErr := os.OpenFile(lockPath, os.O_RDWR, 0o600); openErr == nil {
+		flockErr := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if flockErr != nil {
+			_ = lf.Close()
+			return false
+		}
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+	}
+
+	targetApp, backupParent, backupApp, pathErr := resolveValidatedTxPaths(tx, runningApp)
+	if pathErr != nil {
+		return false
+	}
+
+	// Determine the version actually installed at targetApp.
+	installedVer := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
+	if readVerFn != nil {
+		if v, vErr := readVerFn(targetApp); vErr == nil && strings.TrimSpace(v) != "" {
+			installedVer = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		}
+	}
+	fromVer := strings.TrimPrefix(strings.TrimSpace(tx.FromVersion), "v")
+	if fromVer == "" || installedVer != fromVer {
+		return false
+	}
+
+	// targetApp is confirmed to be FromVersion (either swap never happened or
+	// rollback swap already succeeded before crash). Only clean backupParent if
+	// backupApp is absent or is NOT FromVersion (never delete a live FromVersion backup).
+	if isRealDir(backupApp) {
+		canRemoveBackup := true
+		if readVerFn != nil {
+			if bv, bErr := readVerFn(backupApp); bErr != nil || strings.TrimPrefix(strings.TrimSpace(bv), "v") == fromVer {
+				canRemoveBackup = false
+			}
+		}
+		if canRemoveBackup {
+			_ = os.RemoveAll(backupParent)
+		}
+	} else {
+		_ = os.RemoveAll(backupParent)
+	}
+	_ = os.Remove(txPath)
+	_ = os.Remove(lockPath)
+	return true
 }
 
 // PrepareStartupUpdate runs as early as possible during app startup (before UI
@@ -301,7 +369,15 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin, mcpDs
 	if err != nil {
 		return false
 	}
+	if strings.TrimSpace(tx.TxID) == "" {
+		return false
+	}
 	if strings.TrimPrefix(strings.TrimSpace(tx.ToVersion), "v") != strings.TrimPrefix(strings.TrimSpace(currentVersion), "v") {
+		// If we booted back into FromVersion after an interrupted pre-swap or
+		// post-rollback transaction, reconcile the stale tx.json cleanly.
+		reconcileStaleTxLocked(stateDir, runningApp, currentVersion, func(app string) (string, error) {
+			return readBundlePlistString(context.Background(), app, "CFBundleShortVersionString")
+		})
 		return false
 	}
 	targetApp, backupParent, backupApp, err := resolveValidatedTxPaths(tx, runningApp)
@@ -397,27 +473,28 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin, mcpDs
 // the active TxID, it first persists Committed=true (making rollback impossible
 // thereafter), then commits any staged tamigo-mcp binary, removes the retained
 // previous-version backup, clears the transaction, and returns any pending
-// non-fatal warning so the app can surface it to the user.
-func ConfirmStartupUpdate(currentVersion string) string {
+// non-fatal warning plus whether startup confirmation completed (false allows
+// bounded retry if persisting Committed=true transiently failed).
+func ConfirmStartupUpdate(currentVersion string) (warning string, confirmed bool) {
 	exe, err := os.Executable()
 	if err != nil {
-		return ""
+		return "", true
 	}
 	runningApp, ok := ResolveMacAppBundle(exe)
 	if !ok {
-		return ""
+		return "", true
 	}
 	stateDir, err := defaultUpdateStateDir()
 	if err != nil {
-		return ""
+		return "", true
 	}
 	return confirmStartupUpdateIn(stateDir, runningApp, currentVersion, defaultManagedMCPPath())
 }
 
-func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string) string {
+func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string) (string, bool) {
 	unlock, err := lockTx(stateDir)
 	if err != nil {
-		return ""
+		return "Failed to acquire update confirmation lock; will retry.", false
 	}
 	defer unlock()
 
@@ -439,7 +516,7 @@ func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string)
 				// the app while leaving the new MCP behind.
 				tx.Committed = true
 				if writeErr := writeTransactionAtomic(txPath, tx); writeErr != nil {
-					return ""
+					return fmt.Sprintf("Failed to confirm update startup (%v); will retry.", writeErr), false
 				}
 				if tx.HasStagedMCP && mcpDst != "" {
 					stagedMCP := filepath.Join(backupParent, stagedMCPName)
@@ -454,7 +531,7 @@ func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string)
 		} else {
 			// Another live process owns an active unconfirmed transaction; do not
 			// touch tx.json, backupParent, or last-update.log yet.
-			return ""
+			return "", true
 		}
 	}
 
@@ -462,7 +539,7 @@ func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string)
 		_ = os.Remove(errLogPath)
 		warnings = append(warnings, saved)
 	}
-	return strings.Join(warnings, " ")
+	return strings.Join(warnings, " "), true
 }
 
 func commitStagedMCP(stagedPath, dstPath string) error {
@@ -730,6 +807,7 @@ func StageAndScheduleInstall(
 		backupExe,
 		os.Getpid(),
 		tx,
+		func(app string) (string, error) { return readBundlePlistString(ctx, app, "CFBundleShortVersionString") },
 		atomicSwapDirs,
 		startHelper,
 	)
@@ -743,14 +821,16 @@ func StageAndScheduleInstall(
 }
 
 // commitSwapAndLaunchHelper is the testable production handoff from installer to
-// detached relaunch helper. Once the initial swap succeeds, ownership of
-// stageParent (now holding the previous app backup) is transferred immediately:
-// stageParent and tx.json are deleted on helper-start failure ONLY if the
-// reverse atomic swap back to targetApp actually succeeds.
+// detached relaunch helper. Before rejecting an existing tx.json, it reconciles
+// any stale interrupted pre-swap or post-rollback transaction. Once the initial
+// swap succeeds, ownership of stageParent (now holding the previous app backup)
+// is transferred immediately, and helper-spawn failure uses the same guarded
+// rollbackUnderLockWith semantics (verifying TxID, Committed, and started.lock).
 func commitSwapAndLaunchHelper(
 	stateDir, targetApp, stageParent, stagedApp, backupExe string,
 	parentPID int,
 	tx updateTransaction,
+	readVerFn func(string) (string, error),
 	swapFn func(string, string) error,
 	startHelperFn func(string, ...string) error,
 ) (ownershipTransferred bool, err error) {
@@ -761,7 +841,11 @@ func commitSwapAndLaunchHelper(
 	txPath := filepath.Join(stateDir, "tx.json")
 	startedLockPath := filepath.Join(stateDir, "started.lock")
 
-	// Reject overlapping installations while any transaction is still active.
+	// Reconcile stale interrupted transactions (e.g. crash before swap or after
+	// rollback swap), then reject any genuinely active overlapping transaction.
+	if _, statErr := os.Stat(txPath); statErr == nil {
+		reconcileStaleTxLocked(stateDir, targetApp, tx.FromVersion, readVerFn)
+	}
 	if existing, rErr := readTransaction(txPath); rErr == nil {
 		unlock()
 		return false, fmt.Errorf("updater: another update transaction (%s -> v%s) is already active", existing.TxID, existing.ToVersion)
@@ -790,21 +874,18 @@ func commitSwapAndLaunchHelper(
 	unlock()
 
 	if startErr := startHelperFn(backupExe, updaterHelperFlag, strconv.Itoa(parentPID), tx.TxID); startErr != nil {
-		// Attempt atomic reverse swap under tx.lock. Delete tx.json and
-		// stageParent ONLY if the reverse swap succeeds!
-		u2, lErr := lockTx(stateDir)
-		if lErr == nil {
-			revErr := swapFn(stagedApp, targetApp)
-			if revErr == nil {
-				_ = os.Remove(txPath)
-				_ = os.RemoveAll(stageParent)
-			} else {
-				writeDiagnostic(diagnosticPath(stateDir), "Failed to start relaunch helper and reverse swap failed; backup preserved.")
-			}
-			u2()
-		} else {
-			writeDiagnostic(diagnosticPath(stateDir), "Failed to start relaunch helper and reacquire lock; backup preserved.")
-		}
+		// Use the same guarded rollback path (checks TxID, Committed, started.lock)
+		// so we never clobber a newly launched instance that already claimed ownership.
+		_ = rollbackUnderLockWith(
+			stateDir,
+			tx.TxID,
+			targetApp,
+			stagedApp,
+			"",
+			"Failed to start relaunch helper; restored previous version.",
+			false,
+			swapFn,
+		)
 		return true, fmt.Errorf("updater: start relaunch helper: %w", startErr)
 	}
 	return true, nil

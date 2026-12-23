@@ -25,8 +25,8 @@ func PrepareStartupUpdate(_ string) bool {
 }
 
 // ConfirmStartupUpdate is a no-op on non-macOS platforms.
-func ConfirmStartupUpdate(_ string) string {
-	return ""
+func ConfirmStartupUpdate(_ string) (string, bool) {
+	return "", true
 }
 
 // StageAndScheduleInstall is currently implemented for macOS .app bundles;
