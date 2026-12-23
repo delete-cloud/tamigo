@@ -239,12 +239,23 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 			TxID: "tx-raced", FromVersion: "0.1.9", ToVersion: "0.1.10",
 			BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
 		}
+		var heldLock *os.File
+		defer func() {
+			if heldLock != nil {
+				_ = syscall.Flock(int(heldLock.Fd()), syscall.LOCK_UN)
+				_ = heldLock.Close()
+			}
+		}()
 		transferred, err := commitSwapAndLaunchHelper(
 			stateDir, targetApp, stageParent, stagedApp, "fake-exe", 0, tx,
 			readFakeBundleVer, atomicSwapDirs,
 			func(string, ...string) error {
-				// Simulate user launching the swapped new 0.1.10 before helper error returns.
-				_ = os.WriteFile(filepath.Join(stateDir, "started.lock"), nil, 0o600)
+				// Simulate the newly launched 0.1.10 acquiring an exclusive flock on started.lock.
+				lf, lErr := os.OpenFile(filepath.Join(stateDir, "started.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+				if lErr == nil {
+					_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+					heldLock = lf
+				}
 				return errors.New("spawn failed")
 			},
 		)
@@ -366,6 +377,67 @@ func TestCommitSwapAndLaunchHelperHandoffFailuresAndOverlapRejection(t *testing.
 			})
 		}
 	})
+
+	// Case 5: Fail-closed reconciliation when version read or lock inspection fails!
+	t.Run("reconcile_fails_closed_on_version_read_or_lock_errors", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		appDir := filepath.Join(root, "Applications")
+		targetApp := filepath.Join(appDir, "Tamigo.app")
+		stageParent := filepath.Join(appDir, ".tamigo-stage-active")
+		stagedApp := filepath.Join(stageParent, "Tamigo.app")
+		makeFakeBundle(t, targetApp, "0.1.10")
+		makeFakeBundle(t, stagedApp, "0.1.9")
+
+		activeTx := updateTransaction{
+			TxID: "tx-active", FromVersion: "0.1.9", ToVersion: "0.1.10",
+			BundleDir: appDir, BundleName: "Tamigo.app", BackupDir: filepath.Base(stageParent),
+		}
+		txPath := filepath.Join(stateDir, "tx.json")
+		_ = writeTransactionAtomic(txPath, activeTx)
+
+		// Unreadable version metadata must NOT clear active transaction!
+		if reconciled := reconcileStaleTxLocked(stateDir, targetApp, func(string) (string, error) {
+			return "", errors.New("plutil timeout")
+		}); reconciled {
+			t.Fatal("reconcileStaleTxLocked must fail closed when version read fails")
+		}
+		if _, err := os.Stat(txPath); err != nil {
+			t.Fatalf("active tx.json was cleared after version read error: %v", err)
+		}
+
+		// Active flock on started.lock must prevent reconciliation even if targetApp is FromVersion.
+		_ = os.WriteFile(filepath.Join(targetApp, "Contents", "version.txt"), []byte("0.1.9"), 0o644)
+		lockPath := filepath.Join(stateDir, "started.lock")
+		lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			_ = lf.Close()
+			t.Fatal(err)
+		}
+		if reconciled := reconcileStaleTxLocked(stateDir, targetApp, readFakeBundleVer); reconciled {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+			t.Fatal("reconcileStaleTxLocked must not clear tx while started.lock is flocked")
+		}
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+
+		// Unreadable started.lock (permission denied, not ENOENT) must also fail closed!
+		if err := os.Chmod(lockPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		reconciled := reconcileStaleTxLocked(stateDir, targetApp, readFakeBundleVer)
+		_ = os.Chmod(lockPath, 0o600)
+		if reconciled {
+			t.Fatal("reconcileStaleTxLocked must fail closed on non-ENOENT lock open error")
+		}
+		if _, err := os.Stat(txPath); err != nil {
+			t.Fatalf("tx.json was cleared after lock open error: %v", err)
+		}
+	})
 }
 
 func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCrashAfterCommitDoesNotRollBack(t *testing.T) {
@@ -411,6 +483,18 @@ func TestRelaunchHelperAndConfirmLifecycleCommitsMCPAndCrashAfterCommitDoesNotRo
 
 	if relaunched := prepareStartupUpdateIn(stateDir, targetApp, "0.1.10", openBin, mcpDst); relaunched {
 		t.Fatal("first start must not roll back")
+	}
+
+	// Simulate transient tx.json read failure while owning startup lock:
+	// must fail closed with confirmed=false so automatic retry runs.
+	txPath := filepath.Join(stateDir, "tx.json")
+	if err := os.Chmod(txPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	warnReadFail, confirmedReadFail := confirmStartupUpdateIn(stateDir, targetApp, "0.1.10", mcpDst)
+	_ = os.Chmod(txPath, 0o600)
+	if confirmedReadFail || warnReadFail == "" {
+		t.Fatalf("expected confirmed=false + warning on tx read failure, got warn=%q confirmed=%v", warnReadFail, confirmedReadFail)
 	}
 
 	// Simulate transient persistence failure (read-only stateDir) during ConfirmStartupUpdate:

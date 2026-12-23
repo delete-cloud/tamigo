@@ -267,12 +267,15 @@ func rollbackUnderLockWith(stateDir, expectedTxID, expectedTarget, expectedBacku
 }
 
 // reconcileStaleTxLocked inspects an existing tx.json while tx.lock is held.
-// If the running bundle is still (or already back) at tx.FromVersion, the
-// transaction is not committed, and no live startup instance holds started.lock,
-// the leftover transaction came from an interruption before the initial swap or
-// after a completed rollback swap and is reconciled cleanly so future updates
-// are never permanently blocked.
-func reconcileStaleTxLocked(stateDir, runningApp, currentVersion string, readVerFn func(string) (string, error)) bool {
+// It fails closed unless ALL of the following are positively verified:
+//   - tx.json parses and !tx.Committed
+//   - started.lock is absent (ENOENT) or unlocked via non-blocking flock
+//   - readVerFn(targetApp) succeeds and matches tx.FromVersion
+// Only then does it remove the leftover pre-swap / post-rollback transaction.
+func reconcileStaleTxLocked(stateDir, runningApp string, readVerFn func(string) (string, error)) bool {
+	if readVerFn == nil {
+		return false
+	}
 	txPath := filepath.Join(stateDir, "tx.json")
 	lockPath := filepath.Join(stateDir, "started.lock")
 
@@ -283,8 +286,9 @@ func reconcileStaleTxLocked(stateDir, runningApp, currentVersion string, readVer
 	if tx.Committed {
 		return false
 	}
-	// If another live process currently holds started.lock, never reconcile.
-	if lf, openErr := os.OpenFile(lockPath, os.O_RDWR, 0o600); openErr == nil {
+	// Fail closed on any lock-open error other than ENOENT, or if flock fails.
+	lf, openErr := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if openErr == nil {
 		flockErr := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if flockErr != nil {
 			_ = lf.Close()
@@ -292,6 +296,8 @@ func reconcileStaleTxLocked(stateDir, runningApp, currentVersion string, readVer
 		}
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return false
 	}
 
 	targetApp, backupParent, backupApp, pathErr := resolveValidatedTxPaths(tx, runningApp)
@@ -299,29 +305,23 @@ func reconcileStaleTxLocked(stateDir, runningApp, currentVersion string, readVer
 		return false
 	}
 
-	// Determine the version actually installed at targetApp.
-	installedVer := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
-	if readVerFn != nil {
-		if v, vErr := readVerFn(targetApp); vErr == nil && strings.TrimSpace(v) != "" {
-			installedVer = strings.TrimPrefix(strings.TrimSpace(v), "v")
-		}
+	// Require a successful, non-empty read of the installed bundle version;
+	// never fall back to the caller's in-memory version.
+	rawVer, vErr := readVerFn(targetApp)
+	if vErr != nil {
+		return false
 	}
+	installedVer := strings.TrimPrefix(strings.TrimSpace(rawVer), "v")
 	fromVer := strings.TrimPrefix(strings.TrimSpace(tx.FromVersion), "v")
-	if fromVer == "" || installedVer != fromVer {
+	if fromVer == "" || installedVer == "" || installedVer != fromVer {
 		return false
 	}
 
-	// targetApp is confirmed to be FromVersion (either swap never happened or
-	// rollback swap already succeeded before crash). Only clean backupParent if
-	// backupApp is absent or is NOT FromVersion (never delete a live FromVersion backup).
+	// targetApp is positively confirmed to be FromVersion. Only clean backupParent
+	// if backupApp is absent or positively confirmed NOT to be FromVersion.
 	if isRealDir(backupApp) {
-		canRemoveBackup := true
-		if readVerFn != nil {
-			if bv, bErr := readVerFn(backupApp); bErr != nil || strings.TrimPrefix(strings.TrimSpace(bv), "v") == fromVer {
-				canRemoveBackup = false
-			}
-		}
-		if canRemoveBackup {
+		bv, bErr := readVerFn(backupApp)
+		if bErr == nil && strings.TrimSpace(bv) != "" && strings.TrimPrefix(strings.TrimSpace(bv), "v") != fromVer {
 			_ = os.RemoveAll(backupParent)
 		}
 	} else {
@@ -375,7 +375,7 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin, mcpDs
 	if strings.TrimPrefix(strings.TrimSpace(tx.ToVersion), "v") != strings.TrimPrefix(strings.TrimSpace(currentVersion), "v") {
 		// If we booted back into FromVersion after an interrupted pre-swap or
 		// post-rollback transaction, reconcile the stale tx.json cleanly.
-		reconcileStaleTxLocked(stateDir, runningApp, currentVersion, func(app string) (string, error) {
+		reconcileStaleTxLocked(stateDir, runningApp, func(app string) (string, error) {
 			return readBundlePlistString(context.Background(), app, "CFBundleShortVersionString")
 		})
 		return false
@@ -468,24 +468,40 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin, mcpDs
 	return true
 }
 
+func hasActiveStartupOwnership() bool {
+	startupLockMu.Lock()
+	defer startupLockMu.Unlock()
+	return ownsStartupLock && activeStartupTxID != ""
+}
+
 // ConfirmStartupUpdate runs ONLY after the newly launched app's main window has
 // actually shown (Window.OnShow). When this process owns the startup lock for
 // the active TxID, it first persists Committed=true (making rollback impossible
 // thereafter), then commits any staged tamigo-mcp binary, removes the retained
 // previous-version backup, clears the transaction, and returns any pending
 // non-fatal warning plus whether startup confirmation completed (false allows
-// bounded retry if persisting Committed=true transiently failed).
+// bounded automatic retry if persisting Committed=true transiently failed).
 func ConfirmStartupUpdate(currentVersion string) (warning string, confirmed bool) {
+	owner := hasActiveStartupOwnership()
 	exe, err := os.Executable()
 	if err != nil {
+		if owner {
+			return "Failed to resolve executable for update confirmation; will retry.", false
+		}
 		return "", true
 	}
 	runningApp, ok := ResolveMacAppBundle(exe)
 	if !ok {
+		if owner {
+			return "Failed to resolve bundle for update confirmation; will retry.", false
+		}
 		return "", true
 	}
 	stateDir, err := defaultUpdateStateDir()
 	if err != nil {
+		if owner {
+			return "Failed to resolve update state directory for confirmation; will retry.", false
+		}
 		return "", true
 	}
 	return confirmStartupUpdateIn(stateDir, runningApp, currentVersion, defaultManagedMCPPath())
@@ -494,7 +510,10 @@ func ConfirmStartupUpdate(currentVersion string) (warning string, confirmed bool
 func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string) (string, bool) {
 	unlock, err := lockTx(stateDir)
 	if err != nil {
-		return "Failed to acquire update confirmation lock; will retry.", false
+		if hasActiveStartupOwnership() {
+			return "Failed to acquire update confirmation lock; will retry.", false
+		}
+		return "", true
 	}
 	defer unlock()
 
@@ -504,30 +523,37 @@ func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string)
 
 	var warnings []string
 
-	if tx, err := readTransaction(txPath); err == nil {
+	tx, readErr := readTransaction(txPath)
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) && hasActiveStartupOwnership() {
+			return fmt.Sprintf("Failed to read update transaction for confirmation (%v); will retry.", readErr), false
+		}
+	} else {
 		startupLockMu.Lock()
 		isOwner := ownsStartupLock && activeStartupTxID != "" && activeStartupTxID == tx.TxID
 		startupLockMu.Unlock()
 
 		if isOwner && strings.TrimPrefix(strings.TrimSpace(tx.ToVersion), "v") == strings.TrimPrefix(strings.TrimSpace(currentVersion), "v") {
-			if _, backupParent, _, pathErr := resolveValidatedTxPaths(tx, runningApp); pathErr == nil {
-				// Persist Committed=true BEFORE irreversible post-confirmation work
-				// (such as replacing tamigo-mcp) so a crash here cannot roll back
-				// the app while leaving the new MCP behind.
-				tx.Committed = true
-				if writeErr := writeTransactionAtomic(txPath, tx); writeErr != nil {
-					return fmt.Sprintf("Failed to confirm update startup (%v); will retry.", writeErr), false
-				}
-				if tx.HasStagedMCP && mcpDst != "" {
-					stagedMCP := filepath.Join(backupParent, stagedMCPName)
-					if mcpErr := commitStagedMCP(stagedMCP, mcpDst); mcpErr != nil {
-						warnings = append(warnings, fmt.Sprintf("Tamigo updated to v%s, but failed to update tamigo-mcp: %v", tx.ToVersion, mcpErr))
-					}
-				}
-				_ = os.RemoveAll(backupParent)
-				_ = os.Remove(txPath)
-				releaseStartedLock(lockPath)
+			_, backupParent, _, pathErr := resolveValidatedTxPaths(tx, runningApp)
+			if pathErr != nil {
+				return fmt.Sprintf("Failed to validate update paths for confirmation (%v); will retry.", pathErr), false
 			}
+			// Persist Committed=true BEFORE irreversible post-confirmation work
+			// (such as replacing tamigo-mcp) so a crash here cannot roll back
+			// the app while leaving the new MCP behind.
+			tx.Committed = true
+			if writeErr := writeTransactionAtomic(txPath, tx); writeErr != nil {
+				return fmt.Sprintf("Failed to confirm update startup (%v); will retry.", writeErr), false
+			}
+			if tx.HasStagedMCP && mcpDst != "" {
+				stagedMCP := filepath.Join(backupParent, stagedMCPName)
+				if mcpErr := commitStagedMCP(stagedMCP, mcpDst); mcpErr != nil {
+					warnings = append(warnings, fmt.Sprintf("Tamigo updated to v%s, but failed to update tamigo-mcp: %v", tx.ToVersion, mcpErr))
+				}
+			}
+			_ = os.RemoveAll(backupParent)
+			_ = os.Remove(txPath)
+			releaseStartedLock(lockPath)
 		} else {
 			// Another live process owns an active unconfirmed transaction; do not
 			// touch tx.json, backupParent, or last-update.log yet.
@@ -844,7 +870,7 @@ func commitSwapAndLaunchHelper(
 	// Reconcile stale interrupted transactions (e.g. crash before swap or after
 	// rollback swap), then reject any genuinely active overlapping transaction.
 	if _, statErr := os.Stat(txPath); statErr == nil {
-		reconcileStaleTxLocked(stateDir, targetApp, tx.FromVersion, readVerFn)
+		reconcileStaleTxLocked(stateDir, targetApp, readVerFn)
 	}
 	if existing, rErr := readTransaction(txPath); rErr == nil {
 		unlock()

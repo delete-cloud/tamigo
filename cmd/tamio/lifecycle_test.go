@@ -353,3 +353,40 @@ func TestBackgroundApprovalWakeAndTrayRefreshHooks(t *testing.T) {
 		t.Fatalf("expected tray sync after locale switch, got %+v", trayUpdates)
 	}
 }
+
+func TestScheduleStartupConfirmRetriesAutomaticallyAfterSingleShow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	attempts := 0
+	confirmedCh := make(chan int, 1)
+	var warns []string
+	warnCh := make(chan string, 4)
+
+	scheduleStartupConfirm(ctx, func() (string, bool) {
+		attempts++
+		if attempts < 3 {
+			return "transient error", false
+		}
+		confirmedCh <- attempts
+		return "", true
+	}, func(w string) {
+		warnCh <- w
+	}, 20*time.Millisecond, 3)
+
+	select {
+	case got := <-confirmedCh:
+		if got != 3 {
+			t.Fatalf("expected confirmation on attempt 3, got %d", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("automatic retry after single window show did not confirm")
+	}
+	close(warnCh)
+	for w := range warnCh {
+		warns = append(warns, w)
+	}
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 transient warnings before retry confirmation, got %v", warns)
+	}
+}

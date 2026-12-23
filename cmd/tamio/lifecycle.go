@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
@@ -89,6 +91,52 @@ func handleMainWindowClose(quitting, keepAlive bool, preventDefault, hide func()
 		hide()
 	}
 	return true
+}
+
+// scheduleStartupConfirm runs confirmFn immediately once the window is shown
+// and, if persistence transiently fails (confirmed == false), automatically
+// retries on a bounded timer independent of subsequent window visibility events.
+func scheduleStartupConfirm(
+	ctx context.Context,
+	confirmFn func() (string, bool),
+	onWarn func(string),
+	retryDelay time.Duration,
+	maxAttempts int,
+) {
+	if confirmFn == nil || maxAttempts <= 0 {
+		return
+	}
+	if retryDelay <= 0 {
+		retryDelay = 2 * time.Second
+	}
+	warn, confirmed := confirmFn()
+	if warn != "" && onWarn != nil {
+		onWarn(warn)
+	}
+	if confirmed || maxAttempts <= 1 {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(retryDelay)
+		defer timer.Stop()
+		for attempt := 2; attempt <= maxAttempts; attempt++ {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			w, ok := confirmFn()
+			if w != "" && onWarn != nil {
+				onWarn(w)
+			}
+			if ok {
+				return
+			}
+			if attempt < maxAttempts {
+				timer.Reset(retryDelay)
+			}
+		}
+	}()
 }
 
 func showMainWindow(win *mygo.Window) {

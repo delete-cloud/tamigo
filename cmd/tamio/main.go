@@ -203,7 +203,10 @@ func main() {
 			st.TriggerAutoSyncNow()
 		})
 
+		confirmCtx, confirmCancel := context.WithCancel(context.Background())
+
 		mygo.App.OnQuit(func() {
+			confirmCancel()
 			if appState != nil {
 				terminal.CloseShared(appState)
 				files.CloseShared(appState)
@@ -337,27 +340,17 @@ func main() {
 			Content:              ui.View(buildRootViewWithHooks(st, true, &mainWin, hooks)),
 		})
 		if isDesktopOS(runtime.GOOS) {
-			var confirmMu sync.Mutex
-			var confirmed bool
-			var confirmAttempts int
+			var confirmOnce sync.Once
 			mainWin.OnShow(func() {
-				confirmMu.Lock()
-				if confirmed || confirmAttempts >= 3 {
-					confirmMu.Unlock()
-					return
-				}
-				confirmAttempts++
-				confirmMu.Unlock()
-
-				warn, ok := updater.ConfirmStartupUpdate(resolveAppVersion())
-				if ok {
-					confirmMu.Lock()
-					confirmed = true
-					confirmMu.Unlock()
-				}
-				if warn != "" {
-					st.ShowToast(warn, theme.ToneWarn)
-				}
+				confirmOnce.Do(func() {
+					scheduleStartupConfirm(
+						confirmCtx,
+						func() (string, bool) { return updater.ConfirmStartupUpdate(resolveAppVersion()) },
+						func(warn string) { st.ShowToast(warn, theme.ToneWarn) },
+						2*time.Second,
+						3,
+					)
+				})
 			})
 		}
 		if keepAlive {
