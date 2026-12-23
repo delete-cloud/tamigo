@@ -4,6 +4,8 @@ package updater
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,9 +39,10 @@ var (
 	canSelfUpdateOnce sync.Once
 	canSelfUpdateVal  bool
 
-	startupLockMu   sync.Mutex
-	startedLockFile *os.File
-	ownsStartupLock bool
+	startupLockMu     sync.Mutex
+	startedLockFile   *os.File
+	ownsStartupLock   bool
+	activeStartupTxID string
 )
 
 type codeSignInfo struct {
@@ -48,6 +51,7 @@ type codeSignInfo struct {
 }
 
 type updateTransaction struct {
+	TxID         string `json:"tx_id"`
 	FromVersion  string `json:"from_version"`
 	ToVersion    string `json:"to_version"`
 	BundleDir    string `json:"bundle_dir"`
@@ -55,6 +59,7 @@ type updateTransaction struct {
 	BackupDir    string `json:"backup_dir"` // basename only, validated to start with stageDirPrefix
 	HasStagedMCP bool   `json:"has_staged_mcp"`
 	Started      bool   `json:"started"`
+	Committed    bool   `json:"committed"`
 }
 
 // CanSelfUpdateInPlace reports whether this process is running from a verified
@@ -92,15 +97,33 @@ func MaybeRunRelaunchHelper(args []string) (handled bool, exitCode int) {
 	if err != nil || parentPID < 0 {
 		return true, 1
 	}
-	stateDir := args[3]
-	if err := runRelaunchHelper(parentPID, stateDir, defaultMacOpenBin, defaultExitWait, defaultHealthWait); err != nil {
+	txID := strings.TrimSpace(args[3])
+	if txID == "" {
+		return true, 1
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return true, 1
+	}
+	selfBundle, ok := ResolveMacAppBundle(exe)
+	if !ok {
+		return true, 1
+	}
+	stateDir, err := defaultUpdateStateDir()
+	if err != nil {
+		return true, 1
+	}
+	if err := runRelaunchHelper(parentPID, txID, stateDir, selfBundle, defaultMacOpenBin, defaultExitWait, defaultHealthWait); err != nil {
 		log.Printf("updater helper: %v", err)
 		return true, 1
 	}
 	return true, 0
 }
 
-func runRelaunchHelper(parentPID int, stateDir, openBin string, exitWait, healthWait time.Duration) error {
+func runRelaunchHelper(parentPID int, expectedTxID, stateDir, selfBackupBundle, openBin string, exitWait, healthWait time.Duration) error {
+	if expectedTxID == "" {
+		return fmt.Errorf("missing transaction ID")
+	}
 	if openBin == "" {
 		openBin = defaultMacOpenBin
 	}
@@ -116,12 +139,12 @@ func runRelaunchHelper(parentPID int, stateDir, openBin string, exitWait, health
 			time.Sleep(100 * time.Millisecond)
 		}
 		if err := syscall.Kill(parentPID, 0); !errors.Is(err, syscall.ESRCH) {
-			_ = rollbackUnderLock(stateDir, "", openBin, "Timed out waiting for Tamigo to exit; restored previous version.", false)
+			_ = rollbackUnderLock(stateDir, expectedTxID, "", selfBackupBundle, openBin, "Timed out waiting for Tamigo to exit; restored previous version.", false)
 			return fmt.Errorf("timed out waiting for parent pid %d", parentPID)
 		}
 	}
 
-	// Read validated target path under tx.lock before launching.
+	// Read and validate transaction ownership & backup bundle identity under tx.lock.
 	unlock, err := lockTx(stateDir)
 	if err != nil {
 		return err
@@ -132,10 +155,17 @@ func runRelaunchHelper(parentPID int, stateDir, openBin string, exitWait, health
 		unlock()
 		return nil // Already confirmed or cleaned up.
 	}
-	targetApp, _, _, err := resolveValidatedTxPaths(tx, "")
+	if tx.TxID != expectedTxID || tx.Committed {
+		unlock()
+		return nil // Owned by a different or already-committed transaction.
+	}
+	targetApp, _, backupApp, err := resolveValidatedTxPaths(tx, "")
+	if err == nil && !samePath(selfBackupBundle, backupApp) {
+		err = fmt.Errorf("helper bundle %q does not match transaction backup %q", selfBackupBundle, backupApp)
+	}
 	unlock()
 	if err != nil {
-		writeDiagnostic(errLogPath, "Update transaction metadata was invalid.")
+		writeDiagnostic(errLogPath, "Update transaction validation failed.")
 		return err
 	}
 
@@ -145,8 +175,6 @@ func runRelaunchHelper(parentPID int, stateDir, openBin string, exitWait, health
 		lockPath := filepath.Join(stateDir, "started.lock")
 		deadline := time.Now().Add(healthWait)
 		for time.Now().Before(deadline) {
-			// Either the new app confirmed startup (removing tx.json) or reached
-			// main() and created started.lock so PrepareStartupUpdate owns recovery.
 			if _, statErr := os.Stat(txPath); errors.Is(statErr, os.ErrNotExist) {
 				return nil
 			}
@@ -162,14 +190,14 @@ func runRelaunchHelper(parentPID int, stateDir, openBin string, exitWait, health
 	}
 
 	reason := fmt.Sprintf("Updated Tamigo v%s failed to start; restored v%s.", tx.ToVersion, tx.FromVersion)
-	return rollbackUnderLock(stateDir, "", openBin, reason, true)
+	return rollbackUnderLock(stateDir, expectedTxID, "", selfBackupBundle, openBin, reason, true)
 }
 
 // rollbackUnderLock serializes with PrepareStartupUpdate / ConfirmStartupUpdate
-// via tx.lock, re-checks whether confirmation or startup already succeeded, and
-// atomically swaps backupApp back into targetApp via RENAME_SWAP. If swap fails,
-// NEITHER bundle is deleted.
-func rollbackUnderLock(stateDir, expectedTarget, openBin, reason string, relaunch bool) error {
+// via tx.lock, verifies TxID and bundle identity, checks whether confirmation
+// or startup already succeeded, and atomically swaps backupApp back into
+// targetApp via RENAME_SWAP. If swap fails, NEITHER bundle is deleted.
+func rollbackUnderLock(stateDir, expectedTxID, expectedTarget, expectedBackup, openBin, reason string, relaunch bool) error {
 	unlock, err := lockTx(stateDir)
 	if err != nil {
 		return err
@@ -184,8 +212,14 @@ func rollbackUnderLock(stateDir, expectedTarget, openBin, reason string, relaunc
 	if err != nil {
 		return nil // Already confirmed or rolled back by another owner.
 	}
-	// If the new app reached main() before we took tx.lock, hand off ownership
-	// to PrepareStartupUpdate / ConfirmStartupUpdate rather than racing it.
+	if expectedTxID != "" && tx.TxID != expectedTxID {
+		return nil // Transaction replaced by a different ID; do not touch.
+	}
+	if tx.Committed {
+		return nil // Already committed on healthy window show.
+	}
+	// If the new app reached main() before helper took tx.lock, hand off
+	// ownership to PrepareStartupUpdate / ConfirmStartupUpdate.
 	if expectedTarget == "" {
 		if _, statErr := os.Stat(lockPath); statErr == nil {
 			return nil
@@ -196,6 +230,9 @@ func rollbackUnderLock(stateDir, expectedTarget, openBin, reason string, relaunc
 	if err != nil {
 		writeDiagnostic(errLogPath, "Update rollback aborted: invalid transaction paths.")
 		return err
+	}
+	if expectedBackup != "" && !samePath(expectedBackup, backupApp) {
+		return fmt.Errorf("helper backup %q does not match transaction backup %q", expectedBackup, backupApp)
 	}
 	if !isRealDir(targetApp) || !isRealDir(backupApp) {
 		writeDiagnostic(errLogPath, "Update rollback aborted: app or backup bundle missing; nothing deleted.")
@@ -228,8 +265,9 @@ func rollbackUnderLock(stateDir, expectedTarget, openBin, reason string, relaunc
 }
 
 // PrepareStartupUpdate runs as early as possible during app startup (before UI
-// initialization) to mark the first launch of a newly swapped version or roll
-// back if a prior launch crashed before ConfirmStartupUpdate ran on window show.
+// initialization) to finish any interrupted post-commit cleanup, mark the first
+// launch of a newly swapped version, or roll back if a prior launch crashed
+// before ConfirmStartupUpdate committed on window show.
 // Returns true when it restored and relaunched the previous version and this
 // process should exit immediately.
 func PrepareStartupUpdate(currentVersion string) bool {
@@ -245,10 +283,11 @@ func PrepareStartupUpdate(currentVersion string) bool {
 	if err != nil {
 		return false
 	}
-	return prepareStartupUpdateIn(stateDir, runningApp, currentVersion, defaultMacOpenBin)
+	mcpDst := defaultManagedMCPPath()
+	return prepareStartupUpdateIn(stateDir, runningApp, currentVersion, defaultMacOpenBin, mcpDst)
 }
 
-func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin string) bool {
+func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin, mcpDst string) bool {
 	unlock, err := lockTx(stateDir)
 	if err != nil {
 		return false
@@ -270,6 +309,23 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin string
 		return false
 	}
 
+	// If a prior run already persisted Committed=true and crashed during final
+	// MCP/backup cleanup, finish cleanup cleanly and NEVER roll back.
+	if tx.Committed {
+		if tx.HasStagedMCP && mcpDst != "" {
+			stagedMCP := filepath.Join(backupParent, stagedMCPName)
+			if _, statErr := os.Lstat(stagedMCP); statErr == nil {
+				if mcpErr := commitStagedMCP(stagedMCP, mcpDst); mcpErr != nil {
+					writeDiagnostic(diagnosticPath(stateDir), fmt.Sprintf("Tamigo updated to v%s, but failed to update tamigo-mcp: %v", tx.ToVersion, mcpErr))
+				}
+			}
+		}
+		_ = os.RemoveAll(backupParent)
+		_ = os.Remove(txPath)
+		releaseStartedLock(lockPath)
+		return false
+	}
+
 	// Acquire non-blocking exclusive flock on started.lock. If another live
 	// instance of ToVersion is already booting, flock returns EWOULDBLOCK and we
 	// must NOT claim ownership or roll back.
@@ -281,6 +337,7 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin string
 		_ = lf.Close()
 		startupLockMu.Lock()
 		ownsStartupLock = false
+		activeStartupTxID = ""
 		startupLockMu.Unlock()
 		return false
 	}
@@ -298,12 +355,13 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin string
 		}
 		startedLockFile = lf
 		ownsStartupLock = true
+		activeStartupTxID = tx.TxID
 		startupLockMu.Unlock()
 		return false
 	}
 
 	// tx.Started is already true AND we acquired started.lock: the previous launch
-	// of ToVersion exited or crashed before ConfirmStartupUpdate ran on window show.
+	// of ToVersion exited or crashed before ConfirmStartupUpdate committed.
 	defer func() {
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
@@ -336,10 +394,10 @@ func prepareStartupUpdateIn(stateDir, runningApp, currentVersion, openBin string
 
 // ConfirmStartupUpdate runs ONLY after the newly launched app's main window has
 // actually shown (Window.OnShow). When this process owns the startup lock for
-// the active transaction, it commits any staged tamigo-mcp binary, removes the
-// retained previous-version backup, clears the transaction, and returns any
-// pending non-fatal warning (such as MCP replacement failure or prior rollback
-// notice) so the app can surface it to the user.
+// the active TxID, it first persists Committed=true (making rollback impossible
+// thereafter), then commits any staged tamigo-mcp binary, removes the retained
+// previous-version backup, clears the transaction, and returns any pending
+// non-fatal warning so the app can surface it to the user.
 func ConfirmStartupUpdate(currentVersion string) string {
 	exe, err := os.Executable()
 	if err != nil {
@@ -353,11 +411,7 @@ func ConfirmStartupUpdate(currentVersion string) string {
 	if err != nil {
 		return ""
 	}
-	mcpDst := ""
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		mcpDst = filepath.Join(home, ".local", "bin", "tamigo-mcp")
-	}
-	return confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst)
+	return confirmStartupUpdateIn(stateDir, runningApp, currentVersion, defaultManagedMCPPath())
 }
 
 func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string) string {
@@ -375,11 +429,18 @@ func confirmStartupUpdateIn(stateDir, runningApp, currentVersion, mcpDst string)
 
 	if tx, err := readTransaction(txPath); err == nil {
 		startupLockMu.Lock()
-		isOwner := ownsStartupLock
+		isOwner := ownsStartupLock && activeStartupTxID != "" && activeStartupTxID == tx.TxID
 		startupLockMu.Unlock()
 
 		if isOwner && strings.TrimPrefix(strings.TrimSpace(tx.ToVersion), "v") == strings.TrimPrefix(strings.TrimSpace(currentVersion), "v") {
 			if _, backupParent, _, pathErr := resolveValidatedTxPaths(tx, runningApp); pathErr == nil {
+				// Persist Committed=true BEFORE irreversible post-confirmation work
+				// (such as replacing tamigo-mcp) so a crash here cannot roll back
+				// the app while leaving the new MCP behind.
+				tx.Committed = true
+				if writeErr := writeTransactionAtomic(txPath, tx); writeErr != nil {
+					return ""
+				}
 				if tx.HasStagedMCP && mcpDst != "" {
 					stagedMCP := filepath.Join(backupParent, stagedMCPName)
 					if mcpErr := commitStagedMCP(stagedMCP, mcpDst); mcpErr != nil {
@@ -459,6 +520,7 @@ func releaseStartedLock(lockPath string) {
 		startedLockFile = nil
 	}
 	ownsStartupLock = false
+	activeStartupTxID = ""
 	startupLockMu.Unlock()
 	if lockPath != "" {
 		_ = os.Remove(lockPath)
@@ -468,11 +530,12 @@ func releaseStartedLock(lockPath string) {
 // StageAndScheduleInstall downloads the macOS DMG for info, verifies SHA-256
 // (and Ed25519 manifest signature when ReleaseSigningPublicKeyHex is pinned),
 // stages the new bundle inside an exclusively owned private directory, verifies
-// the staged bundle's identity, version, and code signature (enforcing Apple's
-// external Developer ID signing requirement when the running app is Developer-ID
-// signed), stages any managed ~/.local/bin/tamigo-mcp binary inside the staging
-// directory, persists an update transaction, atomically swaps the bundles via a
-// single RENAME_SWAP syscall, and launches a detached relaunch helper.
+// the staged bundle's identity, version, and code signature (enforcing Apple
+// TN3127 Developer ID Application requirements when the running app is
+// Developer-ID signed), stages any managed ~/.local/bin/tamigo-mcp binary inside
+// the staging directory, rejects overlapping active transactions, persists a
+// uniquely identified update transaction, atomically swaps the bundles via
+// RENAME_SWAP, and launches a detached relaunch helper.
 func StageAndScheduleInstall(
 	ctx context.Context,
 	client *http.Client,
@@ -616,12 +679,11 @@ func StageAndScheduleInstall(
 	}
 
 	// Stage ~/.local/bin/tamigo-mcp inside stageParent without touching the user's
-	// binary yet; ConfirmStartupUpdate commits it only after the new window shows.
+	// binary yet; ConfirmStartupUpdate commits it only after Committed=true.
 	hasStagedMCP := false
 	if info.MCPAssetURL != "" && info.MCPAssetName != "" {
 		if mcpSHA, ok := sums[info.MCPAssetName]; ok {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				cand := filepath.Join(home, ".local", "bin", "tamigo-mcp")
+			if cand := defaultManagedMCPPath(); cand != "" {
 				if st, lErr := os.Lstat(cand); lErr == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
 					mcpArchive := filepath.Join(workDir, info.MCPAssetName)
 					if err := DownloadAndVerify(ctx, client, info.MCPAssetURL, mcpSHA, mcpArchive, MaxMCPBinaryBytes, nil); err != nil {
@@ -639,15 +701,8 @@ func StageAndScheduleInstall(
 
 	report(StageInstalling, 0, 0)
 
-	unlock, err := lockTx(stateDir)
-	if err != nil {
-		return false, fmt.Errorf("updater: acquire transaction lock: %w", err)
-	}
-	txPath := filepath.Join(stateDir, "tx.json")
-	startedLockPath := filepath.Join(stateDir, "started.lock")
-	releaseStartedLock(startedLockPath)
-
 	tx := updateTransaction{
+		TxID:         newTxID(),
 		FromVersion:  info.CurrentVersion,
 		ToVersion:    info.LatestVersion,
 		BundleDir:    appParent,
@@ -655,36 +710,103 @@ func StageAndScheduleInstall(
 		BackupDir:    filepath.Base(stageParent),
 		HasStagedMCP: hasStagedMCP,
 		Started:      false,
+		Committed:    false,
 	}
+	backupExe := filepath.Join(stagedApp, "Contents", "MacOS", filepath.Base(exe))
+	startHelper := func(exePath string, args ...string) error {
+		cmd := exec.Command(exePath, args...)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		_ = cmd.Process.Release()
+		return nil
+	}
+
+	ownershipTransferred, err := commitSwapAndLaunchHelper(
+		stateDir,
+		targetApp,
+		stageParent,
+		stagedApp,
+		backupExe,
+		os.Getpid(),
+		tx,
+		atomicSwapDirs,
+		startHelper,
+	)
+	if ownershipTransferred {
+		cleanupStageParent = false
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// commitSwapAndLaunchHelper is the testable production handoff from installer to
+// detached relaunch helper. Once the initial swap succeeds, ownership of
+// stageParent (now holding the previous app backup) is transferred immediately:
+// stageParent and tx.json are deleted on helper-start failure ONLY if the
+// reverse atomic swap back to targetApp actually succeeds.
+func commitSwapAndLaunchHelper(
+	stateDir, targetApp, stageParent, stagedApp, backupExe string,
+	parentPID int,
+	tx updateTransaction,
+	swapFn func(string, string) error,
+	startHelperFn func(string, ...string) error,
+) (ownershipTransferred bool, err error) {
+	unlock, err := lockTx(stateDir)
+	if err != nil {
+		return false, fmt.Errorf("updater: acquire transaction lock: %w", err)
+	}
+	txPath := filepath.Join(stateDir, "tx.json")
+	startedLockPath := filepath.Join(stateDir, "started.lock")
+
+	// Reject overlapping installations while any transaction is still active.
+	if existing, rErr := readTransaction(txPath); rErr == nil {
+		unlock()
+		return false, fmt.Errorf("updater: another update transaction (%s -> v%s) is already active", existing.TxID, existing.ToVersion)
+	} else if !errors.Is(rErr, os.ErrNotExist) {
+		unlock()
+		return false, fmt.Errorf("updater: inspect existing transaction: %w", rErr)
+	}
+
+	releaseStartedLock(startedLockPath)
+
 	if err := writeTransactionAtomic(txPath, tx); err != nil {
 		unlock()
 		return false, fmt.Errorf("updater: persist update transaction: %w", err)
 	}
 
 	// Single atomic kernel syscall swap: targetApp becomes vNext and stagedApp
-	// (inside stageParent) becomes the intact vOld backup. Zero missing-app window.
-	if err := atomicSwapDirs(stagedApp, targetApp); err != nil {
+	// (inside stageParent) becomes the intact vOld backup.
+	if err := swapFn(stagedApp, targetApp); err != nil {
 		_ = os.Remove(txPath)
 		unlock()
 		return false, fmt.Errorf("updater: atomic bundle swap failed: %w", err)
 	}
+	// Transfer ownership immediately: stageParent now holds the ONLY known-good
+	// backup of the previous app and MUST NOT be deleted by deferred cleanup.
+	ownershipTransferred = true
 	unlock()
 
-	// Spawn the detached relaunch helper using the intact old executable now
-	// residing in stagedApp (the backup copy of our currently running version).
-	backupExe := filepath.Join(stagedApp, "Contents", "MacOS", filepath.Base(exe))
-	cmd := exec.Command(backupExe, updaterHelperFlag, strconv.Itoa(os.Getpid()), stateDir)
-	if err := cmd.Start(); err != nil {
-		// Helper failed to spawn: atomically roll back right now while still running!
-		if u2, lErr := lockTx(stateDir); lErr == nil {
-			_ = atomicSwapDirs(stagedApp, targetApp)
-			_ = os.Remove(txPath)
+	if startErr := startHelperFn(backupExe, updaterHelperFlag, strconv.Itoa(parentPID), tx.TxID); startErr != nil {
+		// Attempt atomic reverse swap under tx.lock. Delete tx.json and
+		// stageParent ONLY if the reverse swap succeeds!
+		u2, lErr := lockTx(stateDir)
+		if lErr == nil {
+			revErr := swapFn(stagedApp, targetApp)
+			if revErr == nil {
+				_ = os.Remove(txPath)
+				_ = os.RemoveAll(stageParent)
+			} else {
+				writeDiagnostic(diagnosticPath(stateDir), "Failed to start relaunch helper and reverse swap failed; backup preserved.")
+			}
 			u2()
+		} else {
+			writeDiagnostic(diagnosticPath(stateDir), "Failed to start relaunch helper and reacquire lock; backup preserved.")
 		}
-		return false, fmt.Errorf("updater: start relaunch helper: %w", err)
+		return true, fmt.Errorf("updater: start relaunch helper: %w", startErr)
 	}
-	_ = cmd.Process.Release()
-	cleanupStageParent = false
 	return true, nil
 }
 
@@ -726,17 +848,22 @@ func verifyStagedMacBundle(ctx context.Context, stagedApp, wantVersion string, r
 		}
 		req := developerIDRequirement(expectedMacBundleID, runningSign.TeamID)
 		if out, err := exec.CommandContext(ctx, "codesign", "--verify", "--deep", "--strict", "-R", req, stagedApp).CombinedOutput(); err != nil {
-			return fmt.Errorf("updater: staged bundle failed Apple Developer ID requirement: %w (%s)", err, strings.TrimSpace(string(out)))
+			return fmt.Errorf("updater: staged bundle failed Apple Developer ID Application requirement: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
 }
 
 // developerIDRequirement returns the inline codesign -R argument (prefixed with
-// "=" per Apple's Code Signing Guide so codesign parses it as a requirement
-// string rather than a file path).
+// "=" per Apple's Code Signing Guide and TN3127) restricting verification to
+// Apple Developer ID Application certificates (intermediate OID 1.2.840.113635.100.6.2.6,
+// leaf OID 1.2.840.113635.100.6.1.13) for the given bundle ID and Team ID.
 func developerIDRequirement(bundleID, teamID string) string {
-	return fmt.Sprintf(`=anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s"`, bundleID, teamID)
+	return fmt.Sprintf(
+		`=anchor apple generic and identifier "%s" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "%s"`,
+		bundleID,
+		teamID,
+	)
 }
 
 func readBundlePlistString(ctx context.Context, appDir, key string) (string, error) {
@@ -817,17 +944,8 @@ func resolveValidatedTxPaths(tx updateTransaction, expectedTargetApp string) (ta
 		return "", "", "", fmt.Errorf("invalid backup_dir %q", tx.BackupDir)
 	}
 	targetApp = filepath.Join(tx.BundleDir, tx.BundleName)
-	if expectedTargetApp != "" {
-		wantClean := filepath.Clean(expectedTargetApp)
-		gotResolved, err1 := filepath.EvalSymlinks(targetApp)
-		wantResolved, err2 := filepath.EvalSymlinks(wantClean)
-		match := targetApp == wantClean
-		if err1 == nil && err2 == nil && gotResolved == wantResolved {
-			match = true
-		}
-		if !match {
-			return "", "", "", fmt.Errorf("transaction target %q does not match running bundle %q", targetApp, wantClean)
-		}
+	if expectedTargetApp != "" && !samePath(targetApp, expectedTargetApp) {
+		return "", "", "", fmt.Errorf("transaction target %q does not match running bundle %q", targetApp, expectedTargetApp)
 	}
 	backupParent = filepath.Join(tx.BundleDir, tx.BackupDir)
 	if filepath.Dir(backupParent) != tx.BundleDir {
@@ -838,6 +956,16 @@ func resolveValidatedTxPaths(tx updateTransaction, expectedTargetApp string) (ta
 	}
 	backupApp = filepath.Join(backupParent, tx.BundleName)
 	return targetApp, backupParent, backupApp, nil
+}
+
+func samePath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ra, err1 := filepath.EvalSymlinks(ca)
+	rb, err2 := filepath.EvalSymlinks(cb)
+	return err1 == nil && err2 == nil && ra == rb
 }
 
 func lockTx(stateDir string) (func(), error) {
@@ -860,6 +988,13 @@ func lockTx(stateDir string) (func(), error) {
 
 func diagnosticPath(stateDir string) string {
 	return filepath.Join(stateDir, "last-update.log")
+}
+
+func defaultManagedMCPPath() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "bin", "tamigo-mcp")
+	}
+	return ""
 }
 
 func defaultUpdateStateDir() (string, error) {
@@ -958,4 +1093,12 @@ func checkDirWritable(dir string) error {
 	_ = tmp.Close()
 	_ = os.Remove(name)
 	return nil
+}
+
+func newTxID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
 }
