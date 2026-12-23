@@ -214,10 +214,11 @@ jobs:
 
   build-ios:
     name: iOS Build (unsigned IPA + Simulator)
-    # Use GitHub-hosted macos-latest (which ships the pre-installed Xcode iOS platform
-    # disk image required by xcodebuild -destination generic/platform=iOS). Switch to
-    # kinadeAir once `xcodebuild -downloadPlatform iOS` is installed on that host.
-    runs-on: macos-latest
+    # Keep all pull requests and fork builds off the persistent runner.
+    runs-on: >-
+      ${{ github.repository == 'delete-cloud/tamigo' && github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') || 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -231,11 +232,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: ${{ runner.environment != 'self-hosted' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
         with:
           workspaces: internal/opendalnative/desktopffi/rust
           key: ios-xcframework

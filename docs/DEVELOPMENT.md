@@ -122,9 +122,9 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 
 To avoid GitHub-hosted macOS runner queue delays while keeping this public repository safe:
 
-- **Trusted upstream builds only**: macOS desktop (`macos-arm64`, `macos-x64`) jobs route to the self-hosted Apple Silicon runner `kinadeAir` (labels `["self-hosted", "macOS", "ARM64", "kinadeAir"]`) **only** for:
+- **Trusted upstream builds only**: macOS desktop (`macos-arm64`, `macos-x64`) and iOS (`build-ios`) jobs use the self-hosted Apple Silicon runner `kinadeAir` (labels `["self-hosted", "macOS", "ARM64", "kinadeAir"]`) **only** for:
   - `push` events directly on `delete-cloud/tamigo` (`main` branch in `ci.yml`), and
   - maintainer-triggered releases (`v*` tag push or `workflow_dispatch` on `delete-cloud/tamigo` in `release.yml`).
-- **iOS builds**: `build-ios` currently runs on GitHub-hosted `macos-latest` (which includes the pre-installed Xcode iOS platform disk image required by `xcodebuild -destination generic/platform=iOS`, and runs in parallel with `kinadeAir`'s macOS desktop jobs). Once `xcodebuild -downloadPlatform iOS` is installed on `kinadeAir`, `build-ios` can optionally target `kinadeAir` as well.
+- **iOS builds** also require the `tamio-ios` runner label. Keep Xcode and the iOS device and Simulator SDKs available on the M1 MacBook Air. If the runner is busy or offline, these jobs wait for it.
 - **Pull requests & forks**: All `pull_request` events (including untrusted external forks) and any workflow runs on forked repositories **never** touch `kinadeAir`; they always run on ephemeral GitHub-hosted `macos-latest` runners.
 - **Workspace hygiene**: Every macOS job explicitly clears `build/`, `release-stage/`, `.mygo/native/`, and `internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework` before building so artifacts never leak across sequential self-hosted runs.
