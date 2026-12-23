@@ -76,6 +76,43 @@ func TestBuildDesktopTerminalOptionsAppliesThemeCursorAndOSC52(t *testing.T) {
 	}
 }
 
+func assertConcreteColor(t *testing.T, name string, c s.Color) {
+	t.Helper()
+	// MyGo's style.LightDark / style.Palette colors carry a non-zero internal
+	// token and leave R=G=B=0. plugins/terminal reads c.R, c.G, c.B directly,
+	// so any unresolved adaptive/token color silently turns into pure black.
+	concrete := s.RGBA(c.R, c.G, c.B, float32(c.A)/255.0)
+	if c != concrete {
+		t.Errorf("%s is an unresolved adaptive/token style.Color (R=%d G=%d B=%d A=%d); plugins/terminal requires concrete RGB colors", name, c.R, c.G, c.B, c.A)
+	}
+}
+
+func TestTamigoTerminalThemeUsesConcreteRGBColors(t *testing.T) {
+	light, dark := resolveTerminalThemes("tamigo")
+	if light == nil || dark == nil {
+		t.Fatal("tamigo theme must return non-nil light and dark themes")
+	}
+	for label, th := range map[string]*pluginterm.Theme{"light": light, "dark": dark} {
+		assertConcreteColor(t, label+".Foreground", th.Foreground)
+		assertConcreteColor(t, label+".Background", th.Background)
+		assertConcreteColor(t, label+".Cursor", th.Cursor)
+		assertConcreteColor(t, label+".CursorText", th.CursorText)
+		assertConcreteColor(t, label+".Selection", th.Selection)
+		if th.Background.R == 0 && th.Background.G == 0 && th.Background.B == 0 {
+			t.Errorf("%s.Background resolved to pure #000000", label)
+		}
+		for i, c := range th.Palette {
+			assertConcreteColor(t, label+".Palette", c)
+			if i >= 1 && c.R == 0 && c.G == 0 && c.B == 0 {
+				t.Errorf("%s.Palette[%d] is pure #000000 (invisible on dark background)", label, i)
+			}
+			if c == th.Background {
+				t.Errorf("%s.Palette[%d] equals Background %v (invisible text)", label, i, th.Background)
+			}
+		}
+	}
+}
+
 type prefsTrackingRenderer struct {
 	*mockRenderer
 	mu      sync.Mutex

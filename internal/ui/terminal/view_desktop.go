@@ -20,29 +20,36 @@ type desktopGhosttyRenderer struct {
 	once sync.Once
 }
 
-func tamigoTerminalTheme() *pluginterm.Theme {
+// tamigoTerminalTheme builds Tamigo's default Ghostty palette using concrete
+// sRGB colors (never style.LightDark / style.Palette tokens, because
+// plugins/terminal reads Color.R/G/B directly without theme resolution).
+func tamigoTerminalTheme(dark bool) *pluginterm.Theme {
+	bg := s.Hex("#16171A")
+	if dark {
+		bg = s.Hex("#121316")
+	}
 	return &pluginterm.Theme{
 		Foreground: theme.CTerminalFg,
-		Background: theme.CTerminalBg,
+		Background: bg,
 		Cursor:     theme.CTerminalCursor,
-		CursorText: theme.CTerminalBg,
-		Selection:  theme.CAccent.Alpha(0.35),
+		CursorText: bg,
+		Selection:  s.RGBA(0x85, 0x83, 0xFF, 0.35),
 		Palette: [16]s.Color{
-			theme.CTerminalBg,     // 0 black
+			s.Hex("#2E3138"),      // 0 black (distinct from dark terminal background)
 			theme.CTerminalRed,    // 1 red
 			theme.CTerminalGreen,  // 2 green
 			theme.CTerminalYellow, // 3 yellow
 			theme.CTerminalBlue,   // 4 blue
-			theme.CAccent,         // 5 magenta (indigo)
-			theme.CSeries2,        // 6 cyan
+			s.Hex("#9B8CFF"),      // 5 magenta (indigo-violet)
+			s.Hex("#56C7E8"),      // 6 cyan
 			theme.CTerminalFg,     // 7 white
 			theme.CTerminalMuted,  // 8 bright black
-			theme.CTerminalRed,    // 9 bright red
-			theme.CTerminalGreen,  // 10 bright green
-			theme.CTerminalYellow, // 11 bright yellow
-			theme.CTerminalBlue,   // 12 bright blue
+			s.Hex("#FF948C"),      // 9 bright red
+			s.Hex("#7BE09B"),      // 10 bright green
+			s.Hex("#F3D382"),      // 11 bright yellow
+			s.Hex("#99C9FF"),      // 12 bright blue
 			theme.CTerminalCursor, // 13 bright magenta
-			theme.CSeries2,        // 14 bright cyan
+			s.Hex("#82DCF5"),      // 14 bright cyan
 			theme.COnAccent,       // 15 bright white
 		},
 	}
@@ -51,8 +58,7 @@ func tamigoTerminalTheme() *pluginterm.Theme {
 func resolveTerminalThemes(themeName string) (light, dark *pluginterm.Theme) {
 	switch strings.ToLower(strings.TrimSpace(themeName)) {
 	case "", "tamigo":
-		t := tamigoTerminalTheme()
-		return t, t
+		return tamigoTerminalTheme(false), tamigoTerminalTheme(true)
 	case "auto", "system":
 		// Returning nil, nil instructs MyGo's Ghostty view to follow the window's
 		// light/dark appearance automatically via LightTheme / DarkTheme.
@@ -67,8 +73,7 @@ func resolveTerminalThemes(themeName string) (light, dark *pluginterm.Theme) {
 		if th, err := pluginterm.GhosttyTheme(strings.TrimSpace(themeName)); err == nil && th != nil {
 			return th, th
 		}
-		t := tamigoTerminalTheme()
-		return t, t
+		return tamigoTerminalTheme(false), tamigoTerminalTheme(true)
 	}
 }
 
