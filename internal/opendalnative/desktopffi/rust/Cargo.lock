@@ -3034,7 +3034,7 @@ dependencies = [
 
 [[package]]
 name = "tamio-opendal"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "futures",
  "opendal",

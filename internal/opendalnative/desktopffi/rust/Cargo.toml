@@ -1,6 +1,6 @@
 [package]
 name = "tamio-opendal"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 license-file = "../../../../LICENSE"
 description = "Thin cross-platform C FFI wrapper over Apache OpenDAL 0.60 for Tamio"

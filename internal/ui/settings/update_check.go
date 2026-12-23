@@ -9,7 +9,7 @@ import (
 
 // CurrentAppVersion is the fallback Tamigo version string when AppState does not
 // provide one from mygo.App.Version().
-const CurrentAppVersion = "0.1.9"
+const CurrentAppVersion = "0.1.10"
 
 // LatestReleaseAPIURL is the GitHub Releases endpoint checked by "Check for Updates".
 const LatestReleaseAPIURL = updater.LatestReleaseAPIURL
