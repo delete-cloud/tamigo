@@ -80,6 +80,7 @@ type AppState struct {
 	TerminalRequests       *ui.Signal[[]TerminalRequest]
 	SFTPRequests           *ui.Signal[[]SFTPRequest]
 	AvailableUpdate        *ui.Signal[*updater.ReleaseInfo]
+	UpdateState            *ui.Signal[UpdateState]
 	SettingsTabRequest     *ui.Signal[string]
 
 	vault       *store.VaultStore
@@ -102,6 +103,10 @@ type AppState struct {
 	postFn func(func())
 	quitFn func()
 	sigMu  sync.Mutex // serializes signal access when running headless without a UI main loop
+
+	updateMu         sync.Mutex
+	updateChecking   bool
+	updateInstalling bool
 
 	syncMu          sync.Mutex
 	syncRunMu       sync.Mutex
@@ -209,6 +214,7 @@ func NewAppState(opts Options) (*AppState, error) {
 		TerminalRequests:       ui.NewSignalFunc([]TerminalRequest{}, nil),
 		SFTPRequests:           ui.NewSignalFunc([]SFTPRequest{}, nil),
 		AvailableUpdate:        ui.NewSignalFunc[*updater.ReleaseInfo](nil, nil),
+		UpdateState:            ui.NewSignalFunc(UpdateState{}, nil),
 		SettingsTabRequest:     ui.NewSignal(""),
 
 		vault:         opts.Vault,
@@ -507,7 +513,15 @@ func (s *AppState) SetAvailableUpdate(info *updater.ReleaseInfo) {
 		v := *info
 		cp = &v
 	}
-	s.post(func() { s.AvailableUpdate.Set(cp) })
+	s.post(func() {
+		s.AvailableUpdate.Set(cp)
+		cur := s.UpdateState.Peek()
+		cur.Info = cp
+		if cp != nil {
+			cur.Checked = true
+		}
+		s.UpdateState.Set(cur)
+	})
 }
 
 // OpenSettingsTab navigates to Settings and switches to tab (e.g. "about", "mcp").

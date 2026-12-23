@@ -223,7 +223,9 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				},
 			)
 		},
-		func() {
+	}
+	if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+		terminalRows = append(terminalRows, func() {
 			theme.FormRow(
 				trLoc(loc, "Minimum contrast", "终端最小对比度"),
 				trLoc(loc, "Raise readability of low-contrast ANSI text against its background (updates open tabs immediately).", "自动提升低对比度 ANSI 文本相对背景的可读性（立即应用到已打开标签页）。"),
@@ -236,7 +238,9 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 					}, false)
 				},
 			)
-		},
+		})
+	}
+	terminalRows = append(terminalRows,
 		func() {
 			theme.FormRow(
 				trLoc(loc, "Cursor style", "终端光标样式"),
@@ -274,7 +278,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 					})
 				})
 		},
-	}
+	)
 	if runtime.GOOS == "darwin" {
 		terminalRows = append(terminalRows, func() {
 			renderPrefSwitchRow(app, loc,
@@ -870,31 +874,6 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 		})
 	})
 
-	var initialUpdateInfo *updater.ReleaseInfo
-	initialUpdateStatus := ""
-	if app != nil {
-		if existing := app.AvailableUpdate.Peek(); existing != nil && existing.UpdateAvailable {
-			cp := *existing
-			initialUpdateInfo = &cp
-			initialUpdateStatus = trLoc(loc, "Update available: v", "发现新版本：v") + cp.LatestVersion
-		}
-	}
-
-	updateChecking := ui.NewSignal(false)
-	updateInstalling := ui.NewSignal(false)
-	updateStatus := ui.NewSignal(initialUpdateStatus)
-	updateInfo := ui.NewSignalFunc(initialUpdateInfo, nil)
-
-	if app != nil {
-		ui.Watch(app.AvailableUpdate.Get, func(next, _ *updater.ReleaseInfo) {
-			if next != nil && next.UpdateAvailable && !updateInstalling.Peek() {
-				cp := *next
-				updateInfo.Set(&cp)
-				updateStatus.Set(trNow(app, "Update available: v", "发现新版本：v") + cp.LatestVersion)
-			}
-		})
-	}
-
 	canInPlaceFor := func(info *updater.ReleaseInfo) bool {
 		return info != nil &&
 			info.UpdateAvailable &&
@@ -902,8 +881,51 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 			info.AssetURL != "" &&
 			info.ChecksumsURL != ""
 	}
-	canInPlaceInstall := func() bool {
-		return canInPlaceFor(updateInfo.Get())
+	formatUpdateStatus := func(us state.UpdateState) string {
+		if us.Error != "" {
+			if us.Stage != updater.StageIdle || us.RestartPending {
+				return trLoc(loc, "Update failed: ", "更新失败：") + us.Error
+			}
+			return trLoc(loc, "Check failed: ", "检查失败：") + us.Error
+		}
+		if us.RestartPending && us.Info != nil {
+			if us.Installing {
+				return trLoc(loc, "Restarting into v", "正在重启到 v") + us.Info.LatestVersion + "…"
+			}
+			return trLoc(loc, "Update staged — quit Tamigo to finish installing.", "更新已就绪，请退出 Tamigo 以完成替换并重启。")
+		}
+		if us.Installing {
+			switch us.Stage {
+			case updater.StageChecksums:
+				return trLoc(loc, "Fetching SHA256SUMS.txt…", "正在获取 SHA256 校验文件…")
+			case updater.StageDownloading:
+				if us.Total > 0 {
+					return fmt.Sprintf("%s %.1f / %.1f MB…",
+						trLoc(loc, "Downloading", "正在下载"),
+						float64(us.Downloaded)/(1024*1024),
+						float64(us.Total)/(1024*1024),
+					)
+				}
+				if us.Downloaded > 0 {
+					return fmt.Sprintf("%s %.1f MB…",
+						trLoc(loc, "Downloading", "正在下载"),
+						float64(us.Downloaded)/(1024*1024),
+					)
+				}
+				return trLoc(loc, "Downloading release…", "正在下载安装包…")
+			case updater.StageVerifying:
+				return trLoc(loc, "Verifying SHA-256 & signature…", "正在校验 SHA-256 与签名…")
+			case updater.StageInstalling:
+				return trLoc(loc, "Installing & restarting…", "正在安装并准备重启…")
+			}
+		}
+		if us.Info != nil && us.Info.UpdateAvailable {
+			return trLoc(loc, "Update available: v", "发现新版本：v") + us.Info.LatestVersion
+		}
+		if us.Checked && !us.Checking {
+			return trLoc(loc, "Up to date (v", "已是最新版本 (v") + appVer + ")"
+		}
+		return ""
 	}
 
 	// Group 1: Runtime & License
@@ -917,100 +939,65 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 					trLoc(loc, "Check GitHub Releases, verify SHA-256 checksums, and update Tamigo in place on macOS.", "检查 GitHub Releases、校验 SHA-256 并在 macOS 上一键下载更新与重启。"),
 					func() {
 						ui.Row().Style(rowWrapStyle).Children(func() {
-							ui.Show(func() bool { return updateStatus.Get() != "" }, func() {
-								ui.Text(updateStatus.Get).Style(theme.FHelp, s.TextColor(func() s.Color {
-									if info := updateInfo.Get(); info != nil && info.UpdateAvailable {
+							ui.Show(func() bool { return app != nil && formatUpdateStatus(app.UpdateState.Get()) != "" }, func() {
+								ui.Text(func() string {
+									if app == nil {
+										return ""
+									}
+									return formatUpdateStatus(app.UpdateState.Get())
+								}).Style(theme.FHelp, s.TextColor(func() s.Color {
+									if app == nil {
+										return s.Palette.TextMuted
+									}
+									us := app.UpdateState.Get()
+									if us.Error != "" {
+										return theme.CDanger
+									}
+									if us.Info != nil && us.Info.UpdateAvailable {
 										return theme.CAccent
 									}
 									return s.Palette.TextMuted
 								}))
 							})
 
-							ui.Show(canInPlaceInstall, func() {
+							ui.Show(func() bool {
+								return app != nil && canInPlaceFor(app.UpdateState.Get().Info)
+							}, func() {
 								installBtn := theme.ButtonWith(func() string {
-									if updateInstalling.Get() {
+									if app != nil && app.UpdateState.Get().Installing {
 										return trLoc(loc, "Updating…", "正在更新…")
 									}
 									return trLoc(loc, "Update & Restart", "立即更新并重启")
 								}, theme.IconDownload, theme.ButtonPrimary, theme.ButtonSmall, func() {
-									if updateInstalling.Peek() || updateChecking.Peek() {
-										return
+									if app != nil {
+										app.StartUpdateInstall()
 									}
-									info := updateInfo.Peek()
-									if info == nil || !info.UpdateAvailable {
-										return
-									}
-									uiCtx := ui.Current()
-									if uiCtx == nil {
-										return
-									}
-									infoCopy := *info
-									updateInstalling.Set(true)
-									updateStatus.Set(trNow(app, "Fetching SHA256SUMS.txt…", "正在获取校验文件…"))
-									go func() {
-										ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-										defer cancel()
-										scheduled, err := updater.StageAndScheduleInstall(ctx, nil, infoCopy, func(stage updater.ProgressStage, dl, total int64) {
-											var msg string
-											switch stage {
-											case updater.StageChecksums:
-												msg = trNow(app, "Fetching SHA256SUMS.txt…", "正在获取 SHA256 校验文件…")
-											case updater.StageDownloading:
-												if total > 0 {
-													msg = fmt.Sprintf("%s %.1f / %.1f MB…",
-														trNow(app, "Downloading", "正在下载"),
-														float64(dl)/(1024*1024),
-														float64(total)/(1024*1024),
-													)
-												} else if dl > 0 {
-													msg = fmt.Sprintf("%s %.1f MB…",
-														trNow(app, "Downloading", "正在下载"),
-														float64(dl)/(1024*1024),
-													)
-												} else {
-													msg = trNow(app, "Downloading release…", "正在下载安装包…")
-												}
-											case updater.StageVerifying:
-												msg = trNow(app, "Verifying SHA-256 & signature…", "正在校验 SHA-256 与签名…")
-											case updater.StageInstalling:
-												msg = trNow(app, "Installing & restarting…", "正在安装并准备重启…")
-											}
-											uiCtx.Post(func() {
-												updateStatus.Set(msg)
-											})
-										})
-										uiCtx.Post(func() {
-											if err != nil {
-												updateInstalling.Set(false)
-												updateStatus.Set(trNow(app, "Update failed: ", "更新失败：") + err.Error())
-												if app != nil {
-													app.ShowToast(trNow(app, "Update failed: ", "更新失败：")+err.Error(), theme.ToneDanger)
-												}
-												return
-											}
-											if scheduled {
-												updateStatus.Set(trNow(app, "Restarting into v", "正在重启到 v") + infoCopy.LatestVersion + "…")
-												if app == nil || !app.RequestQuit() {
-													updateInstalling.Set(false)
-													updateStatus.Set(trNow(app, "Update staged — quit Tamigo to finish installing.", "更新已就绪，请退出 Tamigo 以完成替换并重启。"))
-												}
-											}
-										})
-									}()
 								})
-								installBtn.Disabled(func() bool { return updateInstalling.Get() || updateChecking.Get() })
+								installBtn.Disabled(func() bool {
+									if app == nil {
+										return true
+									}
+									us := app.UpdateState.Get()
+									return us.Installing || us.Checking
+								})
 							})
 
 							ui.Show(func() bool {
-								info := updateInfo.Get()
+								if app == nil {
+									return false
+								}
+								info := app.UpdateState.Get().Info
 								return info != nil && info.UpdateAvailable && info.ReleaseURL != ""
 							}, func() {
 								variant := theme.ButtonPrimary
-								if canInPlaceFor(updateInfo.Peek()) {
+								if app != nil && canInPlaceFor(app.UpdateState.Peek().Info) {
 									variant = theme.ButtonSecondary
 								}
 								theme.ButtonWith(trLoc(loc, "Open Release", "打开下载页"), theme.IconExternalLink, variant, theme.ButtonSmall, func() {
-									info := updateInfo.Peek()
+									if app == nil {
+										return
+									}
+									info := app.UpdateState.Peek().Info
 									if info != nil && info.ReleaseURL != "" {
 										if uiCtx := ui.Current(); uiCtx != nil {
 											uiCtx.OpenURL(info.ReleaseURL)
@@ -1020,57 +1007,38 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 							})
 
 							checkBtn := theme.ButtonWith(func() string {
-								if updateChecking.Get() {
+								if app != nil && app.UpdateState.Get().Checking {
 									return trLoc(loc, "Checking…", "检查中…")
 								}
 								return trLoc(loc, "Check for Updates", "检查更新")
 							}, theme.IconRefreshCW, theme.ButtonSecondary, theme.ButtonSmall, func() {
-								if updateChecking.Peek() || updateInstalling.Peek() {
-									return
+								if app != nil {
+									app.CheckForUpdates(false)
 								}
-								uiCtx := ui.Current()
-								if uiCtx == nil {
-									return
-								}
-								updateChecking.Set(true)
-								updateStatus.Set("")
-								go func() {
-									ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-									defer cancel()
-									res, err := CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, appVer)
-									uiCtx.Post(func() {
-										updateChecking.Set(false)
-										if err != nil {
-											updateStatus.Set(trNow(app, "Check failed: ", "检查失败：") + err.Error())
-											return
-										}
-										resCopy := res
-										updateInfo.Set(&resCopy)
-										if res.UpdateAvailable {
-											if app != nil {
-												app.SetAvailableUpdate(&resCopy)
-											}
-											updateStatus.Set(trNow(app, "Update available: v", "发现新版本：v") + res.LatestVersion)
-										} else {
-											if app != nil {
-												app.SetAvailableUpdate(nil)
-											}
-											updateStatus.Set(trNow(app, "Up to date (v", "已是最新版本 (v") + res.CurrentVersion + ")")
-										}
-									})
-								}()
 							})
-							checkBtn.Disabled(func() bool { return updateChecking.Get() || updateInstalling.Get() })
+							checkBtn.Disabled(func() bool {
+								if app == nil {
+									return true
+								}
+								us := app.UpdateState.Get()
+								return us.Checking || us.Installing
+							})
 						})
 					},
 				)
 				ui.Show(func() bool {
-					info := updateInfo.Get()
+					if app == nil {
+						return false
+					}
+					info := app.UpdateState.Get().Info
 					return info != nil && info.UpdateAvailable && strings.TrimSpace(info.ReleaseNotes) != ""
 				}, func() {
 					ui.Box().Style(sunkenCodeBoxStyle, s.MarginBottom(theme.S3)).Children(func() {
 						ui.Text(func() string {
-							if info := updateInfo.Get(); info != nil {
+							if app == nil {
+								return ""
+							}
+							if info := app.UpdateState.Get().Info; info != nil {
 								return info.ReleaseNotes
 							}
 							return ""

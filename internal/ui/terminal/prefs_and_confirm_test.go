@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -161,17 +162,27 @@ func TestTamigoTerminalThemeUsesConcreteRGBColors(t *testing.T) {
 		}
 	}
 
-	// Verify mobile_term.html ansiPalette stays in lockstep with desktop tamigoTerminalTheme.
+	// Verify mobile_term.html ansiPalette array matches desktop tamigoTerminalTheme by exact index.
 	rawHTML, err := os.ReadFile("mobile_term.html")
 	if err != nil {
 		t.Fatalf("read mobile_term.html: %v", err)
 	}
-	htmlStr := string(rawHTML)
+	arrRe := regexp.MustCompile(`(?s)var\s+ansiPalette\s*=\s*\[(.*?)\]`)
+	m := arrRe.FindStringSubmatch(string(rawHTML))
+	if len(m) < 2 {
+		t.Fatal("could not locate ansiPalette array in mobile_term.html")
+	}
+	hexRe := regexp.MustCompile(`"#[0-9A-Fa-f]{6}"`)
+	gotEntries := hexRe.FindAllString(m[1], -1)
 	desktop := tamigoTerminalTheme(true)
+	if len(gotEntries) != len(desktop.Palette) {
+		t.Fatalf("mobile_term.html ansiPalette length = %d, want %d", len(gotEntries), len(desktop.Palette))
+	}
 	for i, c := range desktop.Palette {
 		wantHex := fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
-		if !strings.Contains(htmlStr, wantHex) {
-			t.Errorf("mobile_term.html missing desktop Palette[%d] color %s", i, wantHex)
+		gotHex := strings.Trim(gotEntries[i], `"`)
+		if !strings.EqualFold(gotHex, wantHex) {
+			t.Errorf("mobile_term.html ansiPalette[%d] = %s, want desktop %s", i, gotHex, wantHex)
 		}
 	}
 }

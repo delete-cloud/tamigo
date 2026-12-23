@@ -22,7 +22,6 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/internal/ui/vault"
-	"github.com/delete-cloud/tamigo/internal/updater"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -108,6 +107,9 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 			st.SetPostFn(uiCtx.Post)
 			uiCtx.SetThemes(theme.Light(), theme.Dark())
 		}
+		if hooks.onMounted != nil {
+			hooks.onMounted()
+		}
 		if syncSystemTheme {
 			ui.Effect(func() {
 				prefs := st.Preferences.Get()
@@ -173,16 +175,6 @@ func main() {
 		st.SetQuitFunc(mygo.App.Quit)
 		st.StartLiveMonitor()
 		st.TriggerAutoSyncNow()
-		if isDesktopOS(runtime.GOOS) {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				defer cancel()
-				res, err := updater.CheckLatestRelease(ctx, nil, updater.LatestReleaseAPIURL, st.AppVersion())
-				if err == nil && res.UpdateAvailable {
-					st.SetAvailableUpdate(&res)
-				}
-			}()
-		}
 
 		mygo.App.OnDidResignActive(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -225,6 +217,7 @@ func main() {
 		}
 		onCheckUpdates := func() {
 			st.OpenSettingsTab("about")
+			st.CheckForUpdates(false)
 			showMainWindow(mainWin)
 		}
 		onNewLocalTerminal := func() {
@@ -307,6 +300,9 @@ func main() {
 		if isDesktopOS(runtime.GOOS) {
 			hooks.onApprovalWake = func() {
 				wakeMainWindowForApproval(mainWin)
+			}
+			hooks.onMounted = func() {
+				st.CheckForUpdates(true)
 			}
 			if tray != nil {
 				hooks.onTraySync = func(snap traySnapshot) {

@@ -5,8 +5,10 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,34 +24,59 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // LatestReleaseAPIURL is the GitHub Releases API endpoint for stable Tamigo releases.
 const LatestReleaseAPIURL = "https://api.github.com/repos/delete-cloud/tamigo/releases/latest"
+
+// ReleaseSigningPublicKeyHex optionally pins an Ed25519 publisher public key
+// (64 hex chars). When non-empty, FetchAndVerifyChecksums requires a matching
+// SHA256SUMS.txt.sig detached signature verified against this key.
+var ReleaseSigningPublicKeyHex = ""
 
 const (
 	// MaxAssetDownloadBytes bounds installer downloads to prevent unbounded disk writes.
 	MaxAssetDownloadBytes int64 = 512 << 20 // 512 MiB
 	// MaxMCPBinaryBytes bounds extracted tamigo-mcp binaries.
 	MaxMCPBinaryBytes int64 = 64 << 20 // 64 MiB
-	// MaxMetadataBytes bounds GitHub JSON and SHA256SUMS.txt responses.
+	// MaxArchiveScanBytes bounds total decompressed bytes scanned in a .tar.gz archive.
+	MaxArchiveScanBytes int64 = 128 << 20 // 128 MiB
+	// MaxArchiveEntries bounds the number of tar headers inspected in a .tar.gz archive.
+	MaxArchiveEntries = 64
+	// MaxMetadataBytes bounds GitHub JSON, SHA256SUMS.txt, and signature responses.
 	MaxMetadataBytes int64 = 1 << 20 // 1 MiB
+)
+
+// ProgressStage identifies the current step of an in-app update.
+type ProgressStage string
+
+const (
+	StageIdle        ProgressStage = ""
+	StageChecksums   ProgressStage = "checksums"
+	StageDownloading ProgressStage = "downloading"
+	StageVerifying   ProgressStage = "verifying"
+	StageInstalling  ProgressStage = "installing"
 )
 
 // ReleaseInfo summarizes a checked GitHub release and its verified platform assets.
 type ReleaseInfo struct {
 	CurrentVersion  string
 	LatestVersion   string
+	TagName         string
 	ReleaseURL      string
 	ReleaseNotes    string
 	UpdateAvailable bool
 
-	AssetName    string
-	AssetURL     string
-	AssetSize    int64
-	MCPAssetName string
-	MCPAssetURL  string
-	ChecksumsURL string
+	AssetName          string
+	AssetURL           string
+	AssetSize          int64
+	MCPAssetName       string
+	MCPAssetURL        string
+	ChecksumsURL       string
+	ChecksumsSigURL    string
+	SignatureVerified  bool
+	PublisherKeyPinned bool
 }
 
 type githubAssetPayload struct {
@@ -79,12 +106,17 @@ func CheckLatestReleaseForPlatform(ctx context.Context, client *http.Client, api
 		apiURL = LatestReleaseAPIURL
 	}
 	parsedAPI, err := url.Parse(apiURL)
-	if err != nil || (parsedAPI.Scheme != "https" && parsedAPI.Scheme != "http") {
+	if err != nil {
 		return ReleaseInfo{}, fmt.Errorf("updater: invalid update check URL %q", apiURL)
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+	allowLoopbackHost := loopbackOrigin(parsedAPI)
+	if allowLoopbackHost == "" {
+		if parsedAPI.Scheme != "https" || !strings.EqualFold(parsedAPI.Hostname(), "api.github.com") {
+			return ReleaseInfo{}, fmt.Errorf("updater: untrusted release API URL %q", apiURL)
+		}
 	}
+
+	httpClient := secureHTTPClient(client, allowLoopbackHost, 15*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return ReleaseInfo{}, fmt.Errorf("updater: build update request: %w", err)
@@ -92,7 +124,7 @@ func CheckLatestReleaseForPlatform(ctx context.Context, client *http.Client, api
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Tamigo/"+strings.TrimPrefix(strings.TrimSpace(currentVersion), "v"))
 
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return ReleaseInfo{}, fmt.Errorf("updater: fetch latest release: %w", err)
 	}
@@ -102,7 +134,7 @@ func CheckLatestReleaseForPlatform(ctx context.Context, client *http.Client, api
 		return ReleaseInfo{}, fmt.Errorf("updater: update check returned HTTP %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMetadataBytes))
+	body, err := readBoundedMetadata(resp.Body, MaxMetadataBytes)
 	if err != nil {
 		return ReleaseInfo{}, fmt.Errorf("updater: read update response: %w", err)
 	}
@@ -110,7 +142,8 @@ func CheckLatestReleaseForPlatform(ctx context.Context, client *http.Client, api
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return ReleaseInfo{}, fmt.Errorf("updater: decode update response: %w", err)
 	}
-	latest := strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
+	tagName := strings.TrimSpace(payload.TagName)
+	latest := strings.TrimPrefix(tagName, "v")
 	if latest == "" {
 		return ReleaseInfo{}, fmt.Errorf("updater: release response missing tag_name")
 	}
@@ -123,23 +156,26 @@ func CheckLatestReleaseForPlatform(ctx context.Context, client *http.Client, api
 
 	wantAsset, wantMCP := ExpectedAssetNames(latest, goos, goarch)
 	info := ReleaseInfo{
-		CurrentVersion:  cur,
-		LatestVersion:   latest,
-		ReleaseURL:      relURL,
-		ReleaseNotes:    trimReleaseNotes(payload.Body),
-		UpdateAvailable: !payload.Draft && !payload.Prerelease && CompareSemver(latest, cur) > 0,
+		CurrentVersion:     cur,
+		LatestVersion:      latest,
+		TagName:            tagName,
+		ReleaseURL:         relURL,
+		ReleaseNotes:       trimReleaseNotes(payload.Body),
+		UpdateAvailable:    !payload.Draft && !payload.Prerelease && CompareSemver(latest, cur) > 0,
+		PublisherKeyPinned: strings.TrimSpace(ReleaseSigningPublicKeyHex) != "",
 	}
 
-	allowLoopbackHost := loopbackOrigin(parsedAPI)
 	for _, a := range payload.Assets {
 		name := strings.TrimSpace(a.Name)
 		dl := strings.TrimSpace(a.BrowserDownloadURL)
-		if name == "" || dl == "" || !isAllowedDownloadURL(dl, allowLoopbackHost) {
+		if name == "" || dl == "" || !isAllowedDownloadURL(dl, tagName, name, allowLoopbackHost) {
 			continue
 		}
 		switch name {
 		case "SHA256SUMS.txt":
 			info.ChecksumsURL = dl
+		case "SHA256SUMS.txt.sig":
+			info.ChecksumsSigURL = dl
 		case wantAsset:
 			if wantAsset != "" {
 				info.AssetName = name
@@ -199,7 +235,7 @@ func IsAllowedReleaseURL(raw string) bool {
 		strings.HasPrefix(u.Path, "/delete-cloud/tamio-mygo/releases/")
 }
 
-func isAllowedDownloadURL(raw, loopbackHost string) bool {
+func isAllowedDownloadURL(raw, tagName, assetName, loopbackHost string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
@@ -210,8 +246,29 @@ func isAllowedDownloadURL(raw, loopbackHost string) bool {
 	if u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "github.com") {
 		return false
 	}
-	return strings.HasPrefix(u.Path, "/delete-cloud/tamigo/releases/download/") ||
-		strings.HasPrefix(u.Path, "/delete-cloud/tamio-mygo/releases/download/")
+	wantSuffix := "/releases/download/" + tagName + "/" + assetName
+	return u.Path == "/delete-cloud/tamigo"+wantSuffix ||
+		u.Path == "/delete-cloud/tamio-mygo"+wantSuffix
+}
+
+func isAllowedRedirectHost(host, loopbackHost string) bool {
+	if loopbackHost != "" && host == loopbackHost {
+		return true
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.LastIndexByte(h, ':'); idx > 0 {
+		h = h[:idx]
+	}
+	switch h {
+	case "api.github.com",
+		"github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"github-releases.githubusercontent.com":
+		return true
+	default:
+		return false
+	}
 }
 
 func loopbackOrigin(u *url.URL) string {
@@ -228,15 +285,30 @@ func loopbackOrigin(u *url.URL) string {
 	return ""
 }
 
-func trimReleaseNotes(body string) string {
-	trimmed := strings.TrimSpace(body)
-	if len(trimmed) > 600 {
-		trimmed = strings.TrimSpace(trimmed[:600]) + "…"
+func readBoundedMetadata(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
 	}
-	return trimmed
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response exceeded maximum allowed size of %d bytes", limit)
+	}
+	return data, nil
 }
 
-// ParseSHA256Sums parses a standard SHA256SUMS.txt file into a map[filename]hexHash.
+// trimReleaseNotes truncates release notes cleanly on a UTF-8 rune boundary.
+func trimReleaseNotes(body string) string {
+	trimmed := strings.TrimSpace(body)
+	const maxRunes = 400
+	if utf8.RuneCountInString(trimmed) <= maxRunes {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	return strings.TrimSpace(string(runes[:maxRunes])) + "…"
+}
+
+// ParseSHA256Sums parses a standard SHA256SUMS.txt file into a map[filename]hexHash,
+// rejecting path traversal names and duplicate conflicting entries.
 func ParseSHA256Sums(content string) (map[string]string, error) {
 	sums := make(map[string]string)
 	sc := bufio.NewScanner(strings.NewReader(content))
@@ -260,6 +332,12 @@ func ParseSHA256Sums(content string) (map[string]string, error) {
 		if name == "" || strings.ContainsAny(name, `/\`) {
 			continue
 		}
+		if prev, exists := sums[name]; exists {
+			if prev != hashHex {
+				return nil, fmt.Errorf("updater: ambiguous duplicate checksum entry for %q", name)
+			}
+			continue
+		}
 		sums[name] = hashHex
 	}
 	if err := sc.Err(); err != nil {
@@ -271,27 +349,86 @@ func ParseSHA256Sums(content string) (map[string]string, error) {
 	return sums, nil
 }
 
-// FetchChecksums downloads and parses SHA256SUMS.txt from checksumsURL.
-func FetchChecksums(ctx context.Context, client *http.Client, checksumsURL string) (map[string]string, error) {
-	dlClient := secureDownloadClient(client, checksumsURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+// VerifyManifestSignature verifies a detached Ed25519 signature (raw 64 bytes,
+// base64, or hex) over manifestBytes using pubKeyHex (64 hex chars).
+func VerifyManifestSignature(manifestBytes, sigBytes []byte, pubKeyHex string) error {
+	pubRaw, err := hex.DecodeString(strings.TrimSpace(pubKeyHex))
+	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+		return fmt.Errorf("updater: invalid pinned Ed25519 public key")
+	}
+	sig, err := decodeEd25519Signature(sigBytes)
 	if err != nil {
-		return nil, fmt.Errorf("updater: build checksums request: %w", err)
+		return err
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pubRaw), manifestBytes, sig) {
+		return fmt.Errorf("updater: release manifest Ed25519 signature verification failed")
+	}
+	return nil
+}
+
+func decodeEd25519Signature(raw []byte) ([]byte, error) {
+	if len(raw) == ed25519.SignatureSize {
+		return raw, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if b, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(b) == ed25519.SignatureSize {
+		return b, nil
+	}
+	if b, err := hex.DecodeString(trimmed); err == nil && len(b) == ed25519.SignatureSize {
+		return b, nil
+	}
+	return nil, fmt.Errorf("updater: unsupported signature encoding (expected 64-byte raw, base64, or hex Ed25519 signature)")
+}
+
+// FetchChecksums downloads SHA256SUMS.txt (and verifies SHA256SUMS.txt.sig when
+// ReleaseSigningPublicKeyHex is configured) and returns the parsed checksum map.
+func FetchChecksums(ctx context.Context, client *http.Client, checksumsURL, sigURL string) (map[string]string, bool, error) {
+	u, _ := url.Parse(checksumsURL)
+	loopback := loopbackOrigin(u)
+	dlClient := secureHTTPClient(client, loopback, 30*time.Second)
+
+	rawManifest, err := fetchBoundedBytes(ctx, dlClient, checksumsURL, MaxMetadataBytes)
+	if err != nil {
+		return nil, false, fmt.Errorf("updater: fetch checksums: %w", err)
+	}
+
+	verifiedSig := false
+	if pubHex := strings.TrimSpace(ReleaseSigningPublicKeyHex); pubHex != "" {
+		if strings.TrimSpace(sigURL) == "" {
+			return nil, false, fmt.Errorf("updater: release is missing required SHA256SUMS.txt.sig signature")
+		}
+		sigBytes, err := fetchBoundedBytes(ctx, dlClient, sigURL, MaxMetadataBytes)
+		if err != nil {
+			return nil, false, fmt.Errorf("updater: fetch manifest signature: %w", err)
+		}
+		if err := VerifyManifestSignature(rawManifest, sigBytes, pubHex); err != nil {
+			return nil, false, err
+		}
+		verifiedSig = true
+	}
+
+	sums, err := ParseSHA256Sums(string(rawManifest))
+	if err != nil {
+		return nil, false, err
+	}
+	return sums, verifiedSig, nil
+}
+
+func fetchBoundedBytes(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "Tamigo-Updater")
-	resp, err := dlClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("updater: fetch checksums: %w", err)
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("updater: checksums returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxMetadataBytes))
-	if err != nil {
-		return nil, fmt.Errorf("updater: read checksums: %w", err)
-	}
-	return ParseSHA256Sums(string(raw))
+	return readBoundedMetadata(resp.Body, limit)
 }
 
 // DownloadAndVerify streams downloadURL to destPath while computing SHA-256 and
@@ -314,7 +451,10 @@ func DownloadAndVerify(
 		maxBytes = MaxAssetDownloadBytes
 	}
 
-	dlClient := secureDownloadClient(client, downloadURL)
+	u, _ := url.Parse(downloadURL)
+	loopback := loopbackOrigin(u)
+	dlClient := secureHTTPClient(client, loopback, 10*time.Minute)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return fmt.Errorf("updater: build download request: %w", err)
@@ -353,6 +493,9 @@ func DownloadAndVerify(
 	var lastReport time.Time
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("updater: download canceled: %w", err)
+		}
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			downloaded += int64(n)
@@ -387,15 +530,16 @@ func DownloadAndVerify(
 	return nil
 }
 
-func secureDownloadClient(base *http.Client, initialURL string) *http.Client {
-	u, _ := url.Parse(initialURL)
-	requireHTTPS := u == nil || u.Scheme == "https"
+func secureHTTPClient(base *http.Client, loopbackHost string, defaultTimeout time.Duration) *http.Client {
 	var cp http.Client
+	var baseCheck func(*http.Request, []*http.Request) error
 	if base != nil {
 		cp = *base
+		baseCheck = base.CheckRedirect
 	} else {
-		cp = http.Client{Timeout: 10 * time.Minute}
+		cp = http.Client{Timeout: defaultTimeout}
 	}
+	requireHTTPS := loopbackHost == ""
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("updater: too many redirects")
@@ -403,14 +547,21 @@ func secureDownloadClient(base *http.Client, initialURL string) *http.Client {
 		if requireHTTPS && req.URL.Scheme != "https" {
 			return fmt.Errorf("updater: refused insecure redirect to %s", req.URL.Scheme)
 		}
+		if !isAllowedRedirectHost(req.URL.Host, loopbackHost) {
+			return fmt.Errorf("updater: refused redirect to untrusted host %q", req.URL.Host)
+		}
+		if baseCheck != nil {
+			return baseCheck(req, via)
+		}
 		return nil
 	}
 	return &cp
 }
 
 // ExtractTarGzBinary extracts the regular file named targetName from a .tar.gz
-// archive and atomically installs it at destPath with 0755 permissions.
-func ExtractTarGzBinary(archivePath, targetName, destPath string, maxBytes int64) error {
+// archive and writes it atomically to destPath with 0755 permissions, enforcing
+// aggregate decompressed byte and entry count budgets and context cancellation.
+func ExtractTarGzBinary(ctx context.Context, archivePath, targetName, destPath string, maxBytes int64) error {
 	if strings.TrimSpace(targetName) == "" || strings.ContainsAny(targetName, `/\`) {
 		return fmt.Errorf("updater: invalid target binary name %q", targetName)
 	}
@@ -430,14 +581,34 @@ func ExtractTarGzBinary(archivePath, targetName, destPath string, maxBytes int64
 	}
 	defer func() { _ = gz.Close() }()
 
-	tr := tar.NewReader(gz)
+	// Bound total decompressed stream bytes across all tar headers + skipped members.
+	limitedStream := io.LimitReader(gz, MaxArchiveScanBytes+1)
+	tr := tar.NewReader(limitedStream)
+	entries := 0
+	var scannedBytes int64
+
 	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("updater: extract canceled: %w", err)
+		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			return fmt.Errorf("updater: binary %q not found in archive", targetName)
 		}
 		if err != nil {
 			return fmt.Errorf("updater: read tar header: %w", err)
+		}
+		entries++
+		if entries > MaxArchiveEntries {
+			return fmt.Errorf("updater: archive exceeds maximum %d entries", MaxArchiveEntries)
+		}
+		if hdr.Size < 0 || scannedBytes+hdr.Size > MaxArchiveScanBytes {
+			return fmt.Errorf("updater: archive exceeds maximum decompressed scan budget of %d bytes", MaxArchiveScanBytes)
+		}
+		scannedBytes += hdr.Size
+
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			continue
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
@@ -510,6 +681,10 @@ func ResolveMacAppBundle(exePath string) (string, bool) {
 	}
 	appDir := filepath.Dir(contentsDir)
 	if !strings.HasSuffix(appDir, ".app") {
+		return "", false
+	}
+	st, err := os.Lstat(appDir)
+	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return "", false
 	}
 	if _, err := os.Stat(filepath.Join(contentsDir, "Info.plist")); err != nil {

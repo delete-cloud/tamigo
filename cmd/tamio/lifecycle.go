@@ -53,6 +53,7 @@ type appMenuCallbacks struct {
 type rootViewHooks struct {
 	onApprovalWake func()
 	onTraySync     func(snap traySnapshot)
+	onMounted      func()
 }
 
 func isDesktopOS(goos string) bool {

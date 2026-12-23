@@ -8,16 +8,6 @@ import (
 	"net/http"
 )
 
-// ProgressStage identifies the current step of an in-app update.
-type ProgressStage string
-
-const (
-	StageChecksums   ProgressStage = "checksums"
-	StageDownloading ProgressStage = "downloading"
-	StageVerifying   ProgressStage = "verifying"
-	StageInstalling  ProgressStage = "installing"
-)
-
 // CanSelfUpdateInPlace reports whether this platform supports automatic
 // in-place bundle replacement and relaunch.
 func CanSelfUpdateInPlace() bool {

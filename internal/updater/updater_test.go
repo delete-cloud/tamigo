@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestCompareSemver(t *testing.T) {
@@ -37,15 +41,19 @@ func TestCompareSemver(t *testing.T) {
 	}
 }
 
-func TestCheckLatestReleaseAssetsAndURLAllowlist(t *testing.T) {
+func TestCheckLatestReleaseAssetsURLAllowlistAndUTF8Notes(t *testing.T) {
+	// Long multibyte Chinese release notes must truncate cleanly without invalid UTF-8.
+	longNotes := strings.Repeat("终端颜色修复与更新功能", 60)
+
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		payload := map[string]any{
 			"tag_name": "v0.2.0",
 			"html_url": "https://github.com/delete-cloud/tamigo/releases/tag/v0.2.0",
-			"body":     "Bug fixes and in-app updater.",
+			"body":     longNotes,
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": srv.URL + "/SHA256SUMS.txt", "size": 256},
+				{"name": "SHA256SUMS.txt.sig", "browser_download_url": srv.URL + "/SHA256SUMS.txt.sig", "size": 64},
 				{"name": "tamigo-0.2.0-macos-arm64.dmg", "browser_download_url": srv.URL + "/tamigo-0.2.0-macos-arm64.dmg", "size": 1024},
 				{"name": "tamigo-mcp-0.2.0-darwin-universal.tar.gz", "browser_download_url": srv.URL + "/tamigo-mcp-0.2.0-darwin-universal.tar.gz", "size": 512},
 				{"name": "tamigo-0.2.0-linux-amd64.tar.gz", "browser_download_url": "https://evil.example/tamigo.tar.gz", "size": 999},
@@ -59,14 +67,14 @@ func TestCheckLatestReleaseAssetsAndURLAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckLatestReleaseForPlatform(darwin/arm64): %v", err)
 	}
-	if !info.UpdateAvailable || info.LatestVersion != "0.2.0" {
+	if !info.UpdateAvailable || info.LatestVersion != "0.2.0" || info.TagName != "v0.2.0" {
 		t.Fatalf("unexpected update status: %+v", info)
 	}
-	if info.AssetName != "tamigo-0.2.0-macos-arm64.dmg" || info.AssetURL == "" || info.ChecksumsURL == "" || info.MCPAssetName != "tamigo-mcp-0.2.0-darwin-universal.tar.gz" {
-		t.Fatalf("missing matched darwin/arm64 assets: %+v", info)
+	if !utf8.ValidString(info.ReleaseNotes) || !strings.HasSuffix(info.ReleaseNotes, "…") {
+		t.Fatalf("ReleaseNotes must be valid truncated UTF-8, got %q", info.ReleaseNotes)
 	}
-	if info.ReleaseURL != "https://github.com/delete-cloud/tamigo/releases/tag/v0.2.0" {
-		t.Fatalf("unexpected ReleaseURL: %q", info.ReleaseURL)
+	if info.AssetName != "tamigo-0.2.0-macos-arm64.dmg" || info.AssetURL == "" || info.ChecksumsURL == "" || info.ChecksumsSigURL == "" || info.MCPAssetName != "tamigo-mcp-0.2.0-darwin-universal.tar.gz" {
+		t.Fatalf("missing matched darwin/arm64 assets: %+v", info)
 	}
 
 	// Untrusted asset host for linux/amd64 must be rejected.
@@ -77,16 +85,102 @@ func TestCheckLatestReleaseAssetsAndURLAllowlist(t *testing.T) {
 	if linuxInfo.AssetURL != "" {
 		t.Fatalf("untrusted asset URL should be rejected, got %q", linuxInfo.AssetURL)
 	}
+
+	// Non-loopback untrusted API URL must be rejected.
+	if _, err := CheckLatestReleaseForPlatform(context.Background(), srv.Client(), "https://evil.example/releases/latest", "0.1.9", "darwin", "arm64"); err == nil {
+		t.Fatal("expected error for untrusted release API URL")
+	}
+
+	// Canonical GitHub download path check enforces exact tag & asset filename.
+	if !isAllowedDownloadURL("https://github.com/delete-cloud/tamigo/releases/download/v0.2.0/SHA256SUMS.txt", "v0.2.0", "SHA256SUMS.txt", "") {
+		t.Fatal("canonical GitHub release download URL should be allowed")
+	}
+	if isAllowedDownloadURL("https://github.com/delete-cloud/tamigo/releases/download/v0.1.0/SHA256SUMS.txt", "v0.2.0", "SHA256SUMS.txt", "") {
+		t.Fatal("mismatched tag in download URL must be rejected")
+	}
+}
+
+func TestOversizedMetadataRedirectAndAmbiguousChecksumsRejected(t *testing.T) {
+	// Duplicate conflicting checksum entry must fail.
+	dupManifest := strings.Repeat("a", 64) + "  foo.dmg\n" + strings.Repeat("b", 64) + "  foo.dmg\n"
+	if _, err := ParseSHA256Sums(dupManifest); err == nil {
+		t.Fatal("expected error for ambiguous duplicate checksum entry")
+	}
+
+	// Oversized metadata (> MaxMetadataBytes) must fail explicitly instead of silently truncating.
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("a"), int(MaxMetadataBytes)+10))
+	}))
+	defer bigSrv.Close()
+	if _, _, err := FetchChecksums(context.Background(), bigSrv.Client(), bigSrv.URL, ""); err == nil {
+		t.Fatal("expected oversized metadata error")
+	}
+
+	// Redirect to untrusted host must be refused.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/payload.dmg", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	dst := filepath.Join(t.TempDir(), "out.dmg")
+	if err := DownloadAndVerify(context.Background(), redirSrv.Client(), redirSrv.URL, strings.Repeat("a", 64), dst, 1<<20, nil); err == nil || !strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("expected untrusted redirect error, got: %v", err)
+	}
+}
+
+func TestManifestEd25519SignatureVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	manifest := []byte(strings.Repeat("f", 64) + "  tamigo-0.2.0-macos-arm64.dmg\n")
+	sig := ed25519.Sign(priv, manifest)
+	sigB64 := []byte(base64.StdEncoding.EncodeToString(sig))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/SHA256SUMS.txt":
+			_, _ = w.Write(manifest)
+		case "/SHA256SUMS.txt.sig":
+			_, _ = w.Write(sigB64)
+		case "/bad.sig":
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x01}, ed25519.SignatureSize))))
+		}
+	}))
+	defer srv.Close()
+
+	prev := ReleaseSigningPublicKeyHex
+	ReleaseSigningPublicKeyHex = pubHex
+	defer func() { ReleaseSigningPublicKeyHex = prev }()
+
+	// Valid signature passes.
+	sums, verified, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", srv.URL+"/SHA256SUMS.txt.sig")
+	if err != nil || !verified || sums["tamigo-0.2.0-macos-arm64.dmg"] == "" {
+		t.Fatalf("expected verified manifest, got sums=%v verified=%v err=%v", sums, verified, err)
+	}
+	// Missing signature fails when pinned.
+	if _, _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", ""); err == nil {
+		t.Fatal("expected error when signature URL is missing with pinned key")
+	}
+	// Bad signature fails.
+	if _, _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", srv.URL+"/bad.sig"); err == nil {
+		t.Fatal("expected error on invalid Ed25519 signature")
+	}
 }
 
 func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
-	// Build a valid .tar.gz containing tamigo-mcp.
+	// Build a valid .tar.gz containing a decoy symlink plus the real tamigo-mcp regular file.
 	var archiveBuf bytes.Buffer
 	gzw := gzip.NewWriter(&archiveBuf)
 	tw := tar.NewWriter(gzw)
+	_ = tw.WriteHeader(&tar.Header{
+		Name:     "tamigo-mcp",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "/etc/passwd",
+	})
 	binContent := []byte("#!/bin/sh\necho tamigo-mcp-v0.2.0\n")
 	if err := tw.WriteHeader(&tar.Header{
-		Name:     "tamigo-mcp",
+		Name:     "bin/tamigo-mcp",
 		Mode:     0o755,
 		Size:     int64(len(binContent)),
 		Typeflag: tar.TypeReg,
@@ -128,7 +222,7 @@ func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	fetchedSums, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt")
+	fetchedSums, _, err := FetchChecksums(context.Background(), srv.Client(), srv.URL+"/SHA256SUMS.txt", "")
 	if err != nil {
 		t.Fatalf("FetchChecksums: %v", err)
 	}
@@ -145,7 +239,7 @@ func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
 		t.Fatalf("corrupted download must be removed on mismatch, statErr=%v", statErr)
 	}
 
-	// Valid hash succeeds and extracts cleanly.
+	// Valid hash succeeds and extracts only the regular file (ignoring symlink decoy).
 	goodDst := filepath.Join(t.TempDir(), "good.tar.gz")
 	var progressCalls int
 	if err := DownloadAndVerify(context.Background(), srv.Client(), srv.URL+"/mcp.tar.gz", wantHash, goodDst, 1<<20, func(_, _ int64) {
@@ -158,7 +252,7 @@ func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
 	}
 
 	extractedDst := filepath.Join(t.TempDir(), "bin", "tamigo-mcp")
-	if err := ExtractTarGzBinary(goodDst, "tamigo-mcp", extractedDst, 1<<20); err != nil {
+	if err := ExtractTarGzBinary(context.Background(), goodDst, "tamigo-mcp", extractedDst, 1<<20); err != nil {
 		t.Fatalf("ExtractTarGzBinary: %v", err)
 	}
 	gotBin, err := os.ReadFile(extractedDst)
@@ -167,6 +261,13 @@ func TestDownloadAndVerifySHA256AndExtractTarGz(t *testing.T) {
 	}
 	if !bytes.Equal(gotBin, binContent) {
 		t.Fatalf("extracted binary mismatch: got %q", gotBin)
+	}
+
+	// Canceled context must abort extraction cleanly.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ExtractTarGzBinary(cCtx, goodDst, "tamigo-mcp", extractedDst, 1<<20); err == nil {
+		t.Fatal("expected cancellation error")
 	}
 }
 
@@ -181,7 +282,6 @@ func TestResolveMacAppBundle(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("bin"), 0o755); err != nil {
 		t.Fatalf("WriteFile(exe): %v", err)
 	}
-	// Missing Info.plist -> false.
 	if _, ok := ResolveMacAppBundle(exe); ok {
 		t.Fatal("bundle without Info.plist must be rejected")
 	}
