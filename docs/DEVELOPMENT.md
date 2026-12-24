@@ -138,6 +138,7 @@ CI keeps `tamigo-macos-arm64` and `tamigo-macos-x64` with a DMG and matching
 and `release-macos-x64`, with the universal MCP archive in the arm64 artifact.
 Release builds the resolved tag SHA even when dispatched from main.
 
+The driver waits up to 45 minutes for both macOS targets and 25 minutes for iOS.
 A timeout can leave a cloud task running. Check the logged agent ID before
 retrying because each submission creates a new task.
 

@@ -106,14 +106,14 @@ def check_remote(ref):
     print("No matching remote branch", branch, flush=True)
 
 
-def wait(agent, run):
+def wait(agent, run, minutes=25):
     check(
         re.fullmatch(r"bc-[a-f0-9-]{36}", agent)
         and re.fullmatch(r"run-[a-f0-9-]{36}", run),
         "bad run IDs",
     )
     route = f"/{agent}/runs/{run}"
-    deadline = time.monotonic() + 25 * 60
+    deadline = time.monotonic() + minutes * 60
     last = None
     while time.monotonic() < deadline:
         job = api(route)
@@ -197,7 +197,8 @@ def main():
     release = args.release_version
     version, digest = source(args.sha, release)
     agent, run = create(args.sha, version, digest, release, args.platform)
-    reply = wait(agent, run)
+    # Two serial Rust and MyGo builds can exceed 25 minutes on a cold Mac.
+    reply = wait(agent, run, minutes=45 if args.platform == "macos" else 25)
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
         collect(folder, agent, version, args.sha, digest, reply, release, args.platform)
