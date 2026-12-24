@@ -1,0 +1,154 @@
+name: macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_m1:
+        description: Test the M1 backup for this build only
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+      version:
+        description: Release version from the resolved tag. Empty for CI.
+        type: string
+        default: ''
+    secrets:
+      GROK_BUILD_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.select.outputs.target }}
+    steps:
+      - id: select
+        env:
+          TRUSTED: >-
+            ${{ github.repository == 'delete-cloud/tamigo' &&
+                (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+                (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+          USE_M1: ${{ inputs.use_m1 || vars.MACOS_RUNNER == 'm1' }}
+        run: |
+          target=github
+          if [[ "$TRUSTED" == true ]]; then
+            target=grok
+            if [[ "$USE_M1" == true ]]; then target=m1; fi
+          fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+
+  cloud:
+    needs: route
+    if: needs.route.outputs.target == 'grok'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # Use the caller's driver even when manually releasing an older tag.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test Apple build driver
+        run: python3 -B -m unittest discover -s scripts/grok_apple
+      # Ubuntu 24.04's 7-Zip 23.01 cannot read XZ-compressed ULMO images.
+      - name: Install pinned 7-Zip for DMG inspection
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz -o 7z.tar.xz
+          echo "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e  7z.tar.xz" | sha256sum -c -
+          mkdir -p dmg-tools
+          tar -xJf 7z.tar.xz -C dmg-tools 7zz
+          echo "$RUNNER_TEMP/dmg-tools" >> "$GITHUB_PATH"
+      - name: Build and verify both macOS architectures on Grok Build
+        env:
+          GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
+          SOURCE_SHA: ${{ inputs.sha || github.sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 -Bu scripts/grok_apple/run.py --platform macos --sha "$SOURCE_SHA" --release-version "$VERSION" --out staged
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.version && 'release-macos-arm64' || 'tamigo-macos-arm64' }}
+          path: staged/arm64/*
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.version && 'release-macos-x64' || 'tamigo-macos-x64' }}
+          path: staged/x64/*
+          compression-level: 0
+          if-no-files-found: error
+
+  native:
+    needs: route
+    if: needs.route.outputs.target == 'github' || needs.route.outputs.target == 'm1'
+    runs-on: ${{ needs.route.outputs.target == 'm1' && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || 'macos-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            label: arm64
+            rust: aarch64-apple-darwin
+          - arch: amd64
+            label: x64
+            rust: x86_64-apple-darwin
+    env:
+      RUST_TOOLCHAIN: stable
+      VERSION: ${{ inputs.version }}
+      RELEASE: ${{ inputs.version && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Keep the caller's build script for older tags
+        run: cp scripts/grok_apple/macos.sh "$RUNNER_TEMP/build-macos.sh"
+      - uses: actions/checkout@v4
+        if: inputs.sha && inputs.sha != github.sha
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Prepare native build
+        run: |
+          rm -rf build release-stage .mygo/native internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework
+          for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          workspaces: internal/opendalnative/desktopffi/rust
+          key: desktop-macos-${{ matrix.arch }}
+      - name: Build and verify macOS
+        run: /bin/bash "$RUNNER_TEMP/build-macos.sh" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        if: inputs.version == ''
+        with:
+          name: tamigo-macos-${{ matrix.label }}
+          path: |
+            build/darwin-${{ matrix.arch }}/*.dmg
+            build/darwin-${{ matrix.arch }}/tamigo-mcp
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: release-macos-${{ matrix.label }}
+          path: release-stage/*
+          compression-level: 0
+          if-no-files-found: error

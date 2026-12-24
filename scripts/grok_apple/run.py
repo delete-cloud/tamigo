@@ -14,6 +14,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+import macos
 from api import api, fetch, request
 from verify import check, sha256, verify
 
@@ -40,8 +41,14 @@ def source(commit, release):
     return version, hashlib.sha256(data).hexdigest()
 
 
-def build_prompt(commit, version, digest, release):
-    script = Path(__file__).with_name("cloud-build.sh").read_text()
+def build_prompt(commit, version, digest, release, platform="ios"):
+    root = Path(__file__).parent
+    body = (root / f"cloud-{platform}.sh").read_text()
+    if platform == "macos":
+        body = body.replace("# INSERT_MACOS_BUILD", (root / "macos.sh").read_text())
+    script = (
+        (root / "cloud-build.sh").read_text().replace("# INSERT_PLATFORM_BUILD", body)
+    )
     return f"""Build Tamigo on the hosted Mac only. Do not modify the checkout, commit,
 push, create PRs, sign with credentials, use secrets or upload elsewhere.
 Run this exact script with /bin/bash, wait for completion, attach the native
@@ -53,8 +60,8 @@ export COMMIT={commit} VERSION={version} SOURCE_SHA={digest} RELEASE={int(bool(r
 ```"""
 
 
-def create(commit, version, digest, release):
-    prompt = build_prompt(commit, version, digest, release)
+def create(commit, version, digest, release, platform):
+    prompt = build_prompt(commit, version, digest, release, platform)
     agent = "bc-" + str(uuid.uuid4())
     print("Submitting", agent, commit, flush=True)
     result = api(
@@ -121,10 +128,14 @@ def wait(agent, run):
     raise RuntimeError("run timed out")
 
 
-def collect(folder, agent, version, commit, digest, reply, release):
+def collect(folder, agent, version, commit, digest, reply, release, platform="ios"):
     ipa = f"tamigo-{version}.ipa"
     sim = "Tamigo-simulator.zip"
-    packages = [ipa] if release else [ipa, sim]
+    packages = (
+        list(macos.packages(version, release))
+        if platform == "macos"
+        else ([ipa] if release else [ipa, sim])
+    )
     fetch(agent, [*packages, "build.txt"], folder)
     manifest = folder / "build.txt"
     check(
@@ -134,7 +145,8 @@ def collect(folder, agent, version, commit, digest, reply, release):
     check(lines[:2] == [commit + " " + digest, "Darwin arm64"], "source or OS mismatch")
     for name in packages:
         check(sha256(folder / name) + "  " + name in lines, "checksum mismatch")
-        verify(folder / name, name == sim, version)
+        if platform == "ios":
+            verify(folder / name, name == sim, version)
 
 
 def stage(folder, out, version, release):
@@ -163,6 +175,7 @@ def stage(folder, out, version, release):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", choices=("ios", "macos"), default="ios")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--release-version", default="")
     parser.add_argument("--out", type=Path, required=True)
@@ -170,12 +183,15 @@ def main():
     check(not args.out.exists(), "output directory already exists")
     release = args.release_version
     version, digest = source(args.sha, release)
-    agent, run = create(args.sha, version, digest, release)
+    agent, run = create(args.sha, version, digest, release, args.platform)
     reply = wait(agent, run)
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
-        collect(folder, agent, version, args.sha, digest, reply, release)
-        stage(folder, args.out, version, release)
+        collect(folder, agent, version, args.sha, digest, reply, release, args.platform)
+        if args.platform == "macos":
+            macos.stage(folder, args.out, version, release)
+        else:
+            stage(folder, args.out, version, release)
 
 
 if __name__ == "__main__":

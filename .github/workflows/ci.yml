@@ -60,29 +60,12 @@ jobs:
 
   build-desktop:
     name: Desktop Build (${{ matrix.name }})
-    # Security: only route trusted upstream pushes (delete-cloud/tamigo) to
-    # the self-hosted kinadeAir macOS runner; pull_request events (including
-    # external forks) always stay on ephemeral GitHub-hosted macos-latest.
-    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.repository == 'delete-cloud/tamigo') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS Apple Silicon (arm64)
-            os: macos-latest
-            artifact_name: tamigo-macos-arm64
-            mygo_platform: darwin/arm64
-            goarch: arm64
-            out_dir: build/darwin-arm64
-            rust_targets: aarch64-apple-darwin
-          - name: macOS Intel (x64)
-            os: macos-latest
-            artifact_name: tamigo-macos-x64
-            mygo_platform: darwin/amd64
-            goarch: amd64
-            out_dir: build/darwin-amd64
-            rust_targets: x86_64-apple-darwin
           - name: Linux x86_64
             os: ubuntu-latest
             artifact_name: tamigo-linux-amd64
@@ -97,15 +80,6 @@ jobs:
             rust_targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
-      - name: Clean previous build artifacts (macOS self-hosted hygiene)
-        if: runner.os == 'macOS'
-        run: rm -rf build release-stage .mygo/native internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework
-      - name: Ensure Homebrew and rustup are on PATH (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
-            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
-          done
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -127,7 +101,7 @@ jobs:
           workspaces: internal/opendalnative/desktopffi/rust
           key: desktop-${{ matrix.artifact_name }}
 
-      - name: Build MyGo desktop app (macOS & Linux)
+      - name: Build MyGo desktop app (Linux)
         if: runner.os != 'Windows'
         run: go tool mygo build -platform ${{ matrix.mygo_platform }}
 
@@ -135,15 +109,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: go tool mygo build -platform ${{ matrix.mygo_platform }} -skip-installer
-
-      - name: Verify macOS dylib install_name
-        if: runner.os == 'macOS'
-        run: |
-          DYLIB="${{ matrix.out_dir }}/Tamigo.app/Contents/Resources/libtamio_opendal.dylib"
-          test -f "$DYLIB"
-          ID="$(otool -D "$DYLIB" | tail -n1 | tr -d '[:space:]')"
-          echo "LC_ID_DYLIB=$ID"
-          test "$ID" = "@rpath/libtamio_opendal.dylib"
 
       - name: Verify Linux glibc <= 2.28 and no WebKitGTK dependency
         if: runner.os == 'Linux'
@@ -172,13 +137,6 @@ jobs:
         shell: bash
         run: go run ./scripts/check-pe-imports.go "${{ matrix.out_dir }}/tamio_opendal.dll"
 
-      - name: Build tamigo-mcp stdio relay (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=darwin GOARCH="${{ matrix.goarch }}" go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp" ./cmd/tamio-mcp
-          chmod +x "${{ matrix.out_dir }}/tamigo-mcp"
-
       - name: Build tamigo-mcp stdio relay (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -192,25 +150,21 @@ jobs:
           mkdir -p "${{ matrix.out_dir }}"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp.exe" ./cmd/tamio-mcp
 
-      - name: Upload desktop build artifacts (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: |
-            ${{ matrix.out_dir }}/*.dmg
-            ${{ matrix.out_dir }}/tamigo-mcp
-          compression-level: 0
-          if-no-files-found: error
-
       - name: Upload desktop build artifacts (Linux & Windows)
-        if: runner.os != 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.out_dir }}
           compression-level: 0
           if-no-files-found: error
+
+  build-macos:
+    name: macOS Build
+    uses: ./.github/workflows/macos.yml
+    with:
+      sha: ${{ github.sha }}
+    secrets:
+      GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
 
   build-ios:
     name: iOS Build (unsigned IPA + Simulator)

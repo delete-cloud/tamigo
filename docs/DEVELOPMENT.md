@@ -114,30 +114,39 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 
 1. `rust-opendal-test` — `cargo test --locked --all-targets` for the OpenDAL FFI crate.
 2. `go-test` — builds `libtamio_opendal.so` and runs `go test -race -count=1 ./...` (including the PE32/PE32+ import directory parser tests in [`scripts/check_pe_imports_test.go`](../scripts/check_pe_imports_test.go)), `go vet ./...`, and `go tool mygo vet`.
-3. `build-desktop` — packages macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64 (verifying `tamio_opendal.dll` imports via [`scripts/check-pe-imports.go`](../scripts/check-pe-imports.go)), and platform-matched `tamigo-mcp` binaries.
+3. `build-macos` and `build-desktop` — package macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64 (verifying `tamio_opendal.dll` imports via [`scripts/check-pe-imports.go`](../scripts/check-pe-imports.go)), and platform-matched `tamigo-mcp` binaries.
 4. `build-ios` — builds `TamioOpenDAL.xcframework`, unsigned `.ipa`, and iOS Simulator `.app`.
 5. `build-android` — builds 16 KB ELF-aligned `libtamio_opendal.so` (`arm64-v8a`) and Android `.apk` + `.aab`.
 
 ### Apple build runners
 
-[The iOS workflow](../.github/workflows/ios.yml) defaults to Grok Build for
+[macOS](../.github/workflows/macos.yml) and [iOS](../.github/workflows/ios.yml) default to Grok Build for
 `delete-cloud/tamigo` on trusted pushes and manual runs from `main` or `v*` tags.
 Pull requests and forks use GitHub-hosted macOS and never run the Grok step.
-The desktop macOS jobs still use `kinadeAir` for trusted builds.
 
 Configure the Actions secret `GROK_BUILD_API_KEY` for an account with a macOS
 cloud environment for this repository. A Linux runner submits the pinned source
 SHA and source archive checksum, downloads the native artifacts and checks
-their hashes, bundle metadata and arm64 platforms. CI uploads `tamigo-ios`
+their hashes, bundle metadata and architectures. CI uploads `tamigo-ios`
 with the device IPA and simulator app. Release uses the resolved tag commit
 and version, and stages only the unsigned IPA in `release-ios`.
+
+One separate macOS task builds both architectures. Linux reads each DMG with
+7-Zip and verifies the app, embedded OpenDAL library and MCP architectures.
+CI keeps `tamigo-macos-arm64` and `tamigo-macos-x64` with a DMG and matching
+`tamigo-mcp` each. Release stages the versioned DMGs as `release-macos-arm64`
+and `release-macos-x64`, with the universal MCP archive in the arm64 artifact.
+Release builds the resolved tag SHA even when dispatched from main.
+
 A timeout can leave a cloud task running. Check the logged agent ID before
 retrying because each submission creates a new task.
 
-To use the M1 MacBook Air for both iOS workflows, set the repository variable
-`IOS_RUNNER` to `m1` and start a new run. Remove the variable to return to Grok.
+To use the M1 MacBook Air for CI and Release, set the repository variable
+`MACOS_RUNNER` or `IOS_RUNNER` to `m1` for the respective platform and start
+a new run. Remove the variable to return to Grok.
 This switch is manual so a failed verification remains visible.
 To test just the backup without publishing or changing the default, run
+`gh workflow run macos.yml --ref main -f use_m1=true` or
 `gh workflow run ios.yml --ref main -f use_m1=true`.
-The Mac needs the labels `self-hosted`, `macOS`, `ARM64`, `kinadeAir` and
-`tamio-ios`, plus Xcode with the matching iOS platform and Simulator runtime.
+The Mac needs the labels `self-hosted`, `macOS`, `ARM64` and `kinadeAir`.
+iOS also needs `tamio-ios` and Xcode with the matching iOS platform and Simulator runtime.

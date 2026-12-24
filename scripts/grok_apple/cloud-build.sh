@@ -11,19 +11,10 @@ mkdir source
 tar -xzf source.tar.gz --strip-components 1 -C source
 cd source
 go version
-rustup target add --toolchain stable aarch64-apple-ios aarch64-apple-ios-sim
 export RUST_TOOLCHAIN=stable
-./scripts/build-opendal-ios.sh
-go tool mygo build -platform ios -version "$VERSION"
 artifacts=/opt/cursor/artifacts
 mkdir -p "$artifacts"
-files=("tamigo-$VERSION.ipa")
-cp "build/ios-arm64/${files[0]}" "$artifacts/"
-if [ "$RELEASE" = 0 ]; then
-    go tool mygo build -platform ios/simulator
-    ditto -c -k --keepParent build/ios-simulator/Tamigo.app "$artifacts/Tamigo-simulator.zip"
-    files+=(Tamigo-simulator.zip)
-fi
+# INSERT_PLATFORM_BUILD
 cd "$artifacts"
 {
     echo "$COMMIT $SOURCE_SHA"
