@@ -266,6 +266,13 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("Click(Delete): %v", err)
 	}
 	tt.Frame()
+	if len(app.Machines.Peek()) != 1 {
+		t.Fatal("deleted before confirmation")
+	}
+	if err := tt.Click("Confirm Delete"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if len(app.Machines.Peek()) != 0 {
 		t.Fatalf("machine should be deleted, got %d", len(app.Machines.Peek()))
 	}

@@ -193,6 +193,11 @@ func Page(app *state.AppState) ui.Element {
 		groupFilter.Set("")
 	})
 
+	filtered := ui.NewMemoFunc(func() []domain.Machine {
+		return FilterMachines(app.Machines.Get(), effectiveGroup.Get(), searchQuery.Get())
+	}, nil)
+	cards := newCardSelection(app, inspector, filtered, isCompact)
+
 	refreshAll := func() {
 		if refreshingAll.Peek() {
 			return
@@ -257,6 +262,12 @@ func Page(app *state.AppState) ui.Element {
 			opts = append(opts, theme.Option[string]{Value: "", Label: app.TLoc(loc, i18n.KeyCommonAll)})
 			for _, g := range groups {
 				opts = append(opts, theme.Option[string]{Value: g, Label: g})
+			}
+			if isCompact.Peek() {
+				if len(groups) > 0 {
+					theme.Picker(groupFilter, opts).Style(s.MinWidth(0), s.MaxWidth(190), s.Overflow(s.Clip))
+				}
+				return
 			}
 			theme.Tabs(groupFilter, opts)
 		})
@@ -344,7 +355,7 @@ func Page(app *state.AppState) ui.Element {
 					})
 					return
 				}
-				// Compact mobile top controls: search + refresh + new server + scrollable groups.
+				// Compact mobile top controls: search + refresh + new server + group menu.
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.PaddingX(theme.S4),
@@ -369,6 +380,8 @@ func Page(app *state.AppState) ui.Element {
 			})
 		})
 
+		cards.actionBar()
+
 		// Body: Cards Grid + optional 440pt slide-in Inspector (or stacked on compact).
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -390,28 +403,27 @@ func Page(app *state.AppState) ui.Element {
 						s.PaddingTop(theme.S1),
 						s.PaddingBottom(theme.S6),
 					).Children(func() {
-						filtered := func() []domain.Machine {
-							return FilterMachines(app.Machines.Get(), effectiveGroup.Get(), searchQuery.Get())
-						}
-						hasAny := ui.NewMemo(func() bool { return len(filtered()) > 0 })
+						hasAny := ui.NewMemo(func() bool { return len(filtered.Get()) > 0 })
 
 						ui.Show(hasAny, func() {
 							ui.DynamicOn(isCompact.Get, func(compact bool) {
 								if compact {
 									ui.Column().Style(cardListMobileStyle).Children(func() {
-										ui.For(filtered, func(m domain.Machine) uuid.UUID {
+										ui.For(filtered.Get, func(m domain.Machine) uuid.UUID {
 											return m.ID
 										}, func(m domain.Machine) {
-											renderStatusCard(app, inspector, m, refreshingAll)
+											renderStatusCard(cards, m, refreshingAll, true)
 										})
 									})
 									return
 								}
-								ui.Box().Style(cardGridStyle).Children(func() {
-									ui.For(filtered, func(m domain.Machine) uuid.UUID {
+								grid := ui.Box().Style(cardGridStyle)
+								cards.shortcuts(grid)
+								grid.Children(func() {
+									ui.For(filtered.Get, func(m domain.Machine) uuid.UUID {
 										return m.ID
 									}, func(m domain.Machine) {
-										renderStatusCard(app, inspector, m, refreshingAll)
+										renderStatusCard(cards, m, refreshingAll, false)
 									})
 								})
 							})
@@ -468,12 +480,8 @@ func Page(app *state.AppState) ui.Element {
 // osLogoSize is the OS logo in a status card header, in points.
 const osLogoSize = 12
 
-func renderStatusCard(
-	app *state.AppState,
-	inspector *inspectorState,
-	m domain.Machine,
-	refreshingAll *ui.Signal[bool],
-) {
+func renderStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.Signal[bool], compact bool) {
+	app := cards.app
 	mid := m.ID
 	baseName := MachineBaseName(m)
 	flag := CountryFlag(baseName)
@@ -481,17 +489,15 @@ func renderStatusCard(
 	hasCreds := MachineHasCredentials(m)
 
 	isSelected := func() bool {
+		if cards.batch.Get()[mid] {
+			return true
+		}
 		sel := app.SelectedMachineID.Get()
 		return sel != nil && *sel == mid
 	}
 
 	selectCard := func() {
-		cur := app.SelectedMachineID.Peek()
-		if cur == nil || *cur != mid {
-			inspector.resetTransient()
-			idCopy := mid
-			app.SelectMachine(&idCopy)
-		}
+		cards.click(mid, false, false)
 	}
 
 	refreshOne := func() {
@@ -512,6 +518,9 @@ func renderStatusCard(
 	}
 
 	buildCardMenu := func(menu *ui.Menu) {
+		if !compact && cards.menu(menu, mid) {
+			return
+		}
 		menu.Item(app.TPeek(i18n.KeyHomeOpenTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 			app.OpenTerminalForMachine(mid)
 		})
@@ -802,8 +811,16 @@ func renderStatusCard(
 
 	card.ContextMenu(buildCardMenu)
 	card.OnClick(func() {
+		if !compact {
+			mods := ui.Current().Modifiers()
+			if mods&(ui.Cmd|ui.Shift) != 0 {
+				lastClick = time.Time{}
+				cards.click(mid, mods&ui.Cmd != 0, mods&ui.Shift != 0)
+				return
+			}
+		}
 		now := time.Now()
-		if !lastClick.IsZero() && now.Sub(lastClick) < 350*time.Millisecond {
+		if !lastClick.IsZero() && now.Sub(lastClick) < 350*time.Millisecond && cards.single() == mid {
 			lastClick = time.Time{}
 			app.OpenTerminalForMachine(mid)
 			return

@@ -8,6 +8,7 @@ import (
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/ui/selection"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -30,7 +31,9 @@ type controller struct {
 	selectedGroup *ui.Signal[string]
 	selectedID    *ui.Signal[uuid.UUID]
 	selectedIDs   *ui.Signal[map[uuid.UUID]bool]
-	confirmBatchDelete *ui.Signal[bool]
+	pendingDelete *ui.Signal[[]uuid.UUID]
+	singleDelete  *ui.Signal[uuid.UUID]
+	anchor        uuid.UUID
 	redaction     *ui.Signal[domain.RedactedLevel]
 
 	// ~/.ssh/config import sheet signals.
@@ -45,86 +48,16 @@ func newController(app *state.AppState) *controller {
 		app:              app,
 		query:            ui.NewSignal(""),
 		selectedGroup:    ui.NewSignal(groupAll),
-		selectedID:         ui.NewSignal(uuid.Nil),
-		selectedIDs:        ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
-		confirmBatchDelete: ui.NewSignal(false),
-		redaction:          ui.NewSignal(domain.RedactedNone),
+		selectedID:       ui.NewSignal(uuid.Nil),
+		selectedIDs:      ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
+		singleDelete:     ui.NewSignal(uuid.Nil),
+		pendingDelete:    ui.NewSignalFunc[[]uuid.UUID](nil, slices.Equal[[]uuid.UUID]),
+		redaction:        ui.NewSignal(domain.RedactedNone),
 		importOpen:       ui.NewSignal(false),
 		importText:       ui.NewSignal(""),
 		importErr:        ui.NewSignal(""),
 		importCandidates: ui.NewSignalFunc([]importCandidate{}, nil),
 	}
-}
-
-func (c *controller) toggleMultiSelect(id uuid.UUID) {
-	cur := c.selectedIDs.Peek()
-	next := make(map[uuid.UUID]bool, len(cur)+1)
-	for k, v := range cur {
-		if v {
-			next[k] = true
-		}
-	}
-	if next[id] {
-		delete(next, id)
-	} else {
-		next[id] = true
-	}
-	c.selectedIDs.Set(next)
-}
-
-func (c *controller) clearMultiSelect() {
-	c.confirmBatchDelete.Set(false)
-	if len(c.selectedIDs.Peek()) > 0 {
-		c.selectedIDs.Set(map[uuid.UUID]bool{})
-	}
-}
-
-func (c *controller) toggleSelectAll(list []domain.Machine) {
-	cur := c.selectedIDs.Peek()
-	allSelected := len(list) > 0
-	for _, m := range list {
-		if !cur[m.ID] {
-			allSelected = false
-			break
-		}
-	}
-	if allSelected {
-		c.selectedIDs.Set(map[uuid.UUID]bool{})
-		return
-	}
-	next := make(map[uuid.UUID]bool, len(list))
-	for _, m := range list {
-		next[m.ID] = true
-	}
-	c.selectedIDs.Set(next)
-}
-
-func (c *controller) selectedMachines(list []domain.Machine) []domain.Machine {
-	cur := c.selectedIDs.Peek()
-	if len(cur) == 0 {
-		return nil
-	}
-	out := make([]domain.Machine, 0, len(cur))
-	for _, m := range list {
-		if cur[m.ID] {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func (c *controller) selectedMachinesReactive(list []domain.Machine) []domain.Machine {
-	cur := c.selectedIDs.Get()
-	if len(cur) == 0 {
-		return nil
-	}
-	out := make([]domain.Machine, 0, len(cur))
-	for _, m := range list {
-		if cur[m.ID] {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 func (c *controller) duplicateMachine(src domain.Machine) {
@@ -248,12 +181,18 @@ func Page(app *state.AppState) ui.Element {
 	// count and batch actions always match what is on screen.
 	ui.WatchFunc(filteredMemo.Get, func(visible, _ []domain.Machine) {
 		cur := ctrl.selectedIDs.Peek()
-		if len(cur) == 0 {
+		if len(cur) == 0 && ctrl.anchor == uuid.Nil {
 			return
 		}
 		valid := make(map[uuid.UUID]bool, len(visible))
 		for _, m := range visible {
 			valid[m.ID] = true
+		}
+		if !valid[ctrl.anchor] {
+			ctrl.anchor = uuid.Nil
+		}
+		if !valid[ctrl.selectedID.Peek()] {
+			ctrl.selectedID.Set(uuid.Nil)
 		}
 		changed := false
 		next := make(map[uuid.UUID]bool, len(cur))
@@ -265,16 +204,18 @@ func Page(app *state.AppState) ui.Element {
 			}
 		}
 		if changed {
-			ctrl.selectedIDs.Set(next)
-			if len(next) == 0 {
-				ctrl.confirmBatchDelete.Set(false)
-			}
+			ctrl.setSelection(next, ctrl.anchor)
 		}
 	}, nil)
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompact(winSize.Get().Width)
+	})
+	ui.Watch(isCompact.Get, func(small, _ bool) {
+		if small {
+			ctrl.clearMultiSelect()
+		}
 	})
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
@@ -364,6 +305,7 @@ func Page(app *state.AppState) ui.Element {
 
 		// Mount ~/.ssh/config import modal dialog.
 		ctrl.importDialog()
+		ctrl.singleDeleteDialog(filteredMemo)
 	})
 }
 
@@ -482,7 +424,7 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 
 	theme.CardChrome(func() {
 		// Batch action bar shown whenever one or more visible servers are multi-selected.
-		ui.Show(func() bool { return len(c.selectedMachinesReactive(filteredMemo.Get())) > 0 }, func() {
+		ui.Show(func() bool { return len(c.selectedIDs.Get()) > 0 }, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -496,42 +438,18 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 					s.Radius(theme.RadiusLG),
 				).Children(func() {
 					ui.Text(func() string {
-						return fmt.Sprintf("%d selected", len(c.selectedMachinesReactive(filteredMemo.Get())))
+						return c.app.Tf(i18n.KeyHomeSelectedCount, len(c.selectedIDs.Get()))
 					}).Style(theme.FBodyStrong, s.TextColor(theme.CAccent))
 					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-						theme.ButtonWith("Open Terminals", theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, func() {
-							selected := c.selectedMachines(filteredMemo.Peek())
-							for _, m := range selected {
-								c.app.OpenTerminalForMachine(m.ID)
-							}
-							c.clearMultiSelect()
-						})
-						theme.ButtonWith("Copy Addresses", theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-							selected := c.selectedMachines(filteredMemo.Peek())
-							addrs := make([]string, 0, len(selected))
-							for _, m := range selected {
-								if a := strings.TrimSpace(m.RemoteAddress); a != "" {
-									addrs = append(addrs, a)
-								}
-							}
-							if len(addrs) > 0 {
-								ui.Current().WriteClipboard(strings.Join(addrs, "\n"))
-								c.app.ShowToast(fmt.Sprintf("Copied %d addresses", len(addrs)), theme.ToneOK)
-							}
-						})
-						theme.ButtonWith("Delete Selected", theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, func() {
-							if len(c.selectedMachines(filteredMemo.Peek())) > 0 {
-								c.confirmBatchDelete.Set(true)
-							}
-						})
-						theme.SmallButton("Clear", theme.ButtonGhost, func() {
-							c.clearMultiSelect()
-						})
+						theme.ButtonWith(c.app.TPeek(i18n.KeyHomeOpenTerminals), theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, func() { c.openSelected(filteredMemo.Peek()) })
+						theme.ButtonWith(c.app.TPeek(i18n.KeyHomeCopyAddresses), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() { c.copySelected(filteredMemo.Peek()) })
+						theme.ButtonWith(c.app.TPeek(i18n.KeyServersDeleteSelected), theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, func() { c.askDelete(filteredMemo.Peek()) })
+						theme.SmallButton(c.app.TPeek(i18n.KeyServersClearSelection), theme.ButtonGhost, c.clearMultiSelect)
 					})
 				})
 
 				// Explicit confirmation strip before batch-deleting servers & their private credentials.
-				ui.Show(c.confirmBatchDelete.Get, func() {
+				ui.Show(func() bool { return len(c.pendingDelete.Get()) > 0 }, func() {
 					ui.Row().Style(
 						s.Width(s.Fill),
 						s.PaddingX(theme.S3),
@@ -544,28 +462,14 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 						s.Radius(theme.RadiusLG),
 					).Children(func() {
 						ui.Text(func() string {
-							n := len(c.selectedMachinesReactive(filteredMemo.Get()))
-							return fmt.Sprintf("Delete %d selected servers and their saved private credentials? This cannot be undone.", n)
+							n := len(c.selectedIDs.Get())
+							return selection.DeletePrompt(c.app, n)
 						}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
 						ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-							theme.SmallButton("Cancel", theme.ButtonSecondary, func() {
-								c.confirmBatchDelete.Set(false)
+							theme.SmallButton(c.app.TPeek(i18n.KeyCommonCancel), theme.ButtonSecondary, func() {
+								c.pendingDelete.Set(nil)
 							})
-							theme.SmallButton("Confirm Delete", theme.ButtonDanger, func() {
-								selected := c.selectedMachines(filteredMemo.Peek())
-								deleted := 0
-								for _, m := range selected {
-									if err := c.app.DeleteMachine(m.ID); err != nil {
-										c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-										break
-									}
-									deleted++
-								}
-								c.clearMultiSelect()
-								if deleted > 0 {
-									c.app.ShowToast(fmt.Sprintf("Deleted %d servers", deleted), theme.ToneOK)
-								}
-							})
+							theme.SmallButton(c.app.TPeek(i18n.KeyServersConfirmDelete), theme.ButtonDanger, func() { c.deleteSelected(filteredMemo.Peek()) })
 						})
 					})
 				})
@@ -585,7 +489,7 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 				s.Background(s.Transparent),
 				s.Hover(s.Background(theme.CFill7)),
 			).OnClick(func() {
-				c.toggleSelectAll(filteredMemo.Peek())
+				c.selectAll(filteredMemo.Peek(), true)
 			}).Children(func() {
 				ui.Show(func() bool {
 					list := filteredMemo.Get()
@@ -647,7 +551,7 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 		// Table Body Rows
 		ui.Column().Style(s.Width(s.Fill), s.PaddingTop(theme.S1), s.Gap(2)).Children(func() {
 			ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
-				c.desktopRow(m, showIdentity, showMetrics, showNet, showLastUsed)
+				c.desktopRow(m, filteredMemo, showIdentity, showMetrics, showNet, showLastUsed)
 			})
 		})
 	}, s.Padding(theme.S2))
@@ -655,6 +559,7 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 
 func (c *controller) desktopRow(
 	m domain.Machine,
+	visible *ui.Memo[[]domain.Machine],
 	showIdentity, showMetrics, showNet, showLastUsed *ui.Memo[bool],
 ) {
 	machine := m
@@ -673,7 +578,7 @@ func (c *controller) desktopRow(
 		return all[machine.ID]
 	}
 
-	row := ui.Row().Style(
+	row := ui.Row().Focusable().OnKey(func(k ui.KeyEvent) bool { return c.selectionKey(visible.Peek(), k) }).Style(
 		tableBodyRowStyle,
 		s.Background(func() s.Color {
 			if c.selectedID.Get() == machine.ID || c.selectedIDs.Get()[machine.ID] {
@@ -683,10 +588,15 @@ func (c *controller) desktopRow(
 		}),
 		s.Hover(s.Background(theme.CRowHover)),
 	).OnClick(func() {
-		id := machine.ID
-		c.selectedID.Set(id)
-		c.app.SelectMachine(&id)
+		c.selectRow(visible.Peek(), machine.ID, ui.Current().Modifiers(), false)
 	}).ContextMenu(func(menu *ui.Menu) {
+		if sel := c.selectedIDs.Peek(); len(sel) > 1 && sel[machine.ID] {
+			c.selectionMenu(menu, visible)
+			return
+		}
+		if !c.selectedIDs.Peek()[machine.ID] {
+			c.selectRow(visible.Peek(), machine.ID, 0, false)
+		}
 		c.buildContextMenu(menu, machine)
 	})
 
@@ -703,7 +613,7 @@ func (c *controller) desktopRow(
 			s.Background(s.Transparent),
 			s.Hover(s.Background(theme.CFill7)),
 		).OnClick(func() {
-			c.toggleMultiSelect(machine.ID)
+			c.selectRow(visible.Peek(), machine.ID, ui.Current().Modifiers(), true)
 		}).Children(func() {
 			ui.Show(func() bool { return c.selectedIDs.Get()[machine.ID] }, func() {
 				theme.Icon(theme.IconSquareCheck, 14, theme.CAccent)
@@ -939,11 +849,8 @@ func (c *controller) quickActionButtons(machine domain.Machine) {
 		OpenEditor(c.app, &id)
 	})
 	theme.IconButton(theme.IconTrash, "Delete", theme.ButtonGhost, theme.ButtonSmall, func() {
-		if err := c.app.DeleteMachine(m.ID); err != nil {
-			c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-			return
-		}
-		c.app.ShowToast("Deleted server "+displayMachineName(m), theme.ToneOK)
+		c.pendingDelete.Set(nil)
+		c.singleDelete.Set(m.ID)
 	})
 }
 
@@ -974,7 +881,7 @@ func (c *controller) buildContextMenu(menu *ui.Menu, m domain.Machine) {
 		addr := strings.TrimSpace(machine.RemoteAddress)
 		if addr != "" {
 			ui.Current().WriteClipboard(addr)
-			c.app.ShowToast("Copied address "+addr, theme.ToneOK)
+			c.app.ShowToast(c.app.TPeek(i18n.KeyServersCopiedAddress), theme.ToneOK)
 		}
 	})
 	menu.Item("Copy SSH Command").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
@@ -996,11 +903,8 @@ func (c *controller) buildContextMenu(menu *ui.Menu, m domain.Machine) {
 	})
 	menu.Separator()
 	menu.Item("Delete").Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
-		if err := c.app.DeleteMachine(machine.ID); err != nil {
-			c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-			return
-		}
-		c.app.ShowToast("Deleted server "+displayMachineName(machine), theme.ToneOK)
+		c.pendingDelete.Set(nil)
+		c.singleDelete.Set(machine.ID)
 	})
 }
 
