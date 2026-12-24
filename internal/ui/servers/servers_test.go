@@ -642,3 +642,16 @@ func TestIdentityPickerSummary(t *testing.T) {
 		t.Fatalf("options: %v", opts)
 	}
 }
+
+func TestIdentityPickerAvoidsDuplicateMethod(t *testing.T) {
+	app := newTestApp(t)
+	id := domain.Identity{ID: uuid.New(), Username: "ops", Password: "fixture", Comment: "deploy"}
+	id.SetName("Password")
+	if err := app.SaveIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	opts := newEditorController(app).sharedIdentityOptions()
+	if label := opts[1].Label; label != "Password · deploy" {
+		t.Fatalf("label = %q", label)
+	}
+}

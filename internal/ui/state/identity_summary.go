@@ -7,8 +7,8 @@ import (
 	"github.com/delete-cloud/tamigo/internal/i18n"
 )
 
-// IdentityLabels formats only the redacted projection. An unnamed identity
-// already uses the authentication method as its title, so don't repeat it.
+// IdentityLabels formats only the redacted projection. Avoid repeating an
+// authentication label already used as the title, including explicit names.
 func (s *AppState) IdentityLabels(loc i18n.Locale, id domain.RedactedIdentity) (title, subtitle string) {
 	var auth string
 	switch id.AuthKind {
@@ -24,15 +24,26 @@ func (s *AppState) IdentityLabels(loc i18n.Locale, id domain.RedactedIdentity) (
 	default:
 		auth = s.TLoc(loc, i18n.KeyIdentitiesNoCredentials)
 	}
+	title = strings.TrimSpace(id.DisplayName)
+	named := strings.TrimSpace(id.Name) != ""
+	if named && strings.EqualFold(title, auth) {
+		auth = ""
+	}
 	if id.KeyAlgorithm != "" && (id.AuthKind == domain.IdentityAuthAgent || id.AuthKind == domain.IdentityAuthKey) {
-		auth += " · " + id.KeyAlgorithm
+		if auth != "" {
+			auth += " · "
+		}
+		auth += id.KeyAlgorithm
 	}
 	comment := strings.TrimSpace(id.Comment)
-	if strings.TrimSpace(id.Name) == "" {
+	if !named {
 		return auth, comment
+	}
+	if auth == "" || strings.EqualFold(title, auth) {
+		return title, comment
 	}
 	if comment != "" {
 		auth += " · " + comment
 	}
-	return id.DisplayName, auth
+	return title, auth
 }
