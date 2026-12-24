@@ -669,6 +669,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 			termCtrl.SelectTab(owner.terminals[0].ID)
 			app.Navigate(state.RouteTerminal)
 		case len(owner.panes) > 0:
+			sessions.files.ShowPane(owner.panes[0].pane)
 			app.Navigate(state.RouteFiles)
 		case owner.monitorID != uuid.Nil:
 			app.Navigate(state.RouteMonitor)
@@ -1135,6 +1136,7 @@ func renderMobileSessionsHub(app *state.AppState, termCtrl *terminal.Controller,
 										termCtrl.SelectTab(owner.terminals[0].ID)
 										app.Navigate(state.RouteTerminal)
 									case len(owner.panes) > 0:
+										filesCtrl.ShowPane(owner.panes[0].pane)
 										app.Navigate(state.RouteFiles)
 									default:
 										app.Navigate(state.RouteMonitor)

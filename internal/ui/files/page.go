@@ -254,6 +254,15 @@ func PageWithController(app *state.AppState, ctrl *Controller) ui.Element {
 func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bool) ui.Element {
 	uiCtx := ui.Current()
 	ctrl.BindUIContext(uiCtx)
+	// The compact switcher, file actions and desktop sidebar share one focus.
+	// Choose the initial pane only on first open, never on a resize or reuse.
+	if ctrl.ActivePaneID.Peek() == "" {
+		if theme.IsCompact(uiCtx.Size().Peek().Width) {
+			ctrl.ShowPane(ctrl.Left)
+		} else {
+			ctrl.ShowPane(ctrl.Right)
+		}
+	}
 	if closeOnCleanup {
 		ui.OnCleanup(func() {
 			ctrl.CloseAll()
@@ -273,16 +282,15 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 				for _, req := range app.ConsumeSFTPRequests() {
 					if req.ReuseExisting && req.InitialPath == "" {
 						if ctrl.Right.Kind.Peek() == PaneRemote && ctrl.Right.MachineID.Peek() == req.MachineID {
-							ctrl.CompactPane.Set("right")
+							ctrl.ShowPane(ctrl.Right)
 							continue
 						}
 						if ctrl.Left.Kind.Peek() == PaneRemote && ctrl.Left.MachineID.Peek() == req.MachineID {
-							ctrl.CompactPane.Set("left")
+							ctrl.ShowPane(ctrl.Left)
 							continue
 						}
 					}
 					ctrl.SetPaneRemote(ctrl.Right, req.MachineID, req.InitialPath)
-					ctrl.CompactPane.Set("right")
 				}
 			})
 		}, nil)
@@ -325,14 +333,17 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			ui.Column().Style(workspaceSurfaceStyle).Children(func() {
 				// Desktop: resizable side-by-side SplitPercent; Mobile: full-width Segmented switcher.
 				ui.Show(isCompact, func() {
+					ui.Watch(ctrl.ActivePaneID.Get, func(_, _ string) {
+						ctrl.syncFocusedMachine()
+					})
 					ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 						ui.Box().Style(s.Width(s.Fill), s.PaddingX(theme.S3), s.PaddingY(theme.S2)).Children(func() {
 							ui.DynamicOn(func() i18n.Locale { return currentLocale(app) }, func(loc i18n.Locale) {
-								theme.Segmented(ctrl.CompactPane, localizedCompactPaneOptions(app, loc), true)
+								theme.Segmented(ctrl.ActivePaneID, localizedCompactPaneOptions(app, loc), true)
 							})
 						})
 						theme.Hairline(false)
-						ui.Show(func() bool { return ctrl.CompactPane.Get() == "left" }, func() {
+						ui.Show(func() bool { return ctrl.ActivePaneID.Get() == "left" }, func() {
 							renderPane(app, ctrl, ctrl.Left, ctrl.Right, uiCtx, isCompact)
 						}, func() {
 							renderPane(app, ctrl, ctrl.Right, ctrl.Left, uiCtx, isCompact)
@@ -422,15 +433,20 @@ func renderConflictSheet(app *state.AppState, ctrl *Controller) {
 	})
 }
 
-func resolveSessionMachineIDReactive(app *state.AppState, ctrl *Controller) uuid.UUID {
-	if ctrl.Right.Kind.Get() == PaneRemote {
-		if id := ctrl.Right.MachineID.Get(); id != uuid.Nil {
-			return id
-		}
+func resolveSessionMachineIDReactive(app *state.AppState, ctrl *Controller, compact bool) uuid.UUID {
+	first, second := ctrl.Right, ctrl.Left
+	if ctrl.ActivePaneID.Get() == "left" {
+		first, second = second, first
 	}
-	if ctrl.Left.Kind.Get() == PaneRemote {
-		if id := ctrl.Left.MachineID.Get(); id != uuid.Nil {
-			return id
+	if compact {
+		// Never label a visible local pane with the hidden remote's name.
+		return first.MachineID.Get()
+	}
+	for _, pane := range []*PaneState{first, second} {
+		if pane.Kind.Get() == PaneRemote {
+			if id := pane.MachineID.Get(); id != uuid.Nil {
+				return id
+			}
 		}
 	}
 	if app != nil {
@@ -442,14 +458,15 @@ func resolveSessionMachineIDReactive(app *state.AppState, ctrl *Controller) uuid
 }
 
 func resolveSessionMachineIDPeek(app *state.AppState, ctrl *Controller) uuid.UUID {
-	if ctrl.Right.Kind.Peek() == PaneRemote {
-		if id := ctrl.Right.MachineID.Peek(); id != uuid.Nil {
-			return id
-		}
+	first, second := ctrl.Right, ctrl.Left
+	if ctrl.ActivePaneID.Peek() == "left" {
+		first, second = second, first
 	}
-	if ctrl.Left.Kind.Peek() == PaneRemote {
-		if id := ctrl.Left.MachineID.Peek(); id != uuid.Nil {
-			return id
+	for _, pane := range []*PaneState{first, second} {
+		if pane.Kind.Peek() == PaneRemote {
+			if id := pane.MachineID.Peek(); id != uuid.Nil {
+				return id
+			}
 		}
 	}
 	if app != nil {
@@ -466,7 +483,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0)).Children(func() {
 				theme.Icon(theme.IconFolder, 15, theme.CFolder)
 				ui.Text(func() string {
-					mid := resolveSessionMachineIDReactive(app, ctrl)
+					mid := resolveSessionMachineIDReactive(app, ctrl, isCompact())
 					if mid == uuid.Nil {
 						return tr(app, i18n.KeyNavFiles)
 					}
@@ -483,7 +500,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 				return
 			}
 			ui.Show(func() bool {
-				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl) != uuid.Nil
+				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl, false) != uuid.Nil
 			}, func() {
 				ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
 					theme.Segmented(toolSig, []theme.Option[state.ServerTool]{
@@ -706,8 +723,8 @@ func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
 					Icon(theme.MenuIcon(theme.IconLaptop)).
 					Checked(pane.Kind.Peek() == PaneLocal).
 					OnClick(func() {
-						ctrl.ActivePaneID.Set(pane.ID)
 						ctrl.SetPaneLocal(pane, "")
+						ctrl.focusPane(pane)
 					})
 			}
 			machines := ctrl.Machines()
@@ -730,7 +747,6 @@ func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
 						Icon(theme.MenuIcon(theme.IconServer)).
 						Checked(curKind == PaneRemote && curMID == mc.ID).
 						OnClick(func() {
-							ctrl.ActivePaneID.Set(pane.ID)
 							ctrl.SetPaneRemote(pane, mc.ID, "")
 						})
 				}
@@ -787,7 +803,7 @@ func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane *PaneStat
 		).
 		Menu(func(m *ui.Menu) {
 			m.Item(trPeek(app, i18n.KeyFilesNewFolderEllipsis)).Icon(theme.MenuIcon(theme.IconFolderPlus)).OnClick(func() {
-				ctrl.ActivePaneID.Set(pane.ID)
+				ctrl.focusPane(pane)
 				pane.NewFolderOpen.Set(true)
 			})
 			m.Item(trPeek(app, i18n.KeyCommonRefresh)).Icon(theme.MenuIcon(theme.IconRefreshCW)).OnClick(func() {
@@ -822,7 +838,7 @@ func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane *PaneStat
 func renderBreadcrumbBar(ctrl *Controller, pane *PaneState, paneTitle string) {
 	ui.Row().Style(breadcrumbBarStyle).Children(func() {
 		backBtn := theme.IconButton(theme.IconChevronLeft, paneTitle+" Back", theme.ButtonGhost, theme.ButtonSmall, func() {
-			ctrl.ActivePaneID.Set(pane.ID)
+			ctrl.focusPane(pane)
 			ctrl.GoBack(pane)
 		})
 		backBtn.Style(s.Opacity(func() float32 {
@@ -833,7 +849,7 @@ func renderBreadcrumbBar(ctrl *Controller, pane *PaneState, paneTitle string) {
 		}))
 
 		fwdBtn := theme.IconButton(theme.IconChevronRight, paneTitle+" Forward", theme.ButtonGhost, theme.ButtonSmall, func() {
-			ctrl.ActivePaneID.Set(pane.ID)
+			ctrl.focusPane(pane)
 			ctrl.GoForward(pane)
 		})
 		fwdBtn.Style(s.Opacity(func() float32 {
@@ -844,7 +860,7 @@ func renderBreadcrumbBar(ctrl *Controller, pane *PaneState, paneTitle string) {
 		}))
 
 		theme.IconButton(theme.IconArrowUp, paneTitle+" Up", theme.ButtonGhost, theme.ButtonSmall, func() {
-			ctrl.ActivePaneID.Set(pane.ID)
+			ctrl.focusPane(pane)
 			ctrl.NavigateUp(pane)
 		})
 
@@ -867,7 +883,7 @@ func renderBreadcrumbBar(ctrl *Controller, pane *PaneState, paneTitle string) {
 						theme.Icon(theme.IconChevronRight, 9, theme.CInkTertiary)
 					}
 					ui.ButtonBase().Label(crumb.Label).Style(crumbBtnStyle).OnClick(func() {
-						ctrl.ActivePaneID.Set(pane.ID)
+						ctrl.focusPane(pane)
 						ctrl.Navigate(pane, crumb.Path)
 					}).Children(func() {
 						theme.Icon(theme.IconFolder, 12, theme.CFolder)
@@ -1099,7 +1115,7 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 					ui.Text("..").Style(theme.FBody, s.SingleLine(true))
 				})
 				parentRow.OnClick(func() {
-					ctrl.ActivePaneID.Set(pane.ID)
+					ctrl.focusPane(pane)
 					ctrl.NavigateUp(pane)
 				})
 			})
@@ -1182,7 +1198,7 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 							s.Background(s.Transparent),
 							s.Cursor(s.CursorPointer),
 						).OnClick(func() {
-							ctrl.ActivePaneID.Set(pane.ID)
+							ctrl.focusPane(pane)
 							pane.SelectedPath.Set(entry.Path)
 							if entry.IsDir {
 								ctrl.Navigate(pane, entry.Path)
@@ -1234,24 +1250,24 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 						// Quick action icon buttons (Transfer, Edit, Rename, Delete).
 						ui.Row().Style(s.Width(88), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(0)).Children(func() {
 							theme.IconButton(transferIcon, "Transfer "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
-								ctrl.ActivePaneID.Set(pane.ID)
+								ctrl.focusPane(pane)
 								_, _ = ctrl.TransferEntry(pane, other, entry)
 							})
 							if !entry.IsDir {
 								ui.Show(func() bool { return pane.Kind.Get() == PaneRemote }, func() {
 									theme.IconButton(theme.IconFileText, "Edit "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
-										ctrl.ActivePaneID.Set(pane.ID)
+										ctrl.focusPane(pane)
 										ctrl.OpenRemoteEditor(pane, entry.Path)
 									})
 								})
 							}
 							theme.IconButton(theme.IconPencil, "Rename "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
-								ctrl.ActivePaneID.Set(pane.ID)
+								ctrl.focusPane(pane)
 								pane.RenameTarget.Set(entry.Path)
 								pane.RenameName.Set(entry.Name)
 							})
 							delBtn := theme.IconButton(theme.IconTrash, "Delete "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
-								ctrl.ActivePaneID.Set(pane.ID)
+								ctrl.focusPane(pane)
 								pane.ConfirmDelete.Set(entry.Path)
 							})
 							delBtn.Style(s.TextColor(theme.CDanger))

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/sftp"
 	"github.com/delete-cloud/tamigo/internal/ui/app"
 	"github.com/delete-cloud/tamigo/internal/ui/files"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
@@ -224,5 +226,73 @@ func TestSidebarCloseDoesNotTouchSameHostReplacements(t *testing.T) {
 	tt.Frame()
 	if len(ctrl.Tabs.Peek()) != 0 || fc.Right.MachineID.Peek() != id || st.ActiveRoute.Peek() != state.RouteMonitor || !slices.Equal(st.OpenMonitorIDs.Peek(), []uuid.UUID{id}) {
 		t.Fatal("confirmation should close only the original terminal")
+	}
+}
+
+func TestSidebarUsesFocusedFilePane(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "background quick close"
+		if batch {
+			name = "modifier selection"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			st := newTestAppState(t)
+			tc, fc := terminal.Shared(st), files.Shared(st)
+			a, b, c := uuid.New(), uuid.New(), uuid.New()
+			st.Machines.Set([]domain.Machine{{ID: a, Name: "server-A"}, {ID: b, Name: "server-B"}, {ID: c, Name: "server-C"}})
+			tc.Tabs.Set([]*terminal.Tab{sidebarTab(c, "c")})
+			tc.SelectTab("c")
+			for pane, id := range map[*files.PaneState]uuid.UUID{fc.Right: a, fc.Left: b} {
+				pane.Kind.Set(files.PaneRemote)
+				pane.MachineID.Set(id)
+				pane.SessionID.Set(uuid.New())
+			}
+			fc.Right.Entries.Set([]sftp.FileEntry{{Name: "file-A", Path: "/file-A"}})
+			fc.ActivePaneID.Set("left")
+			st.SetActiveSessionMachine(&b)
+			st.Navigate(state.RouteFiles)
+			pages := stubPages()
+			pages.Files = files.Page
+			tt := ui.NewTester(func() { st.SetPostFn(ui.Current().Post); app.Shell(st, pages) }, 1440, 840)
+			defer tt.Close()
+			defer st.SetPostFn(nil)
+			tt.Frame()
+			click := func(label string, mods ui.Modifiers) {
+				t.Helper()
+				tt.HoldModifiers(mods)
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tt.HoldModifiers(0)
+				tt.Frame()
+			}
+			click("file-A", 0)
+			if mid := st.ActiveSessionMachineID.Peek(); fc.ActivePane() != fc.Right || mid == nil || *mid != a {
+				t.Fatal("file click did not focus A")
+			}
+			if batch {
+				click("server-C", ui.Cmd)
+				if err := tt.RightClick("server-C"); err != nil {
+					t.Fatal(err)
+				}
+				if err := tt.ChooseMenuItem("Close 2 Sessions"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Frame()
+				click("Close", 0)
+				if len(tc.Tabs.Peek()) != 0 || fc.Right.MachineID.Peek() != uuid.Nil || fc.Left.MachineID.Peek() != b {
+					t.Fatal("batch must close A and C, preserving B")
+				}
+				if st.ActiveRoute.Peek() != state.RouteFiles || fc.ActivePane() != fc.Left {
+					t.Fatal("remaining file pane did not receive focus")
+				}
+			} else {
+				click("Close server-B", 0)
+				if st.ActiveRoute.Peek() != state.RouteFiles || fc.Right.MachineID.Peek() != a || fc.Left.MachineID.Peek() != uuid.Nil {
+					t.Fatal("background close must keep A in foreground")
+				}
+			}
+		})
 	}
 }

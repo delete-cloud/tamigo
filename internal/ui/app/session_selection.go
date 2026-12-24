@@ -71,6 +71,13 @@ func newSidebarSessions(app *state.AppState, term *terminal.Controller, fc *file
 							return o.rowKey()
 						}
 					}
+				} else if route == state.RouteFiles {
+					// Either remote pane can be focused independently of the last launch.
+					for _, target := range o.panes {
+						if target.pane.ID == fc.ActivePaneID.Get() {
+							return o.rowKey()
+						}
+					}
 				} else if mid := app.ActiveSessionMachineID.Get(); mid != nil && *mid == o.machineID {
 					return o.rowKey()
 				}
@@ -92,6 +99,11 @@ func newSidebarSessions(app *state.AppState, term *terminal.Controller, fc *file
 		}
 		if len(next) != len(current) {
 			c.multi.Set(next)
+		}
+	})
+	ui.Watch(fc.ActivePaneID.Get, func(_, _ string) {
+		if app.ActiveRoute.Peek() == state.RouteFiles {
+			c.clear()
 		}
 	})
 	ui.Watch(app.Locked.Get, func(locked, _ bool) {
@@ -229,7 +241,8 @@ func (c *sidebarSessions) request(p *sessionClose) {
 
 func (c *sidebarSessions) apply(p *sessionClose) {
 	app := c.app
-	route, mid := app.ActiveRoute.Peek(), app.ActiveSessionMachineID.Peek()
+	route := app.ActiveRoute.Peek()
+	focused := c.files.ActivePane()
 	closedActive := false
 	for _, target := range p.panes {
 		pane := target.pane
@@ -237,7 +250,7 @@ func (c *sidebarSessions) apply(p *sessionClose) {
 			continue
 		}
 		c.files.DisconnectPane(pane)
-		if route == state.RouteFiles && mid != nil && *mid == target.machine {
+		if route == state.RouteFiles && pane == focused {
 			closedActive = true
 		}
 	}
@@ -247,6 +260,16 @@ func (c *sidebarSessions) apply(p *sessionClose) {
 	for _, tab := range p.tabs {
 		if c.term.FindTab(tab.ID) == tab {
 			c.term.CloseTab(tab.ID)
+		}
+	}
+	if closedActive {
+		for _, other := range []*files.PaneState{c.files.Left, c.files.Right} {
+			if id := other.MachineID.Peek(); other.Kind.Peek() == files.PaneRemote && id != uuid.Nil {
+				c.files.ShowPane(other)
+				app.SetActiveSessionMachine(&id)
+				closedActive = false
+				break
+			}
 		}
 	}
 	if closedActive || (route == state.RouteTerminal && len(c.term.Tabs.Peek()) == 0) {
