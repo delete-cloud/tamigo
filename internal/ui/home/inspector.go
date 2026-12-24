@@ -1258,6 +1258,24 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 							})
 						})
 
+						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+							launch := func(cmd string, err error) {
+								if err != nil {
+									app.ShowToast(app.TLoc(loc, i18n.KeyInspectorInvalidContainer), theme.ToneDanger)
+									return
+								}
+								app.OpenTerminalWithSnippet(machineID, cmd)
+							}
+							if ct.Running() {
+								theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorShell), theme.ButtonSecondary, func() {
+									launch(monitor.BuildContainerShellCommand(is.containerRuntime.Peek(), ct.ID))
+								})
+							}
+							theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorFollowLogs), theme.ButtonSecondary, func() {
+								launch(monitor.BuildContainerLogsCommand(is.containerRuntime.Peek(), ct.ID, 200, true))
+							})
+						})
+
 						if ct.Image != "" || ct.Status != "" {
 							ui.Text(strings.TrimSpace(strings.Join(nonEmpty(ct.Image, ct.Status), " · "))).Style(theme.FHelp, s.SingleLine(true))
 						}
