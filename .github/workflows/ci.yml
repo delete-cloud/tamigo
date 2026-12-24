@@ -190,7 +190,9 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@v3
         with:
-          packages: platform-tools platforms;android-36 ndk;27.1.12297006 cmake;3.22.1
+          packages: platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.1.12297006 cmake;3.22.1
+      - name: Test Android signing checks with disposable keys
+        run: bash scripts/android_signing/test.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android

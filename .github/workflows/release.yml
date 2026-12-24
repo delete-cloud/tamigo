@@ -48,6 +48,17 @@ jobs:
             echo "version=${VERSION}"
             echo "sha=${SHA}"
           } >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Require the Android release key before starting builds
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: java scripts/android_signing/SigningKey.java
 
   verify:
     name: Pre-Release Tests & Vet
@@ -220,7 +231,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+      - name: Keep signing checks from the workflow revision when releasing older tags
+        run: cp -R scripts/android_signing "$RUNNER_TEMP/android_signing"
+      - uses: actions/checkout@v4
+        if: inputs.tag && needs.prepare.outputs.sha != github.sha
+        with:
           ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -231,7 +249,7 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@v3
         with:
-          packages: platform-tools platforms;android-36 ndk;27.1.12297006 cmake;3.22.1
+          packages: platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.1.12297006 cmake;3.22.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
@@ -252,37 +270,25 @@ jobs:
             ~/.gradle/caches/modules-2/metadata-*
           key: gradle-android-${{ hashFiles('go.mod', 'mygo.json', 'internal/opendalnative/mobilebridge/kotlin/**') }}
           restore-keys: gradle-android-
-      - name: Configure persistent Android release signing (when secrets are provided)
+      - name: Configure verified Android release signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
-              echo "ERROR: ANDROID_KEYSTORE_BASE64 requires ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS" >&2
-              exit 1
-            fi
-            KS_PATH="$RUNNER_TEMP/tamigo-release.jks"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
-            chmod 600 "$KS_PATH"
-            python3 - "$KS_PATH" "$ANDROID_KEY_ALIAS" <<'PY'
-          import json, sys
-          ks_path, alias = sys.argv[1], sys.argv[2]
-          with open("mygo.json", "r", encoding="utf-8") as f:
-              cfg = json.load(f)
-          cfg.setdefault("android", {})
-          cfg["android"]["keystore"] = ks_path
-          cfg["android"]["keyAlias"] = alias
-          with open("mygo.json", "w", encoding="utf-8") as f:
-              json.dump(cfg, f, indent=2, ensure_ascii=False)
-              f.write("\n")
+          umask 077
+          java "$RUNNER_TEMP/android_signing/SigningKey.java" "$RUNNER_TEMP/tamigo-release.p12"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path("mygo.json")
+          cfg = json.loads(path.read_text())
+          android = cfg.setdefault("android", {})
+          android["keystore"] = str(Path(os.environ["RUNNER_TEMP"]) / "tamigo-release.p12")
+          android["keyAlias"] = os.environ["ANDROID_KEY_ALIAS"]
+          path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
           PY
-            echo "Configured persistent Android release keystore for alias '$ANDROID_KEY_ALIAS'."
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; Android APK/AAB will be signed with an ephemeral debug keystore (in-place upgrades and Play Store uploads require persistent signing secrets)."
-          fi
       - name: Build 16 KB aligned libtamio_opendal.so (arm64-v8a)
         env:
           ANDROID_ABIS: arm64-v8a
@@ -394,11 +400,23 @@ jobs:
               exit 1
             fi
           done
+      - name: Remove temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/tamigo-release.p12"
+      - name: Verify staged APK and AAB against the pinned certificate
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          bash "$RUNNER_TEMP/android_signing/verify.sh" \
+            "release-stage/tamigo-$VERSION-android-arm64.apk" \
+            "release-stage/tamigo-$VERSION-android.aab"
       - name: Upload staged Android assets
         uses: actions/upload-artifact@v4
         with:
           name: release-android
-          path: release-stage/*
+          path: |
+            release-stage/tamigo-${{ needs.prepare.outputs.version }}-android-arm64.apk
+            release-stage/tamigo-${{ needs.prepare.outputs.version }}-android.aab
           compression-level: 0
           if-no-files-found: error
 
