@@ -863,7 +863,7 @@ func (c *identitiesController) desktopSplit(loc i18n.Locale, groupedMemo *ui.Mem
 func (c *identitiesController) listRow(loc i18n.Locale, red domain.RedactedIdentity, selectedMemo *ui.Memo[uuid.UUID]) {
 	item := red
 	icon := identityIcon(item)
-	subtitle := identityAuthSummary(c.app, loc, item)
+	title, subtitle := c.app.IdentityLabels(loc, item)
 
 	ui.Row().Style(
 		s.Width(s.Fill),
@@ -901,8 +901,10 @@ func (c *identitiesController) listRow(loc i18n.Locale, red domain.RedactedIdent
 	}).Children(func() {
 		theme.SymbolTile(icon, 28, item.AuthKind == domain.IdentityAuthKey)
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-			ui.Text(item.DisplayName).Style(theme.FBodyStrong, s.SingleLine(true))
-			ui.Text(subtitle).Style(theme.FHelp, s.SingleLine(true))
+			ui.Text(title).Style(theme.FBodyStrong, s.SingleLine(true))
+			if subtitle != "" {
+				ui.Text(subtitle).Style(theme.FHelp, s.SingleLine(true))
+			}
 		})
 		ui.Text(func() string {
 			n := len(c.machinesUsingIdentity(item.ID))
@@ -1121,9 +1123,10 @@ func (c *identitiesController) compactList(loc i18n.Locale, filteredMemo *ui.Mem
 					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
 						theme.SymbolTile(identityIcon(red), 28, red.AuthKind == domain.IdentityAuthKey)
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-							ui.Text(red.DisplayName).Style(theme.FBodyStrong, s.SingleLine(true))
-							if red.Username != "" {
-								ui.Text("user: "+red.Username).Style(theme.FHelp)
+							title, subtitle := c.app.IdentityLabels(loc, red)
+							ui.Text(title).Style(theme.FBodyStrong, s.SingleLine(true))
+							if subtitle != "" {
+								ui.Text(subtitle).Style(theme.FHelp)
 							}
 						})
 					})
@@ -1143,9 +1146,15 @@ func (c *identitiesController) compactList(loc i18n.Locale, filteredMemo *ui.Mem
 						})
 					})
 				})
-				c.writeOnlyBadgesRow(loc, red)
-				if red.Comment != "" {
-					ui.Text(red.Comment).Style(theme.FHelp)
+				if red.Username != "" && red.Username != red.DisplayName || red.Group != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S1), s.Wrap(true)).Children(func() {
+						if red.Username != "" && red.Username != red.DisplayName {
+							theme.Tag(red.Username, theme.IconUser, theme.TagNeutral)
+						}
+						if red.Group != "" {
+							theme.Tag(red.Group, "", theme.TagAccent)
+						}
+					})
 				}
 			})
 		})
@@ -1558,24 +1567,5 @@ func identityIcon(red domain.RedactedIdentity) theme.IconName {
 		return theme.IconLock
 	default:
 		return theme.IconKeyRound
-	}
-}
-
-func identityAuthSummary(app *state.AppState, loc i18n.Locale, red domain.RedactedIdentity) string {
-	switch red.AuthKind {
-	case domain.IdentityAuthAgent:
-		if red.AgentName != "" {
-			return red.AgentName
-		}
-		return app.TLoc(loc, i18n.KeyIdentitiesAuthAgent)
-	case domain.IdentityAuthKey:
-		if red.KeyAlgorithm != "" {
-			return app.TLoc(loc, i18n.KeyIdentitiesAuthKey) + " · " + strings.ToUpper(red.KeyAlgorithm)
-		}
-		return app.TLoc(loc, i18n.KeyIdentitiesAuthKey)
-	case domain.IdentityAuthPassword:
-		return app.TLoc(loc, i18n.KeyIdentitiesAuthPassword)
-	default:
-		return app.TLoc(loc, i18n.KeyIdentitiesNoCredentials)
 	}
 }

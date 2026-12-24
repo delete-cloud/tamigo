@@ -266,6 +266,13 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("Click(Delete): %v", err)
 	}
 	tt.Frame()
+	if len(app.Machines.Peek()) != 1 {
+		t.Fatal("deleted before confirmation")
+	}
+	if err := tt.Click("Confirm Delete"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if len(app.Machines.Peek()) != 0 {
 		t.Fatalf("machine should be deleted, got %d", len(app.Machines.Peek()))
 	}
@@ -614,5 +621,37 @@ func TestSSHImportExpandsIncludeIteratesCandidateKeysRejectsGarbageAndNotesEncry
 	toast := app.Toast.Peek()
 	if toast == nil || !strings.Contains(toast.Text, "id_encrypted") {
 		t.Fatalf("expected post-import toast mentioning passphrase-encrypted key id_encrypted, got %+v", toast)
+	}
+}
+
+func TestIdentityPickerSummary(t *testing.T) {
+	app := newTestApp(t)
+	agent := domain.Identity{ID: uuid.New(), Username: "prod", PublicKey: "ssh-ed25519 public", Comment: "ops"}
+	socket := domain.OnePasswordAgentSocket
+	agent.SetAgentSocket(&socket)
+	private := domain.Identity{ID: uuid.New(), Username: "hidden", Password: "private"}
+	private.SetPrivate(true)
+	for _, id := range []domain.Identity{agent, private} {
+		if err := app.SaveIdentity(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := newEditorController(app)
+	opts := e.sharedIdentityOptions()
+	if len(opts) != 2 || opts[1].Label != "prod · 1Password · ed25519 · ops" || opts[1].Value != agent.ID.String() {
+		t.Fatalf("options: %v", opts)
+	}
+}
+
+func TestIdentityPickerAvoidsDuplicateMethod(t *testing.T) {
+	app := newTestApp(t)
+	id := domain.Identity{ID: uuid.New(), Username: "ops", Password: "fixture", Comment: "deploy"}
+	id.SetName("Password")
+	if err := app.SaveIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	opts := newEditorController(app).sharedIdentityOptions()
+	if label := opts[1].Label; label != "Password · deploy" {
+		t.Fatalf("label = %q", label)
 	}
 }

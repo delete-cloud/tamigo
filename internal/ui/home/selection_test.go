@@ -1,0 +1,159 @@
+package home_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/ui/home"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
+)
+
+func TestHomeDesktopCardSelection(t *testing.T) {
+	app := newTestAppState(t)
+	for _, m := range []domain.Machine{
+		{ID: uuid.New(), Name: "alpha", RemotePort: "22", RemoteAddress: "10.0.0.1", Group: "East"},
+		{ID: uuid.New(), Name: "beta", RemotePort: "22", RemoteAddress: "10.0.0.2", Group: "East"},
+		{ID: uuid.New(), Name: "gamma", RemotePort: "22", RemoteAddress: "10.0.0.3", Group: "West"},
+	} {
+		if err := app.SaveMachine(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { home.Page(app) })
+	}, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+	click := func(label string, mods ui.Modifiers) {
+		t.Helper()
+		tt.HoldModifiers(mods)
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.HoldModifiers(0)
+		tt.Frame()
+	}
+	expect := func(label string) {
+		t.Helper()
+		if !slices.Contains(tt.Texts(), label) {
+			t.Fatalf("missing %q in %v", label, tt.Texts())
+		}
+	}
+	click("ALPHA", 0)
+	if app.SelectedMachineID.Peek() == nil {
+		t.Fatal("single click did not open inspector")
+	}
+	click("GAMMA", ui.Shift)
+	expect("3 selected")
+	if app.SelectedMachineID.Peek() != nil {
+		t.Fatal("multi selection kept inspector")
+	}
+	click("BETA", ui.Cmd)
+	expect("2 selected")
+	if len(app.ConsumeTerminalRequests()) != 0 {
+		t.Fatal("modified click triggered double-click")
+	}
+	tt.SetSystemMenus(true)
+	if err := tt.RightClick("GAMMA"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(tt.Menu(), "Copy Addresses") || slices.Contains(tt.Menu(), "Edit Server") {
+		t.Fatalf("wrong actions for selected card: %v", tt.Menu())
+	}
+	tt.CloseMenu()
+	click("Copy Addresses", 0)
+	if got := tt.Clipboard(); got != "10.0.0.1\n10.0.0.3" {
+		t.Fatalf("copied %q", got)
+	}
+	if err := tt.RightClick("BETA"); err != nil {
+		t.Fatal(err)
+	}
+	tt.CloseMenu()
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "2 selected") || app.SelectedMachineID.Peek() == nil {
+		t.Fatal("right-clicking another server should switch to that server")
+	}
+	click("GAMMA", ui.Cmd)
+	click("Delete", 0)
+	expect("Cancel")
+	click("Cancel", 0)
+	expect("2 selected")
+	click("Delete", 0)
+	click("East", 0)
+	if slices.Contains(tt.Texts(), "Cancel") || len(app.Machines.Peek()) != 3 || app.SelectedMachineID.Peek() == nil {
+		t.Fatalf("filtering failed to narrow selection and cancel deletion: %v", tt.Texts())
+	}
+	click("ALPHA", ui.Cmd)
+	expect("2 selected")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "2 selected") {
+		t.Fatal("escape did not clear selection")
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Frame()
+	expect("2 selected")
+	click("Open Terminals", 0)
+	requests := app.ConsumeTerminalRequests()
+	all := app.Machines.Peek()
+	if len(requests) != 2 || requests[0].MachineID != all[0].ID || requests[1].MachineID != all[1].ID {
+		t.Fatalf("wrong terminal requests: %+v", requests)
+	}
+	click("BETA", ui.Cmd)
+	click("ALPHA", ui.Cmd)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	expect("Cancel")
+	tt.Resize(390, 844)
+	tt.Frame()
+	tt.Resize(1280, 800)
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "Cancel") || slices.Contains(tt.Texts(), "2 selected") {
+		t.Fatal("desktop selection or delete confirmation survived switching to compact mode")
+	}
+	click("BETA", ui.Cmd)
+	click("ALPHA", ui.Cmd)
+	click("Delete", 0)
+	expect("Cancel")
+	click("Delete", 0)
+	if machines := app.Machines.Peek(); len(machines) != 1 || machines[0].Group != "West" {
+		t.Fatalf("expected only hidden West server to remain")
+	}
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestHomeCompactGroupMenu(t *testing.T) {
+	app := newTestAppState(t)
+	for _, m := range []domain.Machine{
+		{ID: uuid.New(), Name: "alpha", RemotePort: "22", RemoteAddress: "10.0.0.1", Group: "East"},
+		{ID: uuid.New(), Name: "beta", RemotePort: "22", RemoteAddress: "10.0.0.2", Group: "West"},
+	} {
+		if err := app.SaveMachine(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { home.Page(app) })
+	}, 390, 844)
+	defer tt.Close()
+	tt.SetSystemMenus(true)
+	tt.Frame()
+	if err := tt.Click("All"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tt.Menu(); !slices.Equal(got, []string{"All", "East", "West"}) {
+		t.Fatalf("unexpected menu %v", got)
+	}
+	if err := tt.ChooseMenuItem("West"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if texts := tt.Texts(); !slices.Contains(texts, "BETA") || slices.Contains(texts, "ALPHA") {
+		t.Fatalf("wrong compact filter %v", texts)
+	}
+	assertNoReactiveBugs(t, tt)
+}

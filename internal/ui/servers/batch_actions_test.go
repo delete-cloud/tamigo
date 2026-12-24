@@ -193,3 +193,106 @@ func TestServersMultiSelectDuplicateAndForgetHostKey(t *testing.T) {
 	}
 	assertHealthy(t, tt)
 }
+
+func TestServerSelectionModifiersAndConfirmation(t *testing.T) {
+	app := newTestApp(t)
+	for _, name := range []string{"gamma", "alpha", "beta"} {
+		group := "East"
+		if name == "gamma" {
+			group = "West"
+		}
+		if err := app.SaveMachine(domain.Machine{ID: uuid.New(), Name: name, RemoteAddress: name + ".test", RemotePort: "22", Group: group}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt := ui.NewTester(mountServersWithHost(app), 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+	click := func(label string, mods ui.Modifiers) {
+		t.Helper()
+		tt.HoldModifiers(mods)
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.HoldModifiers(0)
+		tt.Frame()
+	}
+	key := func(mods ui.Modifiers, k ui.Key) { tt.Key(mods, k); tt.Frame() }
+	expect := func(label string, visible bool) {
+		t.Helper()
+		if tt.HasText(label) != visible {
+			t.Fatalf("want %q visible=%v, texts=%v", label, visible, tt.Texts())
+		}
+	}
+	click("alpha", 0)
+	click("gamma", ui.Shift)
+	expect("3 selected", true)
+	click("beta", ui.Cmd)
+	expect("2 selected", true)
+	key(0, ui.KeyDelete)
+	expect("Confirm Delete", true)
+	key(0, ui.KeyEscape)
+	expect("Confirm Delete", false)
+	click("Copy Addresses", 0)
+	if addr := tt.Clipboard(); addr != "alpha.test\ngamma.test" {
+		t.Fatalf("copied %q", addr)
+	}
+	click("Delete Selected", 0)
+	click("Select beta", 0)
+	expect("Confirm Delete", false)
+	expect("3 selected", true)
+	click("Delete Selected", 0)
+	click("East", 0)
+	expect("Confirm Delete", false)
+	expect("2 selected", true)
+	click("alpha", 0)
+	expect("2 selected", false)
+	key(ui.Cmd, ui.KeyA)
+	expect("2 selected", true)
+	key(ui.Cmd, ui.KeyA)
+	expect("2 selected", true)
+	key(0, ui.KeyEscape)
+	expect("2 selected", false)
+	click("All", 0)
+	click("alpha", 0)
+	click("beta", ui.Shift)
+	key(0, ui.KeyBackspace)
+	expect("Confirm Delete", true)
+	tt.SetSystemMenus(true)
+	if err := tt.RightClick("gamma"); err != nil {
+		t.Fatal(err)
+	}
+	tt.CloseMenu()
+	tt.Frame()
+	expect("Confirm Delete", false)
+	expect("2 selected", false)
+	if len(app.Machines.Peek()) != 3 {
+		t.Fatal("changed selection deleted servers")
+	}
+	assertHealthy(t, tt)
+}
+
+func TestCompactServerDeleteConfirmation(t *testing.T) {
+	app := newTestApp(t)
+	m := domain.Machine{ID: uuid.New(), Name: "compact", RemoteAddress: "example.test", RemotePort: "22"}
+	if err := app.SaveMachine(m); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(mountServersWithHost(app), 390, 844)
+	defer tt.Close()
+	tt.Frame()
+	for _, name := range []string{"Delete", "Cancel", "Delete", "Confirm Delete"} {
+		if len(app.Machines.Peek()) != 1 {
+			t.Fatalf("deleted before %s", name)
+		}
+		if err := tt.Click(name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+	}
+	if len(app.Machines.Peek()) != 0 {
+		t.Fatal("confirmation did not delete")
+	}
+	assertHealthy(t, tt)
+}

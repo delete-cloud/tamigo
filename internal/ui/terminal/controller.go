@@ -722,15 +722,16 @@ func (c *Controller) CloseTab(tabID string) {
 	c.Tabs.Set(next)
 
 	if c.ActiveTabID.Peek() == tabID {
-		if len(next) == 0 {
-			c.ActiveTabID.Set("")
-			if c.app != nil {
-				c.app.SetActiveSessionMachine(nil)
-			}
-		} else if idx < len(next) {
-			c.SelectTab(next[idx].ID)
+		nextID := ""
+		if len(next) > 0 {
+			nextID = next[min(idx, len(next)-1)].ID
+		}
+		// A sidebar close can target a background terminal. Publishing its
+		// successor as the active machine would remount the foreground tool.
+		if c.app != nil && c.app.ActiveRoute.Peek() != state.RouteTerminal {
+			c.ActiveTabID.Set(nextID)
 		} else {
-			c.SelectTab(next[len(next)-1].ID)
+			c.SelectTab(nextID)
 		}
 	}
 }

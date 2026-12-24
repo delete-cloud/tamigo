@@ -78,6 +78,7 @@ type PaneState struct {
 
 	Kind          *ui.Signal[PaneKind]
 	MachineID     *ui.Signal[uuid.UUID]
+	SessionID     *ui.Signal[uuid.UUID] // changes on remote connect, not directory navigation
 	CurrentPath   *ui.Signal[string]
 	Entries       *ui.Signal[[]sftp.FileEntry]
 	SelectedPath  *ui.Signal[string]
@@ -108,6 +109,7 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 		AllowLocal:    allowLocal,
 		Kind:          ui.NewSignal(initialKind),
 		MachineID:     ui.NewSignal(uuid.Nil),
+		SessionID:     ui.NewSignal(uuid.Nil),
 		CurrentPath:   ui.NewSignal(initialLocalDir),
 		Entries:       ui.NewSignalFunc([]sftp.FileEntry{}, nil),
 		SelectedPath:  ui.NewSignal(""),
@@ -275,7 +277,6 @@ type Controller struct {
 	Collision    *ui.Signal[sftp.CollisionPolicy]
 	QueueOpen    *ui.Signal[bool]
 	QueueJobs    *ui.Signal[[]sftp.TransferProgress]
-	CompactPane  *ui.Signal[string]
 	ActivePaneID *ui.Signal[string]
 	SplitRatio   *ui.Signal[float32]
 
@@ -326,8 +327,7 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 		Collision:       ui.NewSignal(sftp.CollisionAsk),
 		QueueOpen:       ui.NewSignal(false),
 		QueueJobs:       ui.NewSignalFunc(initialJobs, nil),
-		CompactPane:     ui.NewSignal("left"),
-		ActivePaneID:    ui.NewSignal("right"),
+		ActivePaneID:    ui.NewSignal(""),
 		SplitRatio:      ui.NewSignal[float32](50),
 		PendingConflict: ui.NewSignal[*TransferConflict](nil),
 	}
@@ -468,6 +468,28 @@ func transferConflictUsesMachine(c *TransferConflict, id uuid.UUID) bool {
 	return false
 }
 
+// Entry and toolbar clicks can move focus without opening a connection.
+func (c *Controller) focusPane(pane *PaneState) {
+	c.ShowPane(pane)
+	c.syncFocusedMachine()
+}
+
+func (c *Controller) syncFocusedMachine() {
+	pane := c.ActivePane()
+	if c.app == nil || c.app.ActiveRoute.Peek() != state.RouteFiles || pane.Kind.Peek() != PaneRemote {
+		return
+	}
+	id := pane.MachineID.Peek()
+	if active := c.app.ActiveSessionMachineID.Peek(); id != uuid.Nil && (active == nil || *active != id) {
+		c.app.SetActiveSessionMachine(&id)
+	}
+}
+
+// ShowPane selects an already open pane in both split and compact layouts.
+func (c *Controller) ShowPane(pane *PaneState) {
+	c.ActivePaneID.Set(pane.ID)
+}
+
 // ActivePane returns whichever pane was most recently interacted with (default Right).
 func (c *Controller) ActivePane() *PaneState {
 	if c.ActivePaneID.Peek() == "left" {
@@ -522,6 +544,7 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 		}
 	}
 	pane.Kind.Set(PaneRemote)
+	pane.SessionID.Set(uuid.New())
 	pane.MachineID.Set(machineID)
 	pane.SelectedPath.Set("")
 	pane.Filter.Set("")

@@ -223,14 +223,15 @@ func (e *editorController) loadRequest(req *state.EditorRequest) {
 		e.cred.Set(credNone)
 	} else if aid, hasID, err := m.AssociatedIdentityID(); err == nil && hasID {
 		if red, found := e.app.IdentityByID(aid); found {
+			// Keep the matching preset ready if the user switches to Agent.
+			if red.AgentSocket != nil && *red.AgentSocket == domain.OnePasswordAgentSocket {
+				e.agent.Set(agent1Password)
+			}
+			// Keep shared identities (including agents) in the UUID-backed
+			// picker. A socket preset cannot identify a particular saved agent.
 			switch {
-			case red.UsesAgent:
+			case red.IsPrivate && red.UsesAgent:
 				e.cred.Set(credAgent)
-				if red.AgentName == "1Password" {
-					e.agent.Set(agent1Password)
-				} else {
-					e.agent.Set(agentSystem)
-				}
 			case red.IsPrivate && red.HasPassword:
 				e.cred.Set(credPassword)
 				e.hasStoredPassword.Set(true)
@@ -424,16 +425,22 @@ func (e *editorController) upsertPrivatePasswordIdentity(password string) (uuid.
 }
 
 func (e *editorController) ensureAgentIdentity(socket string) (uuid.UUID, error) {
+	// Several identities can share a socket. Keep the selected one when
+	// switching to its matching preset, otherwise reuse the first match.
+	var first uuid.UUID
 	for _, existing := range e.app.Identities.Peek() {
-		if existing.UsesAgent {
-			existingSock := ""
-			if existing.AgentSocket != nil {
-				existingSock = *existing.AgentSocket
-			}
-			if existingSock == socket {
-				return existing.ID, nil
-			}
+		if existing.AgentSocket == nil || *existing.AgentSocket != socket {
+			continue
 		}
+		if existing.ID.String() == e.identityID.Peek() {
+			return existing.ID, nil
+		}
+		if first == uuid.Nil {
+			first = existing.ID
+		}
+	}
+	if first != uuid.Nil {
+		return first, nil
 	}
 	ident := domain.Identity{
 		ID:       uuid.New(),
@@ -885,17 +892,15 @@ func (e *editorController) dialogBody() {
 
 func (e *editorController) identitiesDigest() string {
 	var b strings.Builder
+	b.WriteString(string(e.app.Locale.Get()))
 	for _, id := range e.app.Identities.Get() {
 		if id.IsPrivate {
 			continue
 		}
 		b.WriteString(id.ID.String())
 		b.WriteByte(':')
-		b.WriteString(id.DisplayName)
-		b.WriteByte(':')
-		b.WriteString(id.KeyAlgorithm)
-		b.WriteByte(':')
-		b.WriteString(string(id.AuthKind))
+		title, subtitle := e.app.IdentityLabels(e.app.Locale.Peek(), id)
+		fmt.Fprintf(&b, "%q:%q", title, subtitle)
 		b.WriteByte(';')
 	}
 	return b.String()
@@ -915,14 +920,16 @@ func (e *editorController) snippetsDigest() string {
 func (e *editorController) sharedIdentityOptions() []theme.Option[string] {
 	all := e.app.Identities.Peek()
 	opts := make([]theme.Option[string], 0, len(all)+1)
-	opts = append(opts, theme.Option[string]{Value: "", Label: "Select an identity…"})
+	opts = append(opts, theme.Option[string]{Value: "", Label: e.app.TPeek(i18n.KeyServersSelectIdentity)})
+	counts := map[string]int{opts[0].Label: 1}
+	shortIDs := make(map[string]int)
 	for _, id := range all {
 		if id.IsPrivate {
 			continue
 		}
-		label := id.DisplayName
-		if id.KeyAlgorithm != "" {
-			label = fmt.Sprintf("%s · %s", label, strings.ToUpper(id.KeyAlgorithm))
+		label, subtitle := e.app.IdentityLabels(e.app.Locale.Peek(), id)
+		if subtitle != "" {
+			label += " · " + subtitle
 		}
 		icon := theme.IconKeyRound
 		if id.UsesAgent {
@@ -930,7 +937,28 @@ func (e *editorController) sharedIdentityOptions() []theme.Option[string] {
 		} else if id.AuthKind == domain.IdentityAuthPassword {
 			icon = theme.IconLock
 		}
-		opts = append(opts, theme.Option[string]{Value: id.ID.String(), Label: label, Icon: icon})
+		counts[label]++
+		value := id.ID.String()
+		shortIDs[value[:8]]++
+		opts = append(opts, theme.Option[string]{Value: value, Label: label, Icon: icon})
+	}
+
+	// Put the distinguishing part first so narrow menus don't truncate it.
+	// Use the UUID, not the list position, so reordering keeps labels stable.
+	for i := 1; i < len(opts); i++ {
+		o := &opts[i]
+		if counts[o.Label] < 2 {
+			continue
+		}
+		tag := o.Value[:8]
+		if shortIDs[tag] > 1 {
+			tag = o.Value
+		}
+		candidate := "[" + tag + "] " + o.Label
+		for counts[candidate] != 0 {
+			candidate = "#" + candidate
+		}
+		o.Label = candidate
 	}
 	return opts
 }

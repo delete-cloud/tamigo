@@ -22,12 +22,35 @@ func (s *AppState) StartLiveMonitor() {
 	s.monitorMu.Unlock()
 }
 
+// SetLiveMonitorPaused gates new polls without canceling in-flight requests or
+// discarding readings. A transition wakes the existing loop, if any. Remember
+// the state even while disabled so a preferences change can't bypass it.
+func (s *AppState) SetLiveMonitorPaused(paused bool) {
+	s.monitorMu.Lock()
+	defer s.monitorMu.Unlock()
+	if s.monitorPaused == paused {
+		return
+	}
+	s.monitorPaused = paused
+	if s.monitorChanged != nil {
+		close(s.monitorChanged)
+		s.monitorChanged = make(chan struct{})
+	}
+}
+
+func (s *AppState) liveMonitorPauseState() (bool, <-chan struct{}) {
+	s.monitorMu.Lock()
+	defer s.monitorMu.Unlock()
+	return s.monitorPaused, s.monitorChanged
+}
+
 // StopLiveMonitor stops any active background live monitor loop and waits for exit.
 func (s *AppState) StopLiveMonitor() {
 	s.monitorMu.Lock()
 	s.monitorStarted = false
 	cancel := s.monitorCancel
 	s.monitorCancel = nil
+	s.monitorChanged = nil
 	s.monitorMu.Unlock()
 
 	if cancel != nil {
@@ -52,6 +75,7 @@ func (s *AppState) restartLiveMonitorLocked() {
 	if s.monitorCancel != nil {
 		s.monitorCancel()
 		s.monitorCancel = nil
+		s.monitorChanged = nil
 	}
 	prefs := s.vault.Preferences()
 	if !prefs.LiveMonitorEnabled {
@@ -64,30 +88,43 @@ func (s *AppState) restartLiveMonitorLocked() {
 	interval := time.Duration(intervalSec) * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	s.monitorCancel = cancel
+	s.monitorChanged = make(chan struct{})
 	s.monitorWG.Add(1)
 	go s.runLiveMonitorLoop(ctx, interval)
 }
 
 func (s *AppState) runLiveMonitorLoop(ctx context.Context, interval time.Duration) {
 	defer s.monitorWG.Done()
-	// Run an initial sweep shortly after startup so Home metrics populate without
-	// waiting a full interval, while still honoring cancellation immediately.
-	s.pollAllMachinesOnce(ctx)
-
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for {
+	initial := true
+	for ctx.Err() == nil {
+		paused, changed := s.liveMonitorPauseState()
+		if paused {
+			ticker.Stop()
+		} else {
+			// Sweep immediately on startup and on return to foreground.
+			s.pollAllMachinesOnce(ctx)
+			if initial {
+				// Keep a full interval after the initial sweep, even when
+				// it took longer than one tick.
+				ticker.Reset(interval)
+				initial = false
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-changed:
+			initial = true
 		case <-ticker.C:
-			s.pollAllMachinesOnce(ctx)
 		}
 	}
 }
 
 func (s *AppState) pollAllMachinesOnce(ctx context.Context) {
-	if ctx.Err() != nil {
+	paused, changed := s.liveMonitorPauseState()
+	if paused || ctx.Err() != nil {
 		return
 	}
 	machines := s.vault.Machines()
@@ -118,6 +155,15 @@ func (s *AppState) pollAllMachinesOnce(ctx context.Context) {
 			}
 			defer func() { <-sem }()
 
+			// Drop queued work from the old sweep even if the app has
+			// already resumed. Its next sweep will refresh all machines.
+			select {
+			case <-changed:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
 			pollCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			_, _ = s.RefreshMetricsBackground(pollCtx, machineID, domain.MonitorScopeSummary)
