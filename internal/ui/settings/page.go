@@ -147,15 +147,16 @@ func Page(app *state.AppState) ui.Element {
 	activeTab := ui.NewSignal(tabBackup)
 	searchQuery := ui.NewSignal("")
 	mobileDetailOpen := ui.NewSignal(false)
+	openedDirectly := ui.NewSignal(false) // by the shell rather than from the list
 	backupVM := newBackupSectionState(app)
 	mcpRefreshTick := ui.NewSignal(0)
 
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(ui.Current().Size().Get().Width)
-	})
+	isCompact := ui.NewMemo(theme.Compact)
 
 	selectCategory := func(id string) {
 		activeTab.Set(id)
+		openedDirectly.Set(false)
+		backupVM.mobilePage.Set(backupPageOverview)
 		if id == tabMCP {
 			mcpRefreshTick.Set(mcpRefreshTick.Peek() + 1)
 		}
@@ -169,6 +170,7 @@ func Page(app *state.AppState) ui.Element {
 			switch req {
 			case tabBackup, tabAppearance, tabSSH, tabMCP, tabAbout:
 				selectCategory(req)
+				openedDirectly.Set(true)
 				app.SettingsTabRequest.Set("")
 			}
 		}
@@ -225,7 +227,7 @@ func Page(app *state.AppState) ui.Element {
 	return ui.Box().Style(settingsRootStyle).Children(func() {
 		ui.DynamicOn(isCompact.Get, func(compact bool) {
 			if compact {
-				renderCompactSettings(app, activeTab, mobileDetailOpen, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
+				renderCompactSettings(app, activeTab, mobileDetailOpen, openedDirectly, backupVM, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
 				return
 			}
 			renderDesktopSettings(app, activeTab, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
@@ -380,98 +382,97 @@ func renderCategoryRow(
 func renderCompactSettings(
 	app *state.AppState,
 	activeTab *ui.Signal[string],
-	mobileDetailOpen *ui.Signal[bool],
+	mobileDetailOpen, openedDirectly *ui.Signal[bool],
+	backupVM *backupSectionState,
 	searchQuery *ui.Signal[string],
 	selectCategory func(string),
 	categoryTitle func(string, i18n.Locale) string,
 	categoryCount func(string) string,
 	renderCategoryBody func(string, i18n.Locale),
 ) {
+	type detail struct {
+		tab, sub string
+		loc      i18n.Locale
+		direct   bool
+	}
+	title := func() string { return app.T(i18n.KeyNavSettings) }
+
 	ui.Show(mobileDetailOpen, func() {
-		// Pushed category detail page with Back button.
-		theme.PageScaffold(
-			"",
-			theme.ToolbarSpec{
-				Leading: func() {
-					theme.ButtonWith(trNow(app, "Settings", "设置"), theme.IconChevronLeft, theme.ButtonGhost, theme.ButtonRegular, func() {
-						mobileDetailOpen.Set(false)
+		// Each page has one header with one way back: a page below Backup to
+		// Backup, a category to this list, and a category opened from
+		// elsewhere in the app to where it was opened.
+		ui.DynamicOn(func() detail {
+			d := detail{tab: activeTab.Get(), loc: app.Locale.Get(), direct: openedDirectly.Get()}
+			if d.tab == tabBackup {
+				d.sub = backupVM.currentPage()
+			}
+			return d
+		}, func(cur detail) {
+			body := func() { renderCategoryBody(cur.tab, cur.loc) }
+			tb := theme.ToolbarSpec{Compact: &theme.CompactBar{
+				Title: func() string { return categoryTitle(cur.tab, cur.loc) },
+			}}
+			if !cur.direct {
+				tb.Compact.Back = &theme.BackNav{Label: title, Go: func() { mobileDetailOpen.Set(false) }}
+			}
+			if cur.tab == tabBackup {
+				body = func() {
+					ui.Column().Style(groupStackStyle, s.Gap(theme.S5)).Children(func() {
+						renderMobileBackupPage(app, backupVM, cur.sub, cur.loc)
 					})
-				},
-			},
-			true,
-			func() {
-				ui.Text(func() string {
-					return categoryTitle(activeTab.Get(), app.Locale.Get())
-				}).Style(theme.FPageTitle)
-			},
-			func() {
-				ui.DynamicOn(func() struct {
-					tab string
-					loc i18n.Locale
-				} {
-					return struct {
-						tab string
-						loc i18n.Locale
-					}{tab: activeTab.Get(), loc: app.Locale.Get()}
-				}, func(cur struct {
-					tab string
-					loc i18n.Locale
-				}) {
-					renderCategoryBody(cur.tab, cur.loc)
-				})
-			},
-		)
+				}
+				if cur.sub != backupPageOverview {
+					tb = backupToolbar(app, backupVM, cur.sub, cur.loc)
+				}
+			}
+			theme.PageScaffold("", tb, true, nil, body)
+		})
 	}, func() {
 		// Grouped category list (Tamio iOS style).
-		theme.PageScaffold(
-			"",
-			theme.ToolbarSpec{
+		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+			tb := theme.ToolbarSpec{
 				Search:       searchQuery,
-				SearchPrompt: "Search settings",
-			},
-			true,
-			func() {
-				ui.Text(func() string { return app.T(i18n.KeyNavSettings) }).Style(theme.FPageTitle)
-			},
-			func() {
-				theme.Card(func() {
-					rows := make([]func(), 0, len(settingsCategories))
-					for _, cat := range settingsCategories {
-						c := cat
+				SearchPrompt: trLoc(loc, "Search settings", "搜索设置"),
+				Compact:      &theme.CompactBar{Title: title},
+			}
+			theme.PageScaffold("", tb, true, nil, func() {
+				ui.DynamicOn(func() string { return strings.TrimSpace(searchQuery.Get()) }, func(q string) {
+					matched := matchingCategories(q)
+					if len(matched) == 0 {
+						renderSearchResults(app, q, loc, nil)
+						return
+					}
+					rows := make([]func(), 0, len(matched))
+					for _, c := range matched {
 						rows = append(rows, func() {
-							ui.ButtonBase().Style(
-								s.Width(s.Fill),
-								s.Height(44),
-								s.Direction(s.Horizontal),
-								s.Align(s.Center),
-								s.Gap(theme.S3),
-								s.Cursor(s.CursorPointer),
-							).OnClick(func() {
-								selectCategory(c.id)
-							}).Children(func() {
-								theme.SymbolTile(c.icon, 28, true)
-								ui.Text(func() string { return tr(app, c.labelEN, c.labelZH) }).Style(theme.FBody, s.Grow(1), s.SingleLine(true))
-								ui.Text(func() string { return categoryCount(c.id) }).Style(theme.FHelp, theme.FTabular)
-								theme.Icon(theme.IconChevronRight, 14, s.Palette.TextMuted)
+							theme.MobileNavRow(theme.MobileRow{
+								Icon:    c.icon,
+								Title:   func() string { return trLoc(loc, c.labelEN, c.labelZH) },
+								Detail:  func() string { return categoryCount(c.id) },
+								OnClick: func() { selectCategory(c.id) },
 							})
 						})
 					}
-					theme.DividedStack(rows...)
-				}, groupCardAttrs...)
-			},
-		)
+					theme.MobileGroup("", "", rows...)
+				})
+			})
+		})
 	})
 }
 
-func renderSearchResults(app *state.AppState, query string, loc i18n.Locale, onPick func(string)) {
+func matchingCategories(query string) []settingsCategory {
 	lower := strings.ToLower(query)
 	var matched []settingsCategory
 	for _, c := range settingsCategories {
-		hay := strings.ToLower(c.labelEN + " " + c.labelZH + " " + c.keywords)
-		if strings.Contains(hay, lower) {
+		if strings.Contains(strings.ToLower(c.labelEN+" "+c.labelZH+" "+c.keywords), lower) {
 			matched = append(matched, c)
 		}
 	}
+	return matched
+}
+
+func renderSearchResults(app *state.AppState, query string, loc i18n.Locale, onPick func(string)) {
+	matched := matchingCategories(query)
 	if len(matched) == 0 {
 		theme.EmptyStateIcon(
 			theme.IconSearch,

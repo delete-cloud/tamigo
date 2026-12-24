@@ -79,7 +79,7 @@ func renderEditorSheet(c *Controller) {
 		}
 	})
 	ui.DialogBase(visible, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(theme.CScrim), s.Padding(theme.S2))
+		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
 		panel.Style(s.Width(s.Fill), s.MaxWidth(760), s.MaxHeight(s.Fill))
 		theme.Sheet(trPeek(c.app, i18n.KeyFilesRemoteEditorTitle), "", func() {
 			ui.Column().Style(s.Width(s.Fill), s.MinHeight(0), s.Gap(theme.S2)).Children(func() {
@@ -135,7 +135,7 @@ func (e *EditorState) connectedUI() bool {
 func renderEditorConfirmation(c *Controller) {
 	e := c.Editor
 	ui.DialogBase(e.ConfirmClose, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(theme.CScrim), s.Padding(theme.S2))
+		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
 		panel.Style(s.Width(s.Fill), s.MaxWidth(480))
 		theme.Sheet(c.editorLabel("Save changes?", "保存修改？"), path.Base(e.FilePath.Peek()), func() {
 			ui.Text(c.editorLabel("Unsaved changes will be lost.", "未保存的修改将会丢失。")).Style(theme.FHelp)
@@ -178,7 +178,7 @@ func renderEditorBuffer(c *Controller) {
 	ui.Show(func() bool { return !e.connectedUI() }, func() {
 		ui.Text(c.editorError(errEditorDisconnected)).Style(theme.FHelp, s.TextColor(theme.CDanger))
 	})
-	editor.View(st).Style(s.Width(s.Fill), s.Height(400), s.MinHeight(0), s.Shrink(1))
+	editor.View(st).Style(s.Width(s.Fill), s.Height(400), s.MinHeight(0), s.Shrink(1), s.When(theme.Compact, s.Height(640)))
 	ui.Watch(e.Language.Get, func(name, _ string) {
 		buf.SetLanguage(editorLanguage(name))
 		st.Refresh()

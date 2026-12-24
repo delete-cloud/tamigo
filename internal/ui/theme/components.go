@@ -328,8 +328,9 @@ func SectionTitle(title string, trailing func()) ui.Element {
 		s.Height(ControlHeight),
 		s.Align(s.Center),
 		s.Gap(S2),
+		s.When(Compact, s.Height(s.Auto), s.MinHeight(TouchSmallHeight)),
 	).Children(func() {
-		ui.Text(title).Style(FSectionTitle, s.SingleLine(true))
+		ui.Text(title).Style(FSectionTitle, s.SingleLine(true), s.MinWidth(0), s.When(Compact, s.SingleLine(false)))
 		ui.Spacer()
 		if trailing != nil {
 			ui.Row().Style(s.Align(s.Center), s.Gap(S2)).Children(trailing)
@@ -360,6 +361,7 @@ func HelpText[V ui.StringValue](text V, isError bool) ui.Element {
 	return ui.Text(text).Style(
 		s.FontSize(FontCaption),
 		s.TextColor(col),
+		s.When(Compact, s.FontSize(13)),
 	)
 }
 
@@ -408,12 +410,14 @@ func Tag[V ui.StringValue](text V, icon IconName, tagStyle TagStyle) ui.Element 
 		s.Align(s.Center),
 		s.Gap(4),
 		s.Shrink(0),
+		s.When(Compact, s.Height(24), s.PaddingX(S2)),
 	).Children(func() {
 		if icon != "" {
 			Icon(icon, 10, fg)
 		}
 		ui.Text(text).Style(
 			s.FontSize(FontCaption),
+			s.When(Compact, s.FontSize(12)),
 			s.FontWeight(s.Medium),
 			s.TextColor(fg),
 			s.SingleLine(true),
@@ -568,20 +572,24 @@ func SmallButton[V ui.StringValue](label V, variant ButtonVariant, onClick func(
 // ButtonWith renders a Tamio capsule action button with optional leading Lucide icon and size.
 func ButtonWith[V ui.StringValue](label V, icon IconName, variant ButtonVariant, size ButtonSize, onClick func()) ui.Element {
 	st := buttonStyleFor(variant, size)
+	touch, glyph := touchRegular, touchGlyphSm
+	if size == ButtonSmall {
+		touch, glyph = touchSmall, touchGlyphXS
+	}
 	var btn ui.Element
 	if icon == "" {
 		if variant == ButtonPrimary {
-			btn = ui.PrimaryButton(label).Style(st)
+			btn = ui.PrimaryButton(label).Style(st, touch)
 		} else {
-			btn = ui.Button(label).Style(st)
+			btn = ui.Button(label).Style(st, touch)
 		}
 	} else {
 		iconSize := float32(14)
 		if size == ButtonSmall {
 			iconSize = 12
 		}
-		btn = ui.ButtonBase().Style(st, s.Direction(s.Horizontal)).Children(func() {
-			Icon(icon, iconSize, s.Color{})
+		btn = ui.ButtonBase().Style(st, s.Direction(s.Horizontal), touch).Children(func() {
+			Icon(icon, iconSize, s.Color{}).Style(glyph)
 			ui.Text(label).Style(s.SingleLine(true))
 		})
 	}
@@ -595,9 +603,11 @@ func ButtonWith[V ui.StringValue](label V, icon IconName, variant ButtonVariant,
 func IconButton(icon IconName, help string, variant ButtonVariant, size ButtonSize, onClick func()) ui.Element {
 	dim := ControlHeight
 	iconSize := float32(14)
+	touch, glyph := touchIcon, touchGlyph
 	if size == ButtonSmall {
 		dim = SmallControlHeight
 		iconSize = 13
+		touch, glyph = touchIconSm, touchGlyphSm
 	}
 	st := buttonStyleFor(variant, size)
 	btn := ui.ButtonBase().Style(
@@ -606,8 +616,9 @@ func IconButton(icon IconName, help string, variant ButtonVariant, size ButtonSi
 		s.Height(dim),
 		s.Padding(0),
 		s.Shrink(0),
+		touch,
 	).Children(func() {
-		Icon(icon, iconSize, s.Color{})
+		Icon(icon, iconSize, s.Color{}).Style(glyph)
 	})
 	if help != "" {
 		btn.Tooltip(help)
@@ -660,6 +671,7 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 		s.Padding(2),
 		s.Radius(6),
 		s.Background(CSegTrack),
+		s.When(Compact, s.Radius(RadiusLG)),
 	}
 	if fullWidth {
 		trackAttrs = append(trackAttrs, s.Width(s.Fill))
@@ -705,17 +717,19 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 					return s.Palette.Text
 				}),
 			}
+			itemAttrs = append(itemAttrs, s.When(Compact, s.Height(TouchSmallHeight), s.Radius(8), s.HitSlopY(touchSlop)))
 			if fullWidth {
-				itemAttrs = append(itemAttrs, s.Grow(1))
+				itemAttrs = append(itemAttrs, s.Grow(1), s.When(Compact, s.MinWidth(0), s.PaddingX(S1)))
 			}
 			ui.ButtonBase().Style(itemAttrs...).OnClick(func() {
 				sel.Set(item.Value)
 			}).Children(func() {
 				if item.Icon != "" {
-					Icon(item.Icon, 12, s.Color{})
+					Icon(item.Icon, 12, s.Color{}).Style(touchGlyphXS)
 				}
 				ui.Text(item.Label).Style(
 					s.FontSize(FontBody),
+					s.When(Compact, s.FontSize(14)),
 					s.FontWeight(func() s.Weight {
 						if sel.Get() == item.Value {
 							return s.Medium
@@ -758,14 +772,16 @@ func Tabs[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 				}),
 				s.When(func() bool { return sel.Get() != item.Value }, s.Hover(s.Background(CFill6))),
 				s.TextColor(s.Palette.Text),
+				s.When(Compact, s.Height(TouchSmallHeight), s.HitSlopY(touchSlop)),
 			).OnClick(func() {
 				sel.Set(item.Value)
 			}).Children(func() {
 				if item.Icon != "" {
-					Icon(item.Icon, 12, s.Color{})
+					Icon(item.Icon, 12, s.Color{}).Style(touchGlyphXS)
 				}
 				ui.Text(item.Label).Style(
 					s.FontSize(12.5),
+					s.When(Compact, s.FontSize(14)),
 					s.FontWeight(func() s.Weight {
 						if sel.Get() == item.Value {
 							return s.Medium
@@ -795,6 +811,7 @@ func SearchField(value *ui.Signal[string], prompt string, width float32) ui.Elem
 	} else {
 		attrs = append(attrs, s.Width(s.Fill))
 	}
+	attrs = append(attrs, s.When(Compact, s.Height(MobileFieldHeight), s.Radius(RadiusLG), s.FontSize(16)))
 	el := ui.SearchField(value).Placeholder(prompt)
 	el.Style(attrs...)
 	return el.Element
@@ -819,7 +836,12 @@ func TextField(value *ui.Signal[string], placeholder string, mono bool) *ui.Text
 	} else {
 		attrs = append(attrs, s.FontSize(FontBody))
 	}
+	attrs = append(attrs, touchField)
 	in.Style(attrs...)
+	if mono {
+		// Hosts, users, paths and keys: a phone keyboard must not rewrite them.
+		in.Capitalize(ui.CapitalizeNone).Autocorrect(false)
+	}
 	return in
 }
 
@@ -849,7 +871,7 @@ func FormRow(title, description string, control func()) ui.Element {
 // SwitchRow renders a FormRow with a MyGo Switch control (Form.swift: SwitchRow).
 func SwitchRow(title, description string, on *ui.Signal[bool]) ui.Element {
 	return FormRow(title, description, func() {
-		ui.Switch(on, "")
+		ui.Switch(on, "").Style(TouchSwitch)
 	})
 }
 
@@ -895,6 +917,7 @@ func Picker[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 		s.Gap(S2),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(CFill10)),
+		s.When(Compact, s.Height(TouchTarget), s.PaddingX(S3), s.Radius(RadiusLG)),
 	).Menu(func(m *ui.Menu) {
 		cur := sel.Peek()
 		for _, opt := range opts {
@@ -907,8 +930,8 @@ func Picker[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 			}
 		}
 	}).Children(func() {
-		ui.Text(labelOf).Style(FBody, s.SingleLine(true))
-		Icon(IconChevronsUpDown, 12, s.Palette.TextMuted)
+		ui.Text(labelOf).Style(FBody, s.SingleLine(true), s.MinWidth(0))
+		Icon(IconChevronsUpDown, 12, s.Palette.TextMuted).Style(touchGlyphXS)
 	})
 }
 
@@ -1030,6 +1053,7 @@ func TabStrip(items []TabItem, active *ui.Signal[string], onSelect func(string))
 					return s.Transparent
 				}),
 				s.TextColor(s.Palette.Text),
+				s.When(Compact, s.Height(TouchSmallHeight), s.FontSize(14), s.HitSlopY(touchSlop)),
 			).OnClick(func() {
 				active.Set(it.ID)
 				if onSelect != nil {

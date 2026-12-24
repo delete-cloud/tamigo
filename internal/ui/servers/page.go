@@ -56,10 +56,10 @@ func newController(app *state.AppState) *controller {
 func (c *controller) duplicateMachine(src domain.Machine) {
 	dup, err := c.app.DuplicateMachine(src.ID)
 	if err != nil {
-		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
+		c.app.ShowToast(c.text("Duplicate failed: ", "创建副本失败：")+err.Error(), theme.ToneDanger)
 		return
 	}
-	c.app.ShowToast("Duplicated server "+dup.Name, theme.ToneOK)
+	c.app.ShowToast(c.text("Duplicated server ", "已创建服务器副本：")+dup.Name, theme.ToneOK)
 }
 
 var (
@@ -80,13 +80,6 @@ var (
 		s.Gap(theme.S2),
 		s.Cursor(s.CursorPointer),
 	)
-	compactRowStyle = s.Of(
-		s.Width(s.Fill),
-		s.MinHeight(56),
-		s.PaddingX(theme.S4),
-		s.PaddingY(theme.S3),
-		s.Gap(theme.S2),
-	)
 	redactionBannerStyle = s.Of(
 		s.Height(theme.ControlHeight),
 		s.PaddingX(theme.S3),
@@ -95,6 +88,7 @@ var (
 		s.Align(s.Center),
 		s.Gap(theme.S2),
 		s.Shrink(0),
+		s.When(theme.Compact, s.Height(theme.TouchTarget), s.PaddingRight(theme.S1)),
 	)
 	errorBannerStyle = s.Of(
 		s.Width(s.Fill),
@@ -203,7 +197,7 @@ func Page(app *state.AppState) ui.Element {
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 	ui.Watch(isCompact.Get, func(small, _ bool) {
 		if small {
@@ -215,22 +209,17 @@ func Page(app *state.AppState) ui.Element {
 		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
 			tb := theme.ToolbarSpec{
 				Leading: func() {
-					ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && !isCompact.Get() }, func() {
+					ui.Show(func() bool { return len(groupsMemo.Get()) > 1 }, func() {
 						ctrl.groupTabs(groupsMemo, effectiveGroup)
 					})
 				},
 				Trailing: func() {
-					ui.Show(func() bool { return !isCompact.Get() }, func() {
-						theme.ButtonWith(app.TLoc(loc, i18n.KeyServersImportSSHConfig), theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
-							Tooltip(app.TLoc(loc, i18n.KeyServersImportTitle)).
-							Label(app.TLoc(loc, i18n.KeyServersImportSSHConfig))
-						ctrl.redactionMenuButton()
-						theme.IconButton(theme.IconLayers, app.TLoc(loc, i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonRegular, func() {
-							ctrl.openQuickTerminal()
-						})
-					}, func() {
-						theme.IconButton(theme.IconImport, app.TLoc(loc, i18n.KeyServersImportSSHConfig), theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
-							Label(app.TLoc(loc, i18n.KeyServersImportSSHConfig))
+					theme.ButtonWith(app.TLoc(loc, i18n.KeyServersImportSSHConfig), theme.IconImport, theme.ButtonSecondary, theme.ButtonRegular, ctrl.openImport).
+						Tooltip(app.TLoc(loc, i18n.KeyServersImportTitle)).
+						Label(app.TLoc(loc, i18n.KeyServersImportSSHConfig))
+					ctrl.redactionMenuButton()
+					theme.IconButton(theme.IconLayers, app.TLoc(loc, i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonRegular, func() {
+						ctrl.openQuickTerminal()
 					})
 				},
 				Primary: &theme.ToolbarAction{
@@ -241,15 +230,11 @@ func Page(app *state.AppState) ui.Element {
 				},
 				Search:       ctrl.query,
 				SearchPrompt: app.TLoc(loc, i18n.KeyHomeSearchServers),
+				Compact:      ctrl.compactBar(groupsMemo, effectiveGroup),
 			}
 
 			theme.PageScaffold("", tb, true, func() {
-				theme.PageTitle(app.TLoc(loc, i18n.KeyNavServers), "")
-
-				// Compact mode shows group filter pills below the page title.
-				ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
-					ctrl.groupTabs(groupsMemo, effectiveGroup)
-				})
+				theme.DesktopPageTitle(app.TLoc(loc, i18n.KeyNavServers))
 
 				ui.Show(func() bool { return ctrl.redaction.Get() != domain.RedactedNone }, func() {
 					ui.Row().Style(s.Width(s.Fill)).Children(func() {
@@ -257,11 +242,11 @@ func Page(app *state.AppState) ui.Element {
 							theme.Icon(theme.IconEyeOff, 13, s.Palette.TextMuted)
 							ui.Text(func() string {
 								if ctrl.redaction.Get() == domain.RedactedAll {
-									return "Names and addresses hidden"
+									return textFor(loc, "Names and addresses hidden", "名称与地址已隐藏")
 								}
-								return "Addresses hidden"
+								return textFor(loc, "Addresses hidden", "地址已隐藏")
 							}).Style(theme.FBody, s.TextColor(s.Palette.TextMuted))
-							theme.SmallButton("Show", theme.ButtonSecondary, func() {
+							theme.SmallButton(textFor(loc, "Show", "显示"), theme.ButtonSecondary, func() {
 								ctrl.redaction.Set(domain.RedactedNone)
 							})
 						})
@@ -369,16 +354,7 @@ func (c *controller) redactionMenuButton() {
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CFill7)),
 	).Tooltip("Privacy / Redaction").Label("Privacy").Menu(func(m *ui.Menu) {
-		cur := c.redaction.Peek()
-		m.Item("Show Everything").Icon(theme.MenuIcon(theme.IconEye)).Checked(cur == domain.RedactedNone).OnClick(func() {
-			c.redaction.Set(domain.RedactedNone)
-		})
-		m.Item("Hide Addresses").Icon(theme.MenuIcon(theme.IconEyeOff)).Checked(cur == domain.RedactedSensitive).OnClick(func() {
-			c.redaction.Set(domain.RedactedSensitive)
-		})
-		m.Item("Hide Names and Addresses").Icon(theme.MenuIcon(theme.IconEyeOff)).Checked(cur == domain.RedactedAll).OnClick(func() {
-			c.redaction.Set(domain.RedactedAll)
-		})
+		c.redactionItems(m)
 	}).Children(func() {
 		ui.Show(func() bool { return c.redaction.Get() == domain.RedactedNone }, func() {
 			theme.Icon(theme.IconEye, 14, s.Color{})
@@ -759,69 +735,6 @@ func (c *controller) metricPercentCell(width float32, valueFn func() (float64, b
 	})
 }
 
-func (c *controller) compactList(filteredMemo *ui.Memo[[]domain.Machine]) {
-	theme.CardChrome(func() {
-		ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
-			machine := m
-			ident := c.lookupRedactedIdentity(machine)
-			authLabel, authIcon, authTagStyle := c.resolveAuthTag(machine, ident)
-			endpoint := formatEndpoint(machine, ident)
-			title := displayMachineName(machine)
-			flag := theme.Flag(title)
-			tags := machine.Tags()
-
-			ui.Column().Style(
-				compactRowStyle,
-				s.BorderWidth(0, 0, 0.5, 0),
-				s.BorderColor(s.Palette.Border),
-			).ContextMenu(func(menu *ui.Menu) {
-				c.buildContextMenu(menu, machine)
-			}).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
-							if flag != "" {
-								ui.Text(flag).Style(s.FontSize(15), s.Shrink(0))
-							}
-							ui.Text(func() string {
-								if c.redaction.Get() == domain.RedactedAll {
-									return "••••••"
-								}
-								return title
-							}).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
-							if g := strings.TrimSpace(machine.Group); g != "" {
-								theme.Tag(g, "", theme.TagAccent)
-							}
-						})
-						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-							ui.Text(func() string {
-								if c.redaction.Get() != domain.RedactedNone {
-									return "••••••"
-								}
-								return endpoint
-							}).Style(theme.FCode, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-							theme.Tag(authLabel, authIcon, authTagStyle)
-						})
-					})
-					theme.Icon(theme.IconChevronRight, 14, theme.CInkTertiary)
-				})
-
-				if len(tags) > 0 {
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1), s.Wrap(true)).Children(func() {
-						for _, t := range tags {
-							theme.Tag("#"+t, "", theme.TagNeutral)
-						}
-					})
-				}
-
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-					c.quickActionButtons(machine)
-				})
-			})
-		})
-	})
-}
-
 func (c *controller) quickActionButtons(machine domain.Machine) {
 	m := machine
 	theme.IconButton(theme.IconSquareTerminal, "Terminal", theme.ButtonSecondary, theme.ButtonSmall, func() {
@@ -849,53 +762,53 @@ func (c *controller) quickActionButtons(machine domain.Machine) {
 
 func (c *controller) buildContextMenu(menu *ui.Menu, m domain.Machine) {
 	machine := m
-	menu.Item("Open Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+	menu.Item(c.text("Open Terminal", "打开终端")).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 		c.app.OpenTerminalForMachine(machine.ID)
 	})
-	menu.Item("Open SFTP").Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+	menu.Item(c.text("Open SFTP", "浏览文件")).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
 		if startDir := strings.TrimSpace(machine.FileTransferLoginPath()); startDir != "" {
 			c.app.OpenSFTPAtPath(machine.ID, startDir)
 			return
 		}
 		c.app.OpenSFTPForMachine(machine.ID)
 	})
-	menu.Item("Open Monitor").Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+	menu.Item(c.text("Open Monitor", "查看监控")).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
 		c.app.OpenMonitorForMachine(machine.ID)
 	})
 	menu.Separator()
-	menu.Item("Edit Server…").Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+	menu.Item(c.text("Edit Server…", "编辑服务器…")).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
 		id := machine.ID
 		OpenEditor(c.app, &id)
 	})
-	menu.Item("Duplicate").Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+	menu.Item(c.text("Duplicate", "创建副本")).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
 		c.duplicateMachine(machine)
 	})
-	menu.Item("Copy Address").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+	menu.Item(c.text("Copy Address", "复制地址")).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
 		addr := strings.TrimSpace(machine.RemoteAddress)
 		if addr != "" {
 			ui.Current().WriteClipboard(addr)
 			c.app.ShowToast(c.app.TPeek(i18n.KeyServersCopiedAddress), theme.ToneOK)
 		}
 	})
-	menu.Item("Copy SSH Command").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
+	menu.Item(c.text("Copy SSH Command", "复制 SSH 命令")).Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
 		cmd := machine.SSHCommand(nil, true)
 		ui.Current().WriteClipboard(cmd)
-		c.app.ShowToast("Copied SSH command", theme.ToneOK)
+		c.app.ShowToast(c.text("Copied SSH command", "已复制 SSH 命令"), theme.ToneOK)
 	})
-	menu.Item("Forget Host Key").Icon(theme.MenuIcon(theme.IconKeyRound)).OnClick(func() {
+	menu.Item(c.text("Forget Host Key", "忘记主机密钥")).Icon(theme.MenuIcon(theme.IconKeyRound)).OnClick(func() {
 		removed, err := c.app.ForgetKnownHostForMachine(machine)
 		if err != nil {
-			c.app.ShowToast("Forget host key failed: "+err.Error(), theme.ToneDanger)
+			c.app.ShowToast(c.text("Forget host key failed: ", "忘记主机密钥失败：")+err.Error(), theme.ToneDanger)
 			return
 		}
 		if removed {
-			c.app.ShowToast("Removed saved host key for "+displayMachineName(machine), theme.ToneOK)
+			c.app.ShowToast(c.text("Removed saved host key for ", "已移除保存的主机密钥：")+displayMachineName(machine), theme.ToneOK)
 		} else {
-			c.app.ShowToast("No saved host key for "+displayMachineName(machine), theme.ToneNeutral)
+			c.app.ShowToast(c.text("No saved host key for ", "没有保存的主机密钥：")+displayMachineName(machine), theme.ToneNeutral)
 		}
 	})
 	menu.Separator()
-	menu.Item("Delete").Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+	menu.Item(c.text("Delete", "删除")).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
 		c.pendingDelete.Set(nil)
 		c.singleDelete.Set(machine.ID)
 	})

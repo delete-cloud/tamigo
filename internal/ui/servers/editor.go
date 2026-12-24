@@ -541,7 +541,7 @@ func EditorHost(app *state.AppState) ui.Element {
 	openSig := ui.NewSignal(false)
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	// Sync AppState.EditorTarget -> DialogBase open signal.
@@ -660,7 +660,7 @@ func (e *editorController) dialogBody() {
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Height(theme.ToolbarBand),
-		s.PaddingX(theme.S5),
+		s.PaddingX(theme.S5), s.When(theme.Compact, s.PaddingLeft(theme.S4), s.PaddingRight(theme.S1)),
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 		s.Shrink(0),
@@ -685,7 +685,7 @@ func (e *editorController) dialogBody() {
 			s.Background(theme.CDangerFill),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
-			s.Gap(theme.S2),
+			s.Gap(theme.S2), s.Wrap(true),
 		).Children(func() {
 			ui.Text(func() string { return e.app.T(i18n.KeyServersDiscardPrompt) }).Style(theme.FBodyStrong, s.TextColor(theme.CDanger))
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
@@ -700,7 +700,7 @@ func (e *editorController) dialogBody() {
 
 	// Scrollable form body
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S5), s.Gap(theme.S5)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S5), s.Gap(theme.S5), s.When(theme.Compact, s.Padding(theme.S4))).Children(func() {
 			// Error banner
 			ui.Show(func() bool { return e.editorErr.Get() != "" }, func() {
 				ui.Row().Style(errorBannerStyle).Children(func() {
@@ -712,7 +712,10 @@ func (e *editorController) dialogBody() {
 			// Hero Address input (38pt height, 14pt monospace, sunken, radius 10)
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 				ui.TextInput(e.address).
-					Placeholder("IP or hostname").
+					Placeholder(e.text("IP or hostname", "IP 或主机名")).
+					Keyboard(ui.KeyboardURL).
+					Capitalize(ui.CapitalizeNone).
+					Autocorrect(false).
 					OnSubmit(func() { e.save(true) }).
 					Label("Address").
 					Style(
@@ -727,6 +730,7 @@ func (e *editorController) dialogBody() {
 						s.FontSize(14),
 						s.TextColor(s.Palette.Text),
 						s.PlaceholderColor(s.Palette.TextMuted),
+						s.When(theme.Compact, s.Height(48), s.FontSize(16)),
 					)
 			})
 
@@ -784,7 +788,7 @@ func (e *editorController) dialogBody() {
 					func() {
 						editorRow(e.app.TLoc(loc, i18n.KeyServersPort), func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-								theme.TextField(e.port, "22", true).Label("SSH port").Style(s.Width(96), s.Shrink(0))
+								theme.TextField(e.port, "22", true).Keyboard(ui.KeyboardNumber).Label("SSH port").Style(s.Width(96), s.Shrink(0))
 								ui.Show(func() bool { return !isValidPortString(e.port.Get()) }, func() {
 									theme.HelpText("1–65535", true)
 								})
@@ -839,27 +843,27 @@ func (e *editorController) dialogBody() {
 								})
 							})
 							editorNote(func() {
-								theme.HelpText("Authenticates via your local SSH agent. Private keys never enter Tamigo.", false)
+								theme.HelpText(e.text("Authenticates via your local SSH agent. Private keys never enter Tamigo.", "通过本机 SSH Agent 认证，私钥不会进入 Tamigo。"), false)
 							})
 						default: // credIdentity
 							ui.DynamicOn(e.identitiesDigest, func(_ string) {
 								opts := e.sharedIdentityOptions()
-								editorRow("Key / Identity", func() {
+								editorRow(e.text("Key / Identity", "密钥 / 身份"), func() {
 									theme.Picker(e.identityID, opts).Style(s.Width(s.Fill))
 								})
 							})
 							editorNote(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-									theme.HelpText("Reuses a saved credential from Identities.", false)
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+									theme.HelpText(e.text("Reuses a saved credential from Identities.", "使用“身份”中已保存的凭据。"), false)
 									ui.Show(func() bool { return e.selectedPublicKey() != "" }, func() {
-										theme.SmallButton("Copy Public Key", theme.ButtonSecondary, func() {
+										theme.SmallButton(e.text("Copy Public Key", "复制公钥"), theme.ButtonSecondary, func() {
 											if pub := e.selectedPublicKeyPeek(); pub != "" {
 												ui.Current().WriteClipboardThen(pub, func(err error) {
 													if err != nil {
-														e.app.ShowToast("Copy failed: "+err.Error(), theme.ToneDanger)
+														e.app.ShowToast(e.text("Copy failed: ", "复制失败：")+err.Error(), theme.ToneDanger)
 														return
 													}
-													e.app.ShowToast("Copied public key", theme.ToneOK)
+													e.app.ShowToast(e.text("Copied public key", "已复制公钥"), theme.ToneOK)
 												})
 											}
 										})
@@ -937,9 +941,16 @@ func (e *editorController) dialogBody() {
 		})
 	})
 
-	theme.Hairline(false)
+	// Sideways with the keyboard up, a phone has no height left for both the
+	// field being typed in and the footer; it returns with the keyboard gone.
+	ui.Show(func() bool { return !theme.ShortWindow() || !theme.KeyboardShown() }, e.dialogFooter)
+}
 
-	// Footer (56pt height): left status + Save (secondary) + Connect (primary)
+// dialogFooter renders status + Save (secondary) + Connect (primary): 56pt in
+// one line, or on phones the two buttons sharing the width under the status.
+func (e *editorController) dialogFooter() {
+	fillButton := s.When(theme.Compact, s.Grow(1))
+	theme.Hairline(false)
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Height(56),
@@ -948,6 +959,8 @@ func (e *editorController) dialogBody() {
 		s.Justify(s.SpaceBetween),
 		s.Gap(theme.S2),
 		s.Shrink(0),
+		s.When(theme.Compact, s.Height(s.Auto), s.PaddingX(theme.S4), s.PaddingY(10), s.Direction(s.Vertical), s.Align(s.Start)),
+		s.When(theme.ShortWindow, s.Direction(s.Horizontal), s.Align(s.Center), s.PaddingY(6)),
 	).Children(func() {
 		ui.Show(e.connecting, func() {
 			ui.Text(e.text("Connecting…", "正在连接…")).Style(theme.FHelp)
@@ -964,13 +977,18 @@ func (e *editorController) dialogBody() {
 				})
 			})
 
-			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(theme.S2),
+				s.When(theme.Compact, s.Width(s.Fill)),
+				s.When(theme.ShortWindow, s.Width(300), s.Shrink(0)),
+			).Children(func() {
 				theme.Button(func() string { return e.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
 					e.save(false)
-				})
+				}).Style(fillButton)
 				theme.Button(func() string { return e.app.T(i18n.KeyCommonConnect) }, theme.ButtonPrimary, func() {
 					e.save(true)
-				})
+				}).Style(fillButton)
 			})
 		})
 	})
@@ -1098,20 +1116,20 @@ func editorRow(label string, control func()) {
 		s.MinHeight(40),
 		s.PaddingY(6),
 		s.Align(s.Center),
-		s.Gap(theme.S3),
+		s.Gap(theme.S3), s.When(theme.Compact, s.Direction(s.Vertical), s.Align(s.Start), s.Gap(6), s.PaddingY(8)),
 	).Children(func() {
 		ui.Text(label).Style(
 			theme.FBody,
 			s.TextColor(s.Palette.TextMuted),
 			s.Width(112),
-			s.Shrink(0),
+			s.Shrink(0), s.When(theme.Compact, s.Width(s.Fill)),
 		)
-		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(control)
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.When(theme.Compact, s.Grow(0), s.Width(s.Fill))).Children(control)
 	})
 }
 
 func editorNote(content func()) {
-	ui.Row().Style(s.Width(s.Fill), s.PaddingLeft(124), s.Align(s.Center)).Children(content)
+	ui.Row().Style(s.Width(s.Fill), s.PaddingLeft(124), s.Align(s.Center), s.When(theme.Compact, s.PaddingLeft(0))).Children(content)
 }
 
 func isValidPortString(raw string) bool {

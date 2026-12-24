@@ -21,6 +21,7 @@ type ToolbarSpec struct {
 	Primary      *ToolbarAction
 	Search       *ui.Signal[string]
 	SearchPrompt string
+	Compact      *CompactBar // phone header; nil keeps the desktop slots
 }
 
 // HasToolbar reports whether any slot in spec is populated.
@@ -31,7 +32,23 @@ func (tb ToolbarSpec) HasToolbar() bool {
 // Toolbar renders Tamio's 52pt draggable unified toolbar band at the top of the
 // detail column: leading controls on the left, optional centered server tool
 // switcher, and trailing actions + primary capsule + 200pt search field on the right.
+//
+// On phones it is one header row holding back, title and actions, with the
+// search field at full width below.
 func Toolbar(spec ToolbarSpec) ui.Element {
+	return ui.Column().Style(s.Width(s.Fill), s.Shrink(0)).Children(func() {
+		ui.Show(Compact, func() { mobileHeader(spec) }, func() { desktopToolbar(spec) })
+	})
+}
+
+func searchPrompt(spec ToolbarSpec) string {
+	if spec.SearchPrompt == "" {
+		return "Search"
+	}
+	return spec.SearchPrompt
+}
+
+func desktopToolbar(spec ToolbarSpec) ui.Element {
 	return ui.Row().DragWindow().Style(
 		s.Width(s.Fill),
 		s.Height(ToolbarBand),
@@ -77,11 +94,7 @@ func Toolbar(spec ToolbarSpec) ui.Element {
 				}
 			}
 			if spec.Search != nil {
-				prompt := spec.SearchPrompt
-				if prompt == "" {
-					prompt = "Search"
-				}
-				SearchField(spec.Search, prompt, 200)
+				SearchField(spec.Search, searchPrompt(spec), 200)
 			}
 		})
 	})
@@ -97,25 +110,27 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 		s.MinWidth(0),
 		s.MinHeight(0),
 	).Children(func() {
+		if title != "" && tb.Compact == nil {
+			tb.Compact = &CompactBar{Title: func() string { return title }}
+		}
 		if tb.HasToolbar() {
 			Toolbar(tb)
+		} else {
+			ui.Show(Compact, func() { mobileHeader(tb) })
 		}
 
 		body := func() {
-			compact := func() bool {
-				return IsCompact(ui.Current().Size().Get().Width)
-			}
 			bodyAttrs := []s.Attr{
 				s.Width(s.Fill),
 				s.PaddingX(func() float32 {
-					if compact() {
+					if Compact() {
 						return S4
 					}
 					return S6
 				}),
 				s.PaddingTop(func() float32 {
-					if compact() {
-						return S3
+					if Compact() {
+						return S1
 					}
 					return S3
 				}),
@@ -129,7 +144,7 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 				if hasHeader {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(S3)).Children(func() {
 						if title != "" {
-							PageTitle(title, "")
+							DesktopPageTitle(title)
 						}
 						if header != nil {
 							header()
@@ -139,7 +154,12 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 				if content != nil {
 					contentAttrs := []s.Attr{s.Width(s.Fill)}
 					if hasHeader {
-						contentAttrs = append(contentAttrs, s.PaddingTop(S6))
+						contentAttrs = append(contentAttrs, s.PaddingTop(func() float32 {
+							if Compact() {
+								return S2
+							}
+							return S6
+						}))
 					}
 					if !scrolls {
 						contentAttrs = append(contentAttrs, s.Grow(1), s.MinHeight(0))
@@ -168,8 +188,9 @@ func Sheet(title, lead string, content, footer func()) ui.Element {
 		s.BorderWidth(0.5),
 		s.BorderColor(CHairlineSolid),
 		s.Shadow(s.BoxShadow{Y: 16, Blur: 60, Color: black(0.22)}),
+		s.When(Compact, s.Padding(S4)),
 	).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Shrink(0), s.Gap(S1), s.PaddingBottom(S5)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Shrink(0), s.Gap(S1), s.PaddingBottom(S5), s.When(Compact, s.PaddingBottom(S3))).Children(func() {
 			ui.Text(title).Style(FSheetTitle)
 			if lead != "" {
 				ui.Text(lead).Style(SubtitleStyle)
@@ -183,6 +204,7 @@ func Sheet(title, lead string, content, footer func()) ui.Element {
 				s.Width(s.Fill),
 				s.Shrink(0),
 				s.PaddingTop(S5),
+				s.When(Compact, s.PaddingTop(S3)),
 				s.Align(s.Center),
 				s.Justify(s.End),
 				s.Gap(S2),

@@ -31,7 +31,7 @@ func watchTerminalDirectories(app *state.AppState, mode *ui.Signal[mobileMode], 
 	}
 	ui.Watch(func() target {
 		if app.ActiveRoute.Get() != state.RouteFiles || app.Locked.Get() ||
-			(theme.IsCompact(ctx.Size().Get().Width) && mode.Get() != mobileModeRoute) ||
+			(theme.IsCompactSize(ctx.Size().Get()) && mode.Get() != mobileModeRoute) ||
 			len(app.SFTPRequests.Get()) != 0 {
 			return target{}
 		}

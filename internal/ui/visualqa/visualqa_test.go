@@ -43,6 +43,16 @@ func allPages() app.Pages {
 
 func newRichDemoState(t *testing.T) (*state.AppState, uuid.UUID, uuid.UUID) {
 	t.Helper()
+	// The Files pane starts in the host's home directory on desktop. Keep
+	// screenshots and UI text assertions independent of the developer's files.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, dir := range []string{"Documents", "Downloads", "Projects"} {
+		if err := os.Mkdir(filepath.Join(home, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	vs, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)

@@ -44,7 +44,7 @@ func (c *controller) importDialog() {
 	})
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	ui.DialogBase(c.importOpen, func(backdrop, panel ui.Element) {
@@ -151,7 +151,7 @@ func (c *controller) importDialog() {
 
 						ui.Show(func() bool { return len(c.importCandidates.Get()) > 0 }, func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2), s.PaddingTop(theme.S2)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
 									ui.Text(func() string {
 										cands := c.importCandidates.Get()
 										selCount := 0
@@ -183,8 +183,8 @@ func (c *controller) importDialog() {
 									flag := theme.Flag(title)
 									endpoint := formatEndpoint(cand.Machine, nil)
 									theme.Box(func() {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.When(theme.Compact, s.Direction(s.Vertical), s.Align(s.Start))).Children(func() {
+											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0), s.When(theme.Compact, s.Grow(0), s.Width(s.Fill))).Children(func() {
 												ui.Checkbox(cand.Selected, title)
 												if flag != "" {
 													ui.Text(flag).Style(s.FontSize(13), s.Shrink(0))
@@ -211,13 +211,14 @@ func (c *controller) importDialog() {
 				})
 			},
 			func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.When(theme.Compact, s.Direction(s.Vertical), s.Align(s.Start))).Children(func() {
 					theme.HelpText(c.app.TLoc(loc, i18n.KeyServersImportFooterNote), false)
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.When(theme.Compact, s.Width(s.Fill))).Children(func() {
 						theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
 							c.importOpen.Set(false)
-						})
-						theme.Button(func() string { return c.app.T(i18n.KeyServersImportSelected) }, theme.ButtonPrimary, c.commitImport)
+						}).Style(s.When(theme.Compact, s.Grow(1)))
+						theme.Button(func() string { return c.app.T(i18n.KeyServersImportSelected) }, theme.ButtonPrimary, c.commitImport).
+							Style(s.When(theme.Compact, s.Grow(1)))
 					})
 				})
 			},

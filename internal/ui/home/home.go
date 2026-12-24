@@ -124,9 +124,12 @@ var (
 		s.Gap(theme.GridGap),
 		s.Align(s.Start),
 	)
+	// One column on an upright phone, two when it is held sideways.
 	cardListMobileStyle = s.Of(
 		s.Width(s.Fill),
+		s.Columns(s.RepeatAutoFill(s.Fr(1).Min(280))),
 		s.Gap(theme.GridGap),
+		s.Align(s.Start),
 	)
 	statusCardHoverRing = s.Hover(
 		s.BorderWidth(1),
@@ -153,9 +156,7 @@ func Page(app *state.AppState) ui.Element {
 		hist.recordAll(app.MetricsByMachine.Get())
 	})
 
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(ui.Current().Size().Get().Width)
-	})
+	isCompact := ui.NewMemo(theme.Compact)
 
 	selectedKey := func() uuid.UUID {
 		if id := app.SelectedMachineID.Get(); id != nil {
@@ -204,7 +205,7 @@ func Page(app *state.AppState) ui.Element {
 		}
 		machines := app.Machines.Peek()
 		if len(machines) == 0 {
-			app.ShowToast("No servers to refresh", theme.ToneNeutral)
+			app.ShowToast(localText(app, "No servers to refresh", "没有可刷新的服务器"), theme.ToneNeutral)
 			return
 		}
 		uiCtx := ui.Current()
@@ -242,7 +243,7 @@ func Page(app *state.AppState) ui.Element {
 				} else if errCnt > 0 {
 					tone = theme.ToneWarn
 				}
-				app.ShowToast(fmt.Sprintf("Refreshed %d/%d servers", okCnt, len(machines)), tone)
+				app.ShowToast(fmt.Sprintf(localText(app, "Refreshed %d/%d servers", "已刷新 %d/%d 台服务器"), okCnt, len(machines)), tone)
 			})
 		}()
 	}
@@ -265,12 +266,28 @@ func Page(app *state.AppState) ui.Element {
 			}
 			if isCompact.Peek() {
 				if len(groups) > 0 {
-					theme.Picker(groupFilter, opts).Style(s.MinWidth(0), s.MaxWidth(190), s.Overflow(s.Clip))
+					theme.ChipRow(func() {
+						for _, opt := range opts {
+							theme.Chip(opt.Label, "", func() bool { return effectiveGroup.Get() == opt.Value }, func() { groupFilter.Set(opt.Value) })
+						}
+					})
 				}
 				return
 			}
 			theme.Tabs(groupFilter, opts)
 		})
+	}
+
+	liveText := func() string {
+		if !app.Preferences.Get().LiveMonitorEnabled {
+			return app.T(i18n.KeyHomeMonitorOff)
+		}
+		total := len(app.Machines.Get())
+		live := len(app.MetricsByMachine.Get())
+		if refreshingAll.Get() {
+			return app.T(i18n.KeyHomeRefreshing)
+		}
+		return app.Tf(i18n.KeyHomeLiveCount, live, total)
 	}
 
 	livePill := func() {
@@ -295,17 +312,7 @@ func Page(app *state.AppState) ui.Element {
 				}
 				return theme.ToneAccent
 			}, 6)
-			ui.Text(func() string {
-				if !app.Preferences.Get().LiveMonitorEnabled {
-					return app.T(i18n.KeyHomeMonitorOff)
-				}
-				total := len(app.Machines.Get())
-				live := len(app.MetricsByMachine.Get())
-				if refreshingAll.Get() {
-					return app.T(i18n.KeyHomeRefreshing)
-				}
-				return app.Tf(i18n.KeyHomeLiveCount, live, total)
-			}).Style(
+			ui.Text(liveText).Style(
 				s.FontSize(theme.FontCaption),
 				s.FontWeight(s.Medium),
 				theme.FTabular,
@@ -335,47 +342,30 @@ func Page(app *state.AppState) ui.Element {
 				compact bool
 				loc     i18n.Locale
 			}) {
-				compact := tk.compact
 				loc := tk.loc
-				if !compact {
-					theme.Toolbar(theme.ToolbarSpec{
-						Leading: groupSwitcher,
-						Trailing: func() {
-							livePill()
-							theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyHomeRefreshAll), theme.ButtonGhost, theme.ButtonRegular, refreshAll)
-						},
-						Primary: &theme.ToolbarAction{
-							Title:   app.TLoc(loc, i18n.KeyHomeNewServer),
-							Icon:    theme.IconPlus,
-							Primary: true,
-							OnClick: func() { app.OpenServerEditor(nil) },
-						},
-						Search:       searchQuery,
-						SearchPrompt: app.TLoc(loc, i18n.KeyHomeSearchServers),
-					})
-					return
+				refresh := func() {
+					theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyHomeRefreshAll), theme.ButtonGhost, theme.ButtonRegular, refreshAll)
 				}
-				// Compact mobile top controls: search + refresh + new server + group menu.
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.PaddingX(theme.S4),
-					s.PaddingTop(theme.S3),
-					s.PaddingBottom(theme.S2),
-					s.Gap(theme.S2),
-				).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-						ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							theme.SearchField(searchQuery, app.TLoc(loc, i18n.KeyHomeSearchServers), 0)
-						})
-						theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyHomeRefreshAll), theme.ButtonGhost, theme.ButtonRegular, refreshAll)
-						theme.IconButton(theme.IconPlus, app.TLoc(loc, i18n.KeyHomeNewServer), theme.ButtonPrimary, theme.ButtonRegular, func() {
-							app.OpenServerEditor(nil)
-						})
-					})
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-						groupSwitcher()
+				theme.Toolbar(theme.ToolbarSpec{
+					Leading: groupSwitcher,
+					Trailing: func() {
 						livePill()
-					})
+						refresh()
+					},
+					Primary: &theme.ToolbarAction{
+						Title:   app.TLoc(loc, i18n.KeyHomeNewServer),
+						Icon:    theme.IconPlus,
+						Primary: true,
+						OnClick: func() { app.OpenServerEditor(nil) },
+					},
+					Search:       searchQuery,
+					SearchPrompt: app.TLoc(loc, i18n.KeyHomeSearchServers),
+					Compact: &theme.CompactBar{
+						Title:    func() string { return app.T(i18n.KeyNavHome) },
+						Subtitle: liveText,
+						Trailing: refresh,
+						Below:    groupSwitcher,
+					},
 				})
 			})
 		})
@@ -507,12 +497,12 @@ func renderStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.
 			defer cancel()
 			if _, err := app.RefreshMetrics(ctx, mid, domain.MonitorScopeFull); err != nil {
 				uiCtx.Post(func() {
-					app.ShowToast("Refresh failed: "+err.Error(), theme.ToneDanger)
+					app.ShowToast(localText(app, "Refresh failed: ", "刷新失败：")+err.Error(), theme.ToneDanger)
 				})
 				return
 			}
 			uiCtx.Post(func() {
-				app.ShowToast("Updated "+baseName, theme.ToneOK)
+				app.ShowToast(localText(app, "Updated ", "已更新 ")+baseName, theme.ToneOK)
 			})
 		}()
 	}
@@ -623,6 +613,33 @@ func renderStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.
 					}).Style(theme.FHelp, s.SingleLine(true))
 				})
 			})
+
+			// On phones the card itself opens the details, so only connecting
+			// keeps a button; the rest is in the "…" menu.
+			if compact {
+				ui.Row().Style(s.Align(s.Center), s.Shrink(0), s.Gap(theme.S1), s.MarginRight(-theme.S2), s.MarginY(-theme.S1)).Children(func() {
+					ui.ButtonBase().Label(func() string { return localTextReactive(app, "Connect to ", "连接 ") + baseName }).Style(
+						s.Width(theme.TouchTarget),
+						s.Height(theme.TouchTarget),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.Pressed(s.Opacity(0.6)),
+					).OnClick(func() { app.OpenTerminalForMachine(mid) }).Children(func() {
+						ui.Box().Style(
+							s.Width(theme.TouchSmallHeight),
+							s.Height(theme.TouchSmallHeight),
+							s.Radius(theme.RadiusPill),
+							s.Background(theme.CAccentFill),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+						).Children(func() { theme.Icon(theme.IconSquareTerminal, 18, theme.CAccent) })
+					})
+					theme.MoreButton(func() string { return localTextReactive(app, "More actions for ", "更多操作：") + baseName }, buildCardMenu)
+				})
+				return
+			}
 
 			// Round Lucide icon action buttons (22×22 small controls).
 			ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
@@ -828,6 +845,22 @@ func renderStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.
 		lastClick = now
 		selectCard()
 	})
+}
+
+// localText picks copy that only the home pages use, for event handlers.
+func localText(app *state.AppState, en, zh string) string {
+	if app.Locale.Peek() == i18n.LocaleZHCN {
+		return zh
+	}
+	return en
+}
+
+// localTextReactive is localText for text that follows the language setting.
+func localTextReactive(app *state.AppState, en, zh string) string {
+	if app.Locale.Get() == i18n.LocaleZHCN {
+		return zh
+	}
+	return en
 }
 
 func renderGaugeSlot(caption string, gauge func()) {

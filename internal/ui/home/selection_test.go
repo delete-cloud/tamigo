@@ -126,7 +126,7 @@ func TestHomeDesktopCardSelection(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
-func TestHomeCompactGroupMenu(t *testing.T) {
+func TestHomeCompactGroupsAndCardActions(t *testing.T) {
 	app := newTestAppState(t)
 	for _, m := range []domain.Machine{
 		{ID: uuid.New(), Name: "alpha", RemotePort: "22", RemoteAddress: "10.0.0.1", Group: "East"},
@@ -142,18 +142,47 @@ func TestHomeCompactGroupMenu(t *testing.T) {
 	defer tt.Close()
 	tt.SetSystemMenus(true)
 	tt.Frame()
-	if err := tt.Click("All"); err != nil {
-		t.Fatal(err)
+	for _, chip := range []string{"All", "East", "West"} {
+		if r, ok := tt.Find(chip); !ok || r.H < 36 {
+			t.Fatalf("group chip %q missing or too small: %+v in %v", chip, r, tt.Texts())
+		}
 	}
-	if got := tt.Menu(); !slices.Equal(got, []string{"All", "East", "West"}) {
-		t.Fatalf("unexpected menu %v", got)
-	}
-	if err := tt.ChooseMenuItem("West"); err != nil {
+	if err := tt.Click("West"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
 	if texts := tt.Texts(); !slices.Contains(texts, "BETA") || slices.Contains(texts, "ALPHA") {
 		t.Fatalf("wrong compact filter %v", texts)
+	}
+	if err := tt.Click("All"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if texts := tt.Texts(); !slices.Contains(texts, "BETA") || !slices.Contains(texts, "ALPHA") {
+		t.Fatalf("All did not reset the filter: %v", texts)
+	}
+
+	// A card's own buttons are the frequent action and a menu with the rest.
+	for _, label := range []string{"Connect to alpha", "More actions for alpha"} {
+		if r, ok := tt.Find(label); !ok || r.W < 44 || r.H < 44 {
+			t.Fatalf("%q is not a full touch target: %+v", label, r)
+		}
+	}
+	if err := tt.Click("More actions for alpha"); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []string{"Open Terminal", "Open Files", "Open Live Monitor", "Edit Server"} {
+		if !slices.Contains(tt.Menu(), item) {
+			t.Fatalf("menu is missing %q: %v", item, tt.Menu())
+		}
+	}
+	tt.CloseMenu()
+	if err := tt.Click("Connect to alpha"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if len(app.ConsumeTerminalRequests()) != 1 || app.SelectedMachineID.Peek() != nil {
+		t.Fatal("Connect should open a terminal and nothing else")
 	}
 	assertNoReactiveBugs(t, tt)
 }

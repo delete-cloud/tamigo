@@ -30,6 +30,8 @@ type forwardsController struct {
 	targetHost  *ui.Signal[string]
 	targetPort  *ui.Signal[string]
 	editorErr   *ui.Signal[string]
+
+	confirm *ui.Signal[*theme.Confirm]
 }
 
 func newForwardsController(app *state.AppState) *forwardsController {
@@ -45,6 +47,7 @@ func newForwardsController(app *state.AppState) *forwardsController {
 		targetHost:  ui.NewSignal("127.0.0.1"),
 		targetPort:  ui.NewSignal("80"),
 		editorErr:   ui.NewSignal(""),
+		confirm:     ui.NewSignal[*theme.Confirm](nil),
 	}
 }
 
@@ -85,18 +88,18 @@ func (c *forwardsController) openEdit(pf domain.PortForward) {
 func (c *forwardsController) save(startAfter bool) {
 	bindPort, err := strconv.Atoi(strings.TrimSpace(c.bindPort.Peek()))
 	if err != nil {
-		c.editorErr.Set("Bind port must be a valid integer (1-65535)")
+		c.editorErr.Set(text(c.app, "Bind port must be a valid integer (1-65535)", "监听端口必须是 1-65535 的整数"))
 		return
 	}
 	targetPort, err := strconv.Atoi(strings.TrimSpace(c.targetPort.Peek()))
 	if err != nil {
-		c.editorErr.Set("Target port must be a valid integer (1-65535)")
+		c.editorErr.Set(text(c.app, "Target port must be a valid integer (1-65535)", "目标端口必须是 1-65535 的整数"))
 		return
 	}
 	rawMID := strings.TrimSpace(c.machineID.Peek())
 	mid, err := uuid.Parse(rawMID)
 	if err != nil || mid == uuid.Nil {
-		c.editorErr.Set("Select a target SSH server for this port forward")
+		c.editorErr.Set(text(c.app, "Select a target SSH server for this port forward", "请选择用于转发的 SSH 服务器"))
 		return
 	}
 
@@ -122,7 +125,7 @@ func (c *forwardsController) save(startAfter bool) {
 	}
 	c.editorErr.Set("")
 	c.editorOpen.Set(false)
-	c.app.ShowToast("Saved port forward rule", theme.ToneOK)
+	c.app.ShowToast(text(c.app, "Saved port forward rule", "已保存端口转发"), theme.ToneOK)
 
 	if startAfter {
 		c.startForwardAsync(pf.ID)
@@ -134,7 +137,7 @@ func (c *forwardsController) startForwardAsync(id uuid.UUID) {
 	go func() {
 		if err := c.app.StartPortForward(context.Background(), id); err != nil {
 			uiCtx.Post(func() {
-				c.app.ShowToast("Start tunnel failed: "+err.Error(), theme.ToneDanger)
+				c.app.ShowToast(text(c.app, "Start tunnel failed: ", "启动隧道失败：")+err.Error(), theme.ToneDanger)
 			})
 		}
 	}()
@@ -148,7 +151,7 @@ func (c *forwardsController) toggleForward(id uuid.UUID) {
 	}
 	if st == tunnel.StateActive || st == tunnel.StateStarting {
 		if err := c.app.StopPortForward(id); err != nil {
-			c.app.ShowToast("Stop tunnel failed: "+err.Error(), theme.ToneDanger)
+			c.app.ShowToast(text(c.app, "Stop tunnel failed: ", "停止隧道失败：")+err.Error(), theme.ToneDanger)
 		}
 		return
 	}
@@ -165,7 +168,7 @@ func (c *forwardsController) stopAll() {
 		}
 	}
 	if stopped > 0 {
-		c.app.ShowToast(fmt.Sprintf("Stopped %d active tunnel(s)", stopped), theme.ToneOK)
+		c.app.ShowToast(fmt.Sprintf(text(c.app, "Stopped %d active tunnel(s)", "已停止 %d 条隧道"), stopped), theme.ToneOK)
 	}
 }
 
@@ -173,10 +176,10 @@ func (c *forwardsController) duplicateForward(pf domain.PortForward) {
 	cp := pf.SyncContent()
 	cp.ID = uuid.New()
 	if err := c.app.SavePortForward(cp); err != nil {
-		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
+		c.app.ShowToast(text(c.app, "Duplicate failed: ", "复制副本失败：")+err.Error(), theme.ToneDanger)
 		return
 	}
-	c.app.ShowToast("Duplicated port forward", theme.ToneOK)
+	c.app.ShowToast(text(c.app, "Duplicated port forward", "已复制端口转发"), theme.ToneOK)
 }
 
 func (c *forwardsController) machineNameFor(pf domain.PortForward) string {
@@ -227,7 +230,7 @@ func (c *forwardsController) page() ui.Element {
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
@@ -244,10 +247,24 @@ func (c *forwardsController) page() ui.Element {
 				},
 				Search:       c.query,
 				SearchPrompt: c.app.TLoc(loc, i18n.KeyForwardsSearch),
+				Compact: &theme.CompactBar{
+					Title: func() string { return c.app.TLoc(loc, i18n.KeyNavPortForwards) },
+					Subtitle: func() string {
+						if n := c.activeCount(); n > 0 {
+							return fmt.Sprintf(agentText(loc, "%d running", "%d 条运行中"), n)
+						}
+						return ""
+					},
+					Trailing: func() {
+						ui.Show(func() bool { return c.activeCount() > 0 }, func() {
+							theme.IconButton(theme.IconCircleStop, agentText(loc, "Stop All Tunnels", "停止全部隧道"), theme.ButtonGhost, theme.ButtonRegular, c.stopAll)
+						})
+					},
+				},
 			}
 
 			theme.PageScaffold("", tb, true, func() {
-				theme.PageTitle(c.app.TLoc(loc, i18n.KeyNavPortForwards), "")
+				theme.DesktopPageTitle(c.app.TLoc(loc, i18n.KeyNavPortForwards))
 			}, func() {
 				ui.Show(func() bool { return len(c.app.PortForwards.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
@@ -268,7 +285,7 @@ func (c *forwardsController) page() ui.Element {
 						)
 					}, func() {
 						ui.Show(isCompact, func() {
-							c.compactCards(filteredMemo)
+							c.compactCards(loc, filteredMemo)
 						}, func() {
 							c.desktopTable(filteredMemo)
 						})
@@ -278,6 +295,7 @@ func (c *forwardsController) page() ui.Element {
 		})
 
 		c.editorDialog()
+		theme.ConfirmDialog(c.confirm)
 	})
 }
 
@@ -389,7 +407,7 @@ func (c *forwardsController) desktopRow(pf domain.PortForward) {
 		// Live tabular connections & bytes stats
 		ui.Column().Style(s.Width(210), s.Shrink(0), s.Gap(1)).Children(func() {
 			ui.Text(func() string {
-				return formatTunnelStatsLine(statusFn())
+				return c.statsLine(statusFn())
 			}).Style(
 				s.FontSize(theme.FontCode),
 				theme.FTabular,
@@ -423,68 +441,7 @@ func (c *forwardsController) desktopRow(pf domain.PortForward) {
 				c.openEdit(rule)
 			})
 			theme.IconButton(theme.IconTrash, "Delete", theme.ButtonGhost, theme.ButtonSmall, func() {
-				if err := c.app.DeletePortForward(rule.ID); err != nil {
-					c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-					return
-				}
-				c.app.ShowToast("Deleted port forward", theme.ToneOK)
-			})
-		})
-	})
-}
-
-func (c *forwardsController) compactCards(filteredMemo *ui.Memo[[]domain.PortForward]) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-		ui.For(filteredMemo, func(pf domain.PortForward) uuid.UUID { return pf.ID }, func(pf domain.PortForward) {
-			rule := pf
-			machineName := c.machineNameFor(rule)
-			dirLabel, dirIcon, dirStyle := forwardDirectionBadge(rule.ForwardOrientation)
-			statusFn := func() tunnel.TunnelStatus {
-				m := c.app.ForwardStatuses.Get()
-				if ts, ok := m[rule.ID]; ok {
-					return ts
-				}
-				return tunnel.TunnelStatus{ID: rule.ID, State: tunnel.StateStopped}
-			}
-			isRunning := func() bool {
-				st := statusFn().State
-				return st == tunnel.StateActive || st == tunnel.StateStarting
-			}
-
-			theme.Card(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-						theme.StatusDotHalo(func() theme.Tone { return tunnelTone(statusFn().State) })
-						theme.Tag(dirLabel, dirIcon, dirStyle)
-						ui.Text(fmt.Sprintf(":%d", rule.BindPort)).Style(theme.FCode, s.FontWeight(s.Semibold), theme.FTabular)
-					})
-					theme.SmallButton(func() string {
-						if isRunning() {
-							return "Stop"
-						}
-						return "Start"
-					}, theme.ButtonPrimary, func() {
-						c.toggleForward(rule.ID)
-					})
-				})
-
-				ui.Text(fmt.Sprintf("→ %s → %s:%d", machineName, rule.TargetHost, rule.TargetPort)).Style(theme.FCode)
-
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-					ui.Text(func() string { return formatTunnelStatsLine(statusFn()) }).Style(theme.FHelp, theme.FTabular)
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-						theme.IconButton(theme.IconPencil, "Edit", theme.ButtonGhost, theme.ButtonSmall, func() {
-							c.openEdit(rule)
-						})
-						theme.IconButton(theme.IconTrash, "Delete", theme.ButtonGhost, theme.ButtonSmall, func() {
-							if err := c.app.DeletePortForward(rule.ID); err != nil {
-								c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-								return
-							}
-							c.app.ShowToast("Deleted port forward", theme.ToneOK)
-						})
-					})
-				})
+				c.deleteForward(rule)
 			})
 		})
 	})
@@ -492,32 +449,28 @@ func (c *forwardsController) compactCards(filteredMemo *ui.Memo[[]domain.PortFor
 
 func (c *forwardsController) buildForwardContextMenu(m *ui.Menu, rule domain.PortForward) {
 	pf := rule
-	m.Item("Edit…").Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+	m.Item(text(c.app, "Edit…", "编辑…")).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
 		c.openEdit(pf)
 	})
-	m.Item("Duplicate").Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+	m.Item(c.app.TPeek(i18n.KeyCommonDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
 		c.duplicateForward(pf)
 	})
 	if cmd := c.sshForwardCommand(pf); cmd != "" {
-		m.Item("Copy SSH Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		m.Item(text(c.app, "Copy SSH Command", "复制 SSH 命令")).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
 			ui.Current().WriteClipboard(cmd)
-			c.app.ShowToast("Copied SSH command", theme.ToneOK)
+			c.app.ShowToast(text(c.app, "Copied SSH command", "已复制 SSH 命令"), theme.ToneOK)
 		})
 	}
 	m.Separator()
-	m.Item("Delete").Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
-		if err := c.app.DeletePortForward(pf.ID); err != nil {
-			c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-			return
-		}
-		c.app.ShowToast("Deleted port forward", theme.ToneOK)
+	m.Item(c.app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		c.deleteForward(pf)
 	})
 }
 
 func (c *forwardsController) editorDialog() {
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
@@ -600,9 +553,9 @@ func (c *forwardsController) editorDialog() {
 						// Dynamic route hint matching Tamio PortForwardEditorSheet lead
 						ui.Text(func() string {
 							if c.orientation.Get() == domain.ForwardRemote {
-								return "Server :port → this device → target"
+								return agentText(loc, "Server :port → this device → target", "服务器 :端口 → 本机 → 目标")
 							}
-							return "This device :port → server → target"
+							return agentText(loc, "This device :port → server → target", "本机 :端口 → 服务器 → 目标")
 						}).Style(theme.SubtitleStyle)
 
 						ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
@@ -619,31 +572,25 @@ func (c *forwardsController) editorDialog() {
 							}, true)
 						})
 
-						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-							ui.Column().Style(s.Width(120), s.Shrink(0)).Children(func() {
-								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsBindPort), func() {
-									theme.TextField(c.bindPort, "8080", true).Label("Bind Port")
-								})
+						fieldPair(120, 0, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsBindPort), func() {
+								theme.TextField(c.bindPort, "8080", true).Keyboard(ui.KeyboardNumber).Label("Bind Port")
 							})
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.DynamicOn(c.machinesDigest, func(_ string) {
-									fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsThrough), func() {
-										theme.Picker(c.machineID, c.machinePickerOptions()).Style(s.Width(s.Fill))
-									})
+						}, func() {
+							ui.DynamicOn(c.machinesDigest, func(_ string) {
+								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsThrough), func() {
+									theme.Picker(c.machineID, c.machinePickerOptions()).Style(s.Width(s.Fill))
 								})
 							})
 						})
 
-						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetHost), func() {
-									theme.TextField(c.targetHost, "127.0.0.1", true).Label("Target Host")
-								})
+						fieldPair(0, 120, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetHost), func() {
+								theme.TextField(c.targetHost, "127.0.0.1", true).Keyboard(ui.KeyboardURL).Label("Target Host")
 							})
-							ui.Column().Style(s.Width(120), s.Shrink(0)).Children(func() {
-								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetPort), func() {
-									theme.TextField(c.targetPort, "80", true).Label("Target Port")
-								})
+						}, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetPort), func() {
+								theme.TextField(c.targetPort, "80", true).Keyboard(ui.KeyboardNumber).Label("Target Port")
 							})
 						})
 

@@ -48,6 +48,7 @@ var (
 		s.Justify(s.SpaceBetween),
 		s.Gap(theme.S2),
 		s.Background(theme.CFill10),
+		s.When(theme.Compact, s.Height(52)),
 	)
 	statusBarStyle = s.Of(
 		s.Width(s.Fill),
@@ -99,6 +100,7 @@ var (
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CRowHover)),
 		s.Pressed(s.Background(theme.CFill10)),
+		s.When(theme.Compact, s.Height(56)),
 	)
 	tofuCardBaseStyle = s.Of(
 		s.Width(s.Fill),
@@ -110,6 +112,8 @@ var (
 		s.BorderWidth(0.5),
 		s.BorderColor(theme.CHairlineSolid),
 		s.Shadow(s.BoxShadow{Y: 12, Blur: 40, Color: s.RGBA(0, 0, 0, 0.24)}),
+		s.Shrink(0),
+		s.When(theme.Compact, s.Padding(theme.S4), s.Gap(theme.S3)),
 	)
 	serverToolOptions = []theme.Option[state.ServerTool]{
 		{Value: state.ToolTerminal, Label: "Terminal", Icon: theme.IconSquareTerminal},
@@ -248,16 +252,24 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 	}
 
 	isCompact := func() bool {
-		return theme.IsCompact(uiCtx.Size().Get().Width)
+		return theme.IsCompactSize(uiCtx.Size().Get())
 	}
+
+	picker := ui.NewSignal(false) // the phone's page for choosing a session or server
+	hasTab := ui.NewMemo(func() bool { return activeTabReactive(ctrl) != nil })
 
 	return ui.ZStack().Style(pageRootStyle).Children(func() {
 		ui.Column().Style(pageRootStyle).Children(func() {
-			renderTerminalToolbar(app, ctrl, toolSig, isCompact)
-			renderQuickConnectPanel(app, ctrl, isCompact)
+			ui.DynamicOn(hasTab.Get, func(has bool) {
+				renderTerminalToolbar(app, ctrl, toolSig, isCompact, compactBar(app, ctrl, toolSig, has, picker))
+			})
+			ui.Show(func() bool { return !isCompact() }, func() {
+				renderQuickConnectPanel(app, ctrl)
+			})
 			renderTerminalStage(app, ctrl, uiCtx, isCompact)
 		})
 		renderCloseConfirmModal(app, ctrl)
+		renderPhonePicker(app, ctrl, picker)
 	})
 }
 
@@ -298,8 +310,9 @@ func resolveSessionMachineIDPeek(app *state.AppState, ctrl *Controller) uuid.UUI
 	return uuid.Nil
 }
 
-func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], isCompact func() bool) {
+func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], isCompact func() bool, compact *theme.CompactBar) {
 	theme.Toolbar(theme.ToolbarSpec{
+		Compact: compact,
 		Leading: func() {
 			ui.Show(func() bool { return activeTabReactive(ctrl) != nil }, func() {
 				theme.StatusDotHalo(func() theme.Tone {
@@ -480,16 +493,11 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 	})
 }
 
-func renderQuickConnectPanel(app *state.AppState, ctrl *Controller, isCompact func() bool) {
+func renderQuickConnectPanel(app *state.AppState, ctrl *Controller) {
 	ui.Show(func() bool { return ctrl.QuickConnect.Get() }, func() {
 		ui.Column().Style(
 			s.Width(s.Fill),
-			s.PaddingX(func() float32 {
-				if isCompact() {
-					return theme.S3
-				}
-				return theme.S6
-			}),
+			s.PaddingX(theme.S6),
 			s.PaddingBottom(theme.S2),
 		).Children(func() {
 			theme.Box(func() {
@@ -619,7 +627,10 @@ func renderTerminalStage(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact func() bool) {
 	ui.Column().Style(viewportColStyle).Children(func() {
 		// Empty state when no terminal tabs are open.
-		ui.Show(func() bool { return len(ctrl.Tabs.Get()) == 0 }, func() {
+		ui.Show(func() bool { return len(ctrl.Tabs.Get()) == 0 && isCompact() }, func() {
+			renderPhoneEmptyState(app, ctrl)
+		})
+		ui.Show(func() bool { return len(ctrl.Tabs.Get()) == 0 && !isCompact() }, func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Grow(1),
@@ -700,7 +711,7 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 							return tab.Status.Get() == StatusDisconnected && tab.HostKeyPrompt.Get() == nil
 						}, func() {
 							ui.Row().Style(disconnectedBannerStyle).Children(func() {
-								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0)).Children(func() {
 									theme.Icon(theme.IconPlug, 13, theme.CTerminalMuted)
 									ui.Text(func() string {
 										closedLabel := tr(app, i18n.KeyTerminalConnClosed)
@@ -758,10 +769,10 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 										})
 									})
 									ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
-										theme.Button("Close Session", theme.ButtonSecondary, func() {
+										theme.Button(func() string { return tr(app, i18n.KeyTerminalCloseSession) }, theme.ButtonSecondary, func() {
 											ctrl.CloseTab(tab.ID)
 										})
-										theme.ButtonWith("Reconnect", theme.IconRotateCW, theme.ButtonPrimary, theme.ButtonRegular, func() {
+										theme.ButtonWith(func() string { return tr(app, i18n.KeyCommonReconnect) }, theme.IconRotateCW, theme.ButtonPrimary, theme.ButtonRegular, func() {
 											ctrl.ReconnectTab(tab.ID)
 										})
 									})
@@ -771,7 +782,10 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 					})
 
 					// Tamio 24pt bottom status bar: OSC 7 CWD sync pill left + live CPU/Mem/Net telemetry right.
-					renderTerminalStatusBar(app, ctrl, tab)
+					// On phones the header says it and the line goes to the terminal.
+					ui.Show(func() bool { return !isCompact() }, func() {
+						renderTerminalStatusBar(app, ctrl, tab)
+					})
 				})
 			})
 		})
@@ -867,9 +881,14 @@ func renderHostKeyPrompt(app *state.AppState, ctrl *Controller, tab *Tab) {
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Grow(1),
+		s.MinHeight(0),
 		s.Padding(theme.S6),
 		s.Align(s.Center),
 		s.Justify(s.Center),
+		// Fingerprints wrap on phones and the card outgrows a sideways one:
+		// it starts at the top there and scrolls to its buttons.
+		s.Overflow(s.Scroll),
+		s.When(theme.Compact, s.Padding(theme.S3), s.Justify(s.Start)),
 	).Children(func() {
 		ui.Column().Style(
 			tofuCardBaseStyle,
@@ -1085,6 +1104,8 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 	}
 	ui.Show(func() bool { return ctrl.SnippetDrawer.Get() }, func() {
 		ui.Show(isCompact, func() {
+			// Android's Back closes the drawer before it leaves the page.
+			ui.Shortcut(0, ui.KeyBack, func() { ctrl.SnippetDrawer.Set(false) })
 			ui.Column().Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -1166,13 +1187,23 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 									name = "Untitled"
 								}
 								preview := snippetFirstLine(snippet.Code)
+								// On phones the drawer covers the terminal, so it closes to show
+								// the result, and only the play button runs a command: a finger
+								// resting on the list must not start one on a server.
+								compact := theme.IsCompactSize(ui.Current().Size().Peek())
+								run := func() {
+									if err := ctrl.SendSnippet(snippet.Code); err == nil && compact {
+										ctrl.SnippetDrawer.Set(false)
+									}
+								}
+								insert := func() {
+									if err := ctrl.InsertSnippet(snippet.Code); err == nil && compact {
+										ctrl.SnippetDrawer.Set(false)
+									}
+								}
 								row := ui.Row().Style(snippetRowStyle).ContextMenu(func(m *ui.Menu) {
-									m.Item("Run").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
-										_ = ctrl.SendSnippet(snippet.Code)
-									})
-									m.Item("Insert Without Running").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
-										_ = ctrl.InsertSnippet(snippet.Code)
-									})
+									m.Item(trPeek(app, i18n.KeyTerminalRun)).Icon(theme.MenuIcon(theme.IconPlay)).OnClick(run)
+									m.Item(trPeek(app, i18n.KeyTerminalInsertOnly)).Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(insert)
 									m.Item("Copy Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
 										if uiCtx != nil {
 											uiCtx.Clipboard().SetText(snippet.Code)
@@ -1190,14 +1221,14 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 											s.SingleLine(true),
 										)
 									})
-									playBtn := theme.IconButton(theme.IconPlay, "Run "+name, theme.ButtonGhost, theme.ButtonSmall, func() {
-										_ = ctrl.SendSnippet(snippet.Code)
-									})
+									playBtn := theme.IconButton(theme.IconPlay, "Run "+name, theme.ButtonGhost, theme.ButtonSmall, run)
 									playBtn.Style(s.TextColor(theme.CAccent))
 								})
-								row.OnClick(func() {
-									_ = ctrl.SendSnippet(snippet.Code)
-								})
+								if compact {
+									row.OnClick(insert)
+								} else {
+									row.OnClick(run)
+								}
 							})
 						})
 					})

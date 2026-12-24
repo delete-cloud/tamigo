@@ -18,16 +18,43 @@ import (
 var (
 	monitorGridStyle = s.Of(
 		s.Width(s.Fill),
-		s.Columns(s.RepeatAutoFill(s.Fr(1).Min(360))),
+		s.Columns(func() s.TrackList {
+			if theme.Compact() {
+				return monitorTracksPhone
+			}
+			return monitorTracks
+		}),
 		s.Gap(theme.S4),
 		s.Align(s.Start),
 	)
+	monitorTracks        = s.RepeatAutoFill(s.Fr(1).Min(360))
+	monitorTracksPhone   = s.RepeatAutoFill(s.Fr(1).Min(300)) // fits a 360pt screen less its padding
+	monitorFactsPhone    = s.Repeat(2, s.Fr(1))
 	monitorCoreGridStyle = s.Of(
 		s.Width(s.Fill),
 		s.Columns(s.RepeatAutoFill(s.Fr(1).Min(44))),
 		s.Gap(6),
 	)
 )
+
+type monitorFactsKey struct {
+	loc     i18n.Locale
+	compact bool
+}
+
+func needsMonitorRefresh(app *state.AppState, machineID uuid.UUID) bool {
+	prefs := app.Preferences.Peek()
+	if machineID == uuid.Nil || !prefs.LiveMonitorEnabled {
+		return false
+	}
+	m, ok := app.MachineByID(machineID)
+	if !ok || !MachineHasCredentials(m) {
+		return false
+	}
+	cached := app.MetricsByMachine.Peek()[machineID]
+	interval := time.Duration(max(1, prefs.MonitorIntervalSeconds)) * time.Second
+	return cached == nil || (!cached.CollectedAt.IsZero() && time.Since(cached.CollectedAt) > interval)
+}
 
 // MonitorPage renders the full-page per-server Live Monitor dashboard
 // (Tamio's MonitorDashboard + MonitorCards) with the 52pt toolbar switching
@@ -42,7 +69,8 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 	toolSel := ui.NewSignal(state.ToolMonitor)
 	showCores := ui.NewSignal(false)
 	showSwap := ui.NewSignal(false)
-	refreshing := ui.NewSignal(false)
+	refreshOnMount := needsMonitorRefresh(app, machineID)
+	refreshing := ui.NewSignal(refreshOnMount)
 	hist := newHistoryStore()
 
 	ui.Effect(func() {
@@ -58,24 +86,17 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 
 	// Trigger an initial background full-scope refresh on mount when live monitoring is
 	// enabled, credentials exist, and no recent snapshot is cached yet.
-	if machineID != uuid.Nil && app.Preferences.Peek().LiveMonitorEnabled {
-		if m, ok := app.MachineByID(machineID); ok && MachineHasCredentials(m) {
-			cached := app.MetricsByMachine.Peek()[machineID]
-			interval := time.Duration(max(1, app.Preferences.Peek().MonitorIntervalSeconds)) * time.Second
-			if cached == nil || (!cached.CollectedAt.IsZero() && time.Since(cached.CollectedAt) > interval) {
-				uiCtx := ui.Current()
-				refreshing.Set(true)
-				mountCtx, cancelMount := context.WithTimeout(context.Background(), 20*time.Second)
-				ui.OnCleanup(cancelMount)
-				go func() {
-					defer cancelMount()
-					_, _ = app.RefreshMetricsBackground(mountCtx, machineID, domain.MonitorScopeFull)
-					if uiCtx != nil {
-						uiCtx.Post(func() { refreshing.Set(false) })
-					}
-				}()
+	if refreshOnMount {
+		uiCtx := ui.Current()
+		mountCtx, cancelMount := context.WithTimeout(context.Background(), 20*time.Second)
+		ui.OnCleanup(cancelMount)
+		go func() {
+			defer cancelMount()
+			_, _ = app.RefreshMetricsBackground(mountCtx, machineID, domain.MonitorScopeFull)
+			if uiCtx != nil {
+				uiCtx.Post(func() { refreshing.Set(false) })
 			}
-		}
+		}()
 	}
 
 	findMachine := func() (domain.Machine, bool) {
@@ -143,9 +164,39 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 				app.CloseMonitorForMachine(machineID)
 			})
 		},
+		Compact: &theme.CompactBar{
+			Title: func() string {
+				if m, ok := findMachine(); ok {
+					return MachineDisplayTitle(m)
+				}
+				return app.T(i18n.KeyMonitorTitle)
+			},
+			Subtitle: func() string {
+				if refreshing.Get() {
+					return app.T(i18n.KeyHomeRefreshing)
+				}
+				return app.T(i18n.KeyNavMonitor)
+			},
+			Trailing: func() {
+				ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+					theme.ToolSwitch(toolSel, []theme.Option[state.ServerTool]{
+						{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
+						{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
+						{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
+					})
+				})
+				theme.MoreButton(func() string { return app.T(i18n.KeyHomeMoreActions) }, func(m *ui.Menu) {
+					m.Item(app.TPeek(i18n.KeyMonitorRefresh)).Icon(theme.MenuIcon(theme.IconRefreshCW)).OnClick(refreshNow)
+					m.Separator()
+					m.Item(app.TPeek(i18n.KeyMonitorClose)).Icon(theme.MenuIcon(theme.IconX)).OnClick(func() {
+						app.CloseMonitorForMachine(machineID)
+					})
+				})
+			},
+		},
 	}
 
-	header := func() {
+	desktopTitle := func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S3), s.Wrap(true)).Children(func() {
 			ui.Column().Style(s.Gap(4)).Children(func() {
 				ui.Text(func() string {
@@ -177,11 +228,23 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 				})
 			})
 		})
+	}
+
+	header := func() {
+		// The phone header already names the server.
+		ui.Show(func() bool { return !theme.Compact() }, desktopTitle)
 
 		// MonitorFacts strip: Hostname | OS | Uptime | Address.
 		theme.Card(func() {
-			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
-				ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S4), s.Wrap(true)).Children(func() {
+			ui.DynamicOn(func() monitorFactsKey {
+				return monitorFactsKey{loc: app.Locale.Get(), compact: theme.Compact()}
+			}, func(k monitorFactsKey) {
+				loc := k.loc
+				layout := s.Wrap(true)
+				if k.compact {
+					layout = s.Columns(monitorFactsPhone) // two by two, so an address fits
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S4), layout).Children(func() {
 					theme.Fact(app.TLoc(loc, i18n.KeyMonitorHostname), func() string {
 						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.System.Hostname != "" {
 							return info.System.Hostname
@@ -222,7 +285,7 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 				renderMonitorLoadCard(app, machineID)
 
 				// 2. Receive & Transmit Throughput Cards (side-by-side Sparkline cards).
-				ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3), s.Align(s.Stretch)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3), s.Align(s.Stretch), s.When(theme.Compact, s.Direction(s.Vertical))).Children(func() {
 					renderThroughputCard(app, hist, machineID, true)
 					renderThroughputCard(app, hist, machineID, false)
 				})

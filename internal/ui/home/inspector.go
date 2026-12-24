@@ -214,54 +214,11 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 
 	ui.Box().Style(outerAttrs...).Children(func() {
 		ui.Column().Style(innerAttrs...).Children(func() {
-			// Header: flag + uppercased server name + action icons + Close/Back.
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.PaddingX(theme.S4),
-				s.PaddingTop(theme.S3),
-				s.Align(s.Center),
-				s.Gap(theme.S2),
-			).Children(func() {
-				if compact {
-					theme.ButtonWith(func() string { return app.T(i18n.KeyCommonBack) }, theme.IconChevronLeft, theme.ButtonGhost, theme.ButtonRegular, closeInspector)
-				}
-				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-					ui.Text(func() string {
-						if m, ok := findMachine(); ok {
-							return CountryFlag(MachineBaseName(m))
-						}
-						return ""
-					}).Style(s.FontSize(15), s.Shrink(0), s.SingleLine(true))
-					ui.Text(func() string {
-						if m, ok := findMachine(); ok {
-							return strings.ToUpper(MachineBaseName(m))
-						}
-						return machineID.String()
-					}).Style(
-						s.FontSize(theme.FontBody),
-						s.FontWeight(s.Bold),
-						s.LetterSpacing(0.3),
-						s.TextColor(s.Palette.Text),
-						s.SingleLine(true),
-					)
-				})
-				ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
-					theme.IconButton(theme.IconActivity, app.TPeek(i18n.KeyHomeOpenMonitor), theme.ButtonGhost, theme.ButtonSmall, func() {
-						app.OpenMonitorForMachine(machineID)
-					})
-					termBtn := theme.IconButton(theme.IconSquareTerminal, app.TPeek(i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonSmall, func() {
-						app.OpenTerminalForMachine(machineID)
-					})
-					termBtn.Style(s.TextColor(theme.CAccent))
-					theme.IconButton(theme.IconFolder, app.TPeek(i18n.KeyHomeOpenFiles), theme.ButtonGhost, theme.ButtonSmall, func() {
-						app.OpenSFTPForMachine(machineID)
-					})
-					theme.IconButton(theme.IconRefreshCW, app.TPeek(i18n.KeyCommonRefresh), theme.ButtonGhost, theme.ButtonSmall, refreshMetrics)
-					if !compact {
-						theme.IconButton(theme.IconX, app.TPeek(i18n.KeyCommonClose), theme.ButtonGhost, theme.ButtonSmall, closeInspector)
-					}
-				})
-			})
+			if compact {
+				inspectorMobileHeader(app, machineID, findMachine, closeInspector, refreshMetrics)
+			} else {
+				inspectorDesktopHeader(app, machineID, findMachine, closeInspector, refreshMetrics)
+			}
 
 			// 4-tab Segmented switcher: Overview | Processes | Containers | Activity.
 			ui.Box().Style(
@@ -312,6 +269,126 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 		})
 	})
 }
+
+// inspectorDesktopHeader renders flag + uppercased server name + action icons + Close.
+func inspectorDesktopHeader(app *state.AppState, machineID uuid.UUID, findMachine func() (domain.Machine, bool), closeInspector, refreshMetrics func()) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.PaddingX(theme.S4),
+		s.PaddingTop(theme.S3),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
+	).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+			ui.Text(func() string {
+				if m, ok := findMachine(); ok {
+					return CountryFlag(MachineBaseName(m))
+				}
+				return ""
+			}).Style(s.FontSize(15), s.Shrink(0), s.SingleLine(true))
+			ui.Text(func() string {
+				if m, ok := findMachine(); ok {
+					return strings.ToUpper(MachineBaseName(m))
+				}
+				return machineID.String()
+			}).Style(
+				s.FontSize(theme.FontBody),
+				s.FontWeight(s.Bold),
+				s.LetterSpacing(0.3),
+				s.TextColor(s.Palette.Text),
+				s.SingleLine(true),
+			)
+		})
+		ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
+			theme.IconButton(theme.IconActivity, app.TPeek(i18n.KeyHomeOpenMonitor), theme.ButtonGhost, theme.ButtonSmall, func() {
+				app.OpenMonitorForMachine(machineID)
+			})
+			termBtn := theme.IconButton(theme.IconSquareTerminal, app.TPeek(i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonSmall, func() {
+				app.OpenTerminalForMachine(machineID)
+			})
+			termBtn.Style(s.TextColor(theme.CAccent))
+			theme.IconButton(theme.IconFolder, app.TPeek(i18n.KeyHomeOpenFiles), theme.ButtonGhost, theme.ButtonSmall, func() {
+				app.OpenSFTPForMachine(machineID)
+			})
+			theme.IconButton(theme.IconRefreshCW, app.TPeek(i18n.KeyCommonRefresh), theme.ButtonGhost, theme.ButtonSmall, refreshMetrics)
+			theme.IconButton(theme.IconX, app.TPeek(i18n.KeyCommonClose), theme.ButtonGhost, theme.ButtonSmall, closeInspector)
+		})
+	})
+}
+
+// inspectorMobileHeader renders the page header of a server's details on a
+// phone, and under it what can be done with the server, named and thumb-sized.
+func inspectorMobileHeader(app *state.AppState, machineID uuid.UUID, findMachine func() (domain.Machine, bool), back, refreshMetrics func()) {
+	theme.Toolbar(theme.ToolbarSpec{Compact: &theme.CompactBar{
+		Title: func() string {
+			if m, ok := findMachine(); ok {
+				return MachineDisplayTitle(m)
+			}
+			return ""
+		},
+		Back: &theme.BackNav{Label: func() string { return app.T(i18n.KeyCommonBack) }, Go: back},
+	}})
+	action := func(icon theme.IconName, label i18n.Key, primary bool, onClick func()) {
+		bg, fg := theme.CFill7, s.Palette.Text
+		if primary {
+			bg, fg = theme.CAccentSolid, theme.COnAccent
+		}
+		ui.ButtonBase().Style(
+			s.Grow(1),
+			s.Width(0),
+			s.MinWidth(0),
+			s.Height(56),
+			s.Direction(s.Vertical),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Gap(3),
+			s.Radius(theme.RadiusCard),
+			s.Background(bg),
+			s.BorderWidth(0),
+			s.TextColor(fg),
+			s.Pressed(s.Opacity(0.7)),
+			// Sideways, the label goes beside the icon to save height.
+			s.When(theme.ShortWindow, s.Direction(s.Horizontal), s.Height(theme.TouchTarget), s.Gap(6)),
+		).OnClick(onClick).Children(func() {
+			theme.Icon(icon, 20, fg)
+			ui.Text(func() string { return app.T(label) }).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true), s.MaxWidth(s.Fill))
+		})
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Shrink(0), s.PaddingX(theme.S4), s.PaddingBottom(theme.S1), s.Gap(theme.S2)).Children(func() {
+		action(theme.IconSquareTerminal, i18n.KeyNavTerminal, true, func() { app.OpenTerminalForMachine(machineID) })
+		action(theme.IconFolder, i18n.KeyNavFiles, false, func() { app.OpenSFTPForMachine(machineID) })
+		action(theme.IconActivity, i18n.KeyNavMonitor, false, func() { app.OpenMonitorForMachine(machineID) })
+		action(theme.IconRefreshCW, i18n.KeyCommonRefresh, false, refreshMetrics)
+	})
+}
+
+// renderProcessRowMobile renders a process on two lines; tapping it offers
+// what can be done with it.
+func renderProcessRowMobile(proc domain.ProcessInfo, menu func(m *ui.Menu)) {
+	ui.ButtonBase().Label(fmt.Sprintf("%s, PID %d", proc.Command, proc.PID)).Style(
+		s.Width(s.Fill),
+		s.MinHeight(48),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(theme.S2),
+		s.Background(s.Transparent),
+		s.BorderWidth(0),
+		s.Pressed(s.Background(theme.CFill7)),
+	).Menu(menu).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Start), s.Gap(1)).Children(func() {
+			ui.Text(proc.Command).Style(theme.FCode, s.SingleLine(true), s.MaxWidth(s.Fill))
+			ui.Text(fmt.Sprintf("PID %d", proc.PID)).Style(theme.FHelp, theme.FTabular, s.SingleLine(true))
+		})
+		num := func(text string) {
+			ui.Text(text).Style(s.FontSize(14), theme.FTabular, s.TextColor(s.Palette.Text), s.SingleLine(true), s.Width(processNumWidth), s.TextAlign(s.End), s.Shrink(0))
+		}
+		num(fmt.Sprintf("%.1f", proc.CPU))
+		num(FormatKiB(float64(proc.RSSKiB)))
+	})
+}
+
+// processNumWidth is the width of the CPU and memory columns on phones.
+const processNumWidth = 72
 
 func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, loc i18n.Locale) {
 	if pins := app.MenuBarPins(); pins != nil {
@@ -1012,6 +1089,26 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 		return list
 	}
 
+	// On phones the banner would be off-screen above a long list, so the
+	// same question is asked in a dialog that names the process.
+	compact := theme.IsCompactSize(ui.Current().Size().Peek())
+	killConfirm := ui.NewSignal[*theme.Confirm](nil)
+	requestKill := func(proc domain.ProcessInfo, sig string) {
+		if !compact {
+			is.confirmKillSignal.Set(sig)
+			is.confirmKillPID.Set(proc.PID)
+			return
+		}
+		killConfirm.Set(&theme.Confirm{
+			Title:     app.TfLoc(loc, i18n.KeyInspectorConfirmKillPrompt, sig, proc.PID),
+			Message:   proc.Command,
+			Cancel:    app.TLoc(loc, i18n.KeyCommonCancel),
+			Action:    app.TLoc(loc, i18n.KeyInspectorConfirmKill),
+			OnConfirm: func() { executeKillProcess(app, is, machineID, proc.PID, sig) },
+		})
+	}
+	theme.ConfirmDialog(killConfirm)
+
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 		// Top bar: count + Refresh button.
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
@@ -1065,6 +1162,27 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 						return p.PID
 					}, func(p domain.ProcessInfo) {
 						proc := p
+						menu := func(m *ui.Menu) {
+							m.Item(app.TPeek(i18n.KeyInspectorCopyPID)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+								pidText := fmt.Sprintf("%d", proc.PID)
+								if uiCtx := ui.Current(); uiCtx != nil {
+									uiCtx.WriteClipboardThen(pidText, func(err error) {
+										if err != nil {
+											app.ShowToast("Copy PID failed: "+err.Error(), theme.ToneDanger)
+											return
+										}
+										app.ShowToast(app.TfPeek(i18n.KeyInspectorCopiedPID, pidText), theme.ToneOK)
+									})
+								}
+							})
+							m.Separator()
+							m.Item(app.TPeek(i18n.KeyInspectorKillTerm)).Danger().OnClick(func() { requestKill(proc, "TERM") })
+							m.Item(app.TPeek(i18n.KeyInspectorKillKill)).Danger().OnClick(func() { requestKill(proc, "KILL") })
+						}
+						if compact {
+							renderProcessRowMobile(proc, menu)
+							return
+						}
 						row := ui.Row().Style(
 							s.Width(s.Fill),
 							s.MinHeight(28),
@@ -1105,33 +1223,10 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 								s.Shrink(0),
 							)
 							theme.IconButton(theme.IconCircleStop, fmt.Sprintf("SIGTERM %d", proc.PID), theme.ButtonGhost, theme.ButtonSmall, func() {
-								is.confirmKillSignal.Set("TERM")
-								is.confirmKillPID.Set(proc.PID)
+								requestKill(proc, "TERM")
 							})
 						})
-						row.ContextMenu(func(m *ui.Menu) {
-							m.Item(app.TPeek(i18n.KeyInspectorCopyPID)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-								pidText := fmt.Sprintf("%d", proc.PID)
-								if uiCtx := ui.Current(); uiCtx != nil {
-									uiCtx.WriteClipboardThen(pidText, func(err error) {
-										if err != nil {
-											app.ShowToast("Copy PID failed: "+err.Error(), theme.ToneDanger)
-											return
-										}
-										app.ShowToast(app.TfPeek(i18n.KeyInspectorCopiedPID, pidText), theme.ToneOK)
-									})
-								}
-							})
-							m.Separator()
-							m.Item(app.TPeek(i18n.KeyInspectorKillTerm)).Danger().OnClick(func() {
-								is.confirmKillSignal.Set("TERM")
-								is.confirmKillPID.Set(proc.PID)
-							})
-							m.Item(app.TPeek(i18n.KeyInspectorKillKill)).Danger().OnClick(func() {
-								is.confirmKillSignal.Set("KILL")
-								is.confirmKillPID.Set(proc.PID)
-							})
-						})
+						row.ContextMenu(menu)
 					})
 				})
 			})
@@ -1163,6 +1258,11 @@ func renderProcHeader(label, key string, active *ui.Signal[string], grow bool) {
 	} else {
 		attrs = append(attrs, s.Width(64), s.Justify(s.End), s.Shrink(0))
 	}
+	if grow {
+		attrs = append(attrs, s.When(theme.Compact, s.Height(theme.TouchTarget)))
+	} else {
+		attrs = append(attrs, s.When(theme.Compact, s.Height(theme.TouchTarget), s.Width(processNumWidth)))
+	}
 	ui.ButtonBase().Style(attrs...).OnClick(func() {
 		active.Set(key)
 	}).Children(func() {
@@ -1188,6 +1288,7 @@ func renderProcHeader(label, key string, active *ui.Signal[string], grow bool) {
 }
 
 func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid.UUID, loc i18n.Locale) {
+	compact := theme.IsCompactSize(ui.Current().Size().Peek())
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
 			ui.Row().Style(s.Gap(theme.S2), s.Align(s.Center)).Children(func() {
@@ -1242,6 +1343,23 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 							ui.Text(ct.Name).Style(theme.FBodyStrong, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 							theme.Tag(ct.State, "", tagStyle)
+							if compact {
+								theme.MoreButton(app.TLoc(loc, i18n.KeyHomeMoreActions)+" "+ct.Name, func(m *ui.Menu) {
+									run := func(icon theme.IconName, label i18n.Key, action string) {
+										m.Item(app.TPeek(label)).Icon(theme.MenuIcon(icon)).OnClick(func() {
+											runContainerAction(app, is, machineID, action, ct.ID, ct.Name)
+										})
+									}
+									m.Item(app.TPeek(i18n.KeyInspectorLogs)).Icon(theme.MenuIcon(theme.IconFileText)).OnClick(func() {
+										fetchContainerLogs(app, is, machineID, ct.ID, ct.Name)
+									})
+									m.Separator()
+									run(theme.IconPlay, i18n.KeyCommonStart, "start")
+									run(theme.IconRotateCW, i18n.KeyCommonRestart, "restart")
+									run(theme.IconSquare, i18n.KeyCommonStop, "stop")
+								})
+								return
+							}
 							ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
 								theme.IconButton(theme.IconPlay, app.TLoc(loc, i18n.KeyCommonStart), theme.ButtonGhost, theme.ButtonSmall, func() {
 									runContainerAction(app, is, machineID, "start", ct.ID, ct.Name)

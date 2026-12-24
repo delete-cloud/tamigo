@@ -456,11 +456,18 @@ func TestForwardsPageCRUDLiveStatsAndMobile(t *testing.T) {
 		t.Fatalf("desktop table header DIRECTION should be hidden on compact width")
 	}
 
-	// Delete rule.
-	if err := tt.Click("Delete"); err != nil {
-		t.Fatalf("Click(Delete forward): %v", err)
+	// Delete rule: on a phone from the card's menu, and only once confirmed.
+	tt.SetSystemMenus(true)
+	choose(t, tt, "More actions for :8080", "Delete")
+	if len(app.PortForwards.Peek()) != 1 || !tt.HasText("The running tunnel is stopped.") {
+		t.Fatalf("delete must ask first: %v", tt.Texts())
 	}
-	tt.Frame()
+	tap(t, tt, "Cancel")
+	if len(app.PortForwards.Peek()) != 1 || app.ForwardStatuses.Peek()[rule.ID].State != tunnel.StateActive {
+		t.Fatal("cancelling deletion must preserve the rule and its running state")
+	}
+	choose(t, tt, "More actions for :8080", "Delete")
+	tap(t, tt, "Delete")
 	if len(app.PortForwards.Peek()) != 0 {
 		t.Fatalf("expected port forward to be deleted")
 	}

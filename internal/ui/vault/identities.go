@@ -87,6 +87,8 @@ type identitiesController struct {
 	// keygenPrivatePEM stays completely outside the UI tree so PEM material is NEVER rendered.
 	keygenPrivatePEM        string
 	keygenAppliedPassphrase string
+
+	confirm *ui.Signal[*theme.Confirm]
 }
 
 func newIdentitiesController(app *state.AppState) *identitiesController {
@@ -128,6 +130,7 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 		keygenPublicKey:    ui.NewSignal(""),
 		keygenHasKey:       ui.NewSignal(false),
 		keygenErr:          ui.NewSignal(""),
+		confirm:            ui.NewSignal[*theme.Confirm](nil),
 	}
 }
 
@@ -629,14 +632,14 @@ func (c *identitiesController) persistIdentity(
 func (c *identitiesController) duplicateIdentity(id uuid.UUID) {
 	existing, err := c.app.Vault().Identity(id)
 	if err != nil {
-		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
+		c.app.ShowToast(text(c.app, "Duplicate failed: ", "复制副本失败：")+err.Error(), theme.ToneDanger)
 		return
 	}
 	copyIdent := existing.SyncContent()
 	copyIdent.ID = uuid.New()
 	copyIdent.SetName(existing.DisplayName() + " copy")
 	if err := c.app.SaveIdentity(copyIdent); err != nil {
-		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
+		c.app.ShowToast(text(c.app, "Duplicate failed: ", "复制副本失败：")+err.Error(), theme.ToneDanger)
 		return
 	}
 	c.selectedID.Set(copyIdent.ID)
@@ -645,7 +648,7 @@ func (c *identitiesController) duplicateIdentity(id uuid.UUID) {
 
 func (c *identitiesController) deleteIdentity(red domain.RedactedIdentity) {
 	if err := c.app.DeleteIdentity(red.ID); err != nil {
-		c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
+		c.app.ShowToast(text(c.app, "Delete failed: ", "删除失败：")+err.Error(), theme.ToneDanger)
 		return
 	}
 	c.app.ShowToast(c.app.TfPeek(i18n.KeyIdentitiesDeletedToast, red.DisplayName), theme.ToneOK)
@@ -773,7 +776,7 @@ func (c *identitiesController) page() ui.Element {
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
@@ -790,10 +793,18 @@ func (c *identitiesController) page() ui.Element {
 				},
 				Search:       c.query,
 				SearchPrompt: c.app.TLoc(loc, i18n.KeyIdentitiesSearch),
+				Compact: &theme.CompactBar{
+					Title: func() string { return c.app.TLoc(loc, i18n.KeyNavIdentities) },
+					Trailing: func() {
+						theme.MoreButton(c.app.TLoc(loc, i18n.KeyHomeMoreActions), func(m *ui.Menu) {
+							m.Item(c.app.TLoc(loc, i18n.KeyIdentitiesGenEd25519)).Icon(theme.MenuIcon(theme.IconSparkles)).OnClick(c.openKeygen)
+						})
+					},
+				},
 			}
 
 			theme.PageScaffold("", tb, true, func() {
-				theme.PageTitle(c.app.TLoc(loc, i18n.KeyNavIdentities), "")
+				theme.DesktopPageTitle(c.app.TLoc(loc, i18n.KeyNavIdentities))
 			}, func() {
 				ui.Show(func() bool { return len(sharedMemo.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
@@ -825,6 +836,7 @@ func (c *identitiesController) page() ui.Element {
 
 		c.editorDialog()
 		c.keygenDialog()
+		theme.ConfirmDialog(c.confirm)
 	})
 }
 
@@ -903,7 +915,7 @@ func (c *identitiesController) listRow(loc i18n.Locale, red domain.RedactedIdent
 		}
 		m.Separator()
 		m.Item(c.app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
-			c.deleteIdentity(item)
+			c.askDeleteIdentity(item)
 		})
 	}).Children(func() {
 		theme.SymbolTile(icon, 28, item.AuthKind == domain.IdentityAuthKey)
@@ -949,7 +961,7 @@ func (c *identitiesController) detailCard(loc i18n.Locale, red domain.RedactedId
 					c.duplicateIdentity(item.ID)
 				})
 				theme.IconButton(theme.IconTrash, c.app.TLoc(loc, i18n.KeyCommonDelete), theme.ButtonGhost, theme.ButtonSmall, func() {
-					c.deleteIdentity(item)
+					c.askDeleteIdentity(item)
 				})
 			})
 		})
@@ -1123,53 +1135,6 @@ func (c *identitiesController) detailCard(loc i18n.Locale, red domain.RedactedId
 	})
 }
 
-func (c *identitiesController) compactList(loc i18n.Locale, filteredMemo *ui.Memo[[]domain.RedactedIdentity]) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-		ui.For(filteredMemo, func(id domain.RedactedIdentity) uuid.UUID { return id.ID }, func(id domain.RedactedIdentity) {
-			red := id
-			theme.Card(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
-						theme.SymbolTile(identityIcon(red), 28, red.AuthKind == domain.IdentityAuthKey)
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-							title, subtitle := c.app.IdentityLabels(loc, red)
-							ui.Text(title).Style(theme.FBodyStrong, s.SingleLine(true))
-							if subtitle != "" {
-								ui.Text(subtitle).Style(theme.FHelp)
-							}
-						})
-					})
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-						if red.PublicKey != "" {
-							pub := red.PublicKey
-							theme.IconButton(theme.IconCopy, c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), theme.ButtonGhost, theme.ButtonSmall, func() {
-								ui.Current().WriteClipboard(pub)
-								c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
-							})
-						}
-						theme.IconButton(theme.IconPencil, c.app.TLoc(loc, i18n.KeyCommonEdit), theme.ButtonGhost, theme.ButtonSmall, func() {
-							c.openEdit(red)
-						})
-						theme.IconButton(theme.IconTrash, c.app.TLoc(loc, i18n.KeyCommonDelete), theme.ButtonGhost, theme.ButtonSmall, func() {
-							c.deleteIdentity(red)
-						})
-					})
-				})
-				if red.Username != "" && red.Username != red.DisplayName || red.Group != "" {
-					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S1), s.Wrap(true)).Children(func() {
-						if red.Username != "" && red.Username != red.DisplayName {
-							theme.Tag(red.Username, theme.IconUser, theme.TagNeutral)
-						}
-						if red.Group != "" {
-							theme.Tag(red.Group, "", theme.TagAccent)
-						}
-					})
-				}
-			})
-		})
-	})
-}
-
 func (c *identitiesController) writeOnlyBadgesRow(loc i18n.Locale, red domain.RedactedIdentity) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1), s.Wrap(true)).Children(func() {
 		if red.Username != "" {
@@ -1220,7 +1185,7 @@ func (c *identitiesController) editorDialog() {
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
@@ -1306,16 +1271,13 @@ func (c *identitiesController) editorDialog() {
 							})
 						})
 
-						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								fieldBlock(c.app.TLoc(loc, i18n.KeyCommonName), func() {
-									theme.TextField(c.name, "Deploy Key", false).Label("Sheet Identity Name")
-								})
+						fieldPair(0, 130, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonName), func() {
+								theme.TextField(c.name, "Deploy Key", false).Label("Sheet Identity Name")
 							})
-							ui.Column().Style(s.Width(130), s.Shrink(0)).Children(func() {
-								fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
-									theme.TextField(c.group, "Ops", false).Label("Sheet Identity Group")
-								})
+						}, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
+								theme.TextField(c.group, "Ops", false).Label("Sheet Identity Group")
 							})
 						})
 
@@ -1370,6 +1332,8 @@ func (c *identitiesController) editorDialog() {
 								})
 
 								ui.TextArea(c.privateKeyInput).
+									Capitalize(ui.CapitalizeNone).
+									Autocorrect(false).
 									Placeholder(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyPlaceholder)).
 									Lines(3, 5).
 									Label("Private Key").
@@ -1439,7 +1403,7 @@ func (c *identitiesController) keygenDialog() {
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	ui.DialogBase(c.keygenOpen, func(backdrop, panel ui.Element) {
@@ -1521,16 +1485,13 @@ func (c *identitiesController) keygenDialog() {
 						})
 					})
 
-					ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesKeyName), func() {
-								theme.TextField(c.keygenName, "Ed25519 Key", false).Label("Key Name")
-							})
+					fieldPair(0, 140, func() {
+						fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesKeyName), func() {
+							theme.TextField(c.keygenName, "Ed25519 Key", false).Label("Key Name")
 						})
-						ui.Column().Style(s.Width(140), s.Shrink(0)).Children(func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
-								theme.TextField(c.keygenGroup, "Ops", false).Label("Key Group")
-							})
+					}, func() {
+						fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
+							theme.TextField(c.keygenGroup, "Ops", false).Label("Key Group")
 						})
 					})
 

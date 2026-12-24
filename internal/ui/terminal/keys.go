@@ -107,26 +107,39 @@ func ApplyModifiers(r rune, ctrl, alt bool) []byte {
 var (
 	extraKeyBarStyle = s.Of(
 		s.Width(s.Fill),
-		s.MinHeight(44),
-		s.PaddingX(theme.S2),
-		s.PaddingY(6),
-		s.Gap(6),
+		s.Height(theme.TouchTarget),
+		s.Shrink(0),
+		s.PaddingRight(theme.S1),
+		s.Gap(4),
 		s.Background(s.Palette.Surface),
 		s.BorderWidth(0.5, 0, 0, 0),
 		s.BorderColor(s.Palette.Border),
 		s.Align(s.Center),
-		s.Wrap(true),
+	)
+	// The keys keep to one line, which scrolls, so that they never take a
+	// second line from the terminal above the keyboard.
+	extraKeyScrollStyle = s.Of(
+		s.Grow(1),
+		s.Width(0),
+		s.MinWidth(0),
+		s.Height(theme.TouchTarget),
+		s.PaddingX(theme.S1),
+		s.Align(s.Center),
+		s.Gap(4),
+		s.Overflow(s.ScrollX),
 	)
 	extraKeyChipStyle = s.Of(
-		s.Height(30),
-		s.MinWidth(30),
+		s.Height(theme.TouchSmallHeight),
+		s.HitSlopY(4),
+		s.Shrink(0),
+		s.MinWidth(40),
 		s.PaddingX(8),
 		s.Radius(theme.RadiusMD),
 		s.Direction(s.Horizontal),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.Gap(4),
-		s.FontSize(theme.FontCode),
+		s.FontSize(14),
 		s.FontWeight(s.Semibold),
 		s.BorderWidth(0.5),
 		s.BorderColor(s.Palette.Border),
@@ -166,7 +179,7 @@ func ExtraKeyBar(ctrlSig, altSig *ui.Signal[bool], onSend func([]byte), onPaste 
 		ui.ButtonBase().Label(label).Style(extraKeyChipStyle).OnClick(func() {
 			sendKey(k)
 		}).Children(func() {
-			ui.Text(label).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), s.SingleLine(true))
+			ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true))
 		})
 	}
 
@@ -174,7 +187,7 @@ func ExtraKeyBar(ctrlSig, altSig *ui.Signal[bool], onSend func([]byte), onPaste 
 		ui.ButtonBase().Label(label).Tooltip(label).Style(extraKeyChipStyle, s.PaddingX(6)).OnClick(func() {
 			sendKey(k)
 		}).Children(func() {
-			theme.Icon(icon, 13, s.Color{})
+			theme.Icon(icon, 18, s.Color{})
 		})
 	}
 
@@ -202,29 +215,31 @@ func ExtraKeyBar(ctrlSig, altSig *ui.Signal[bool], onSend func([]byte), onPaste 
 		).OnClick(func() {
 			sig.Set(!sig.Peek())
 		}).Children(func() {
-			ui.Text(label).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), s.SingleLine(true))
+			ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true))
 		})
 	}
 
 	return ui.Row().Style(extraKeyBarStyle).Children(func() {
-		keyChip("ESC", KeyEsc)
-		keyChip("TAB", KeyTab)
-		toggleChip("CTRL", ctrlSig)
-		toggleChip("ALT", altSig)
-		iconKeyChip(theme.IconArrowUp, "↑", KeyUp)
-		iconKeyChip(theme.IconArrowDown, "↓", KeyDown)
-		iconKeyChip(theme.IconArrowLeft, "←", KeyLeft)
-		iconKeyChip(theme.IconArrowRight, "→", KeyRight)
-		keyChip("|", KeyPipe)
-		keyChip("/", KeySlash)
-		keyChip("~", KeyTilde)
+		ui.Row().Scrollbars(false).Style(extraKeyScrollStyle).Children(func() {
+			keyChip("ESC", KeyEsc)
+			keyChip("TAB", KeyTab)
+			toggleChip("CTRL", ctrlSig)
+			iconKeyChip(theme.IconArrowUp, "↑", KeyUp)
+			iconKeyChip(theme.IconArrowDown, "↓", KeyDown)
+			iconKeyChip(theme.IconArrowLeft, "←", KeyLeft)
+			iconKeyChip(theme.IconArrowRight, "→", KeyRight)
+			toggleChip("ALT", altSig)
+			keyChip("|", KeyPipe)
+			keyChip("/", KeySlash)
+			keyChip("~", KeyTilde)
+		})
+		// Paste stays in reach whatever the keys are scrolled to.
 		ui.ButtonBase().Label("Paste").Tooltip("Paste from clipboard").Style(extraKeyChipStyle).OnClick(func() {
 			if onPaste != nil {
 				onPaste()
 			}
 		}).Children(func() {
-			theme.Icon(theme.IconClipboardCopy, 12, s.Color{})
-			ui.Text("Paste").Style(s.FontSize(theme.FontCode), s.FontWeight(s.Medium), s.SingleLine(true))
+			theme.Icon(theme.IconClipboardCopy, 18, s.Color{})
 		})
 	})
 }

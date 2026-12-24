@@ -52,6 +52,8 @@ type snippetsController struct {
 	comment    *ui.Signal[string]
 	editorErr  *ui.Signal[string]
 
+	confirm *ui.Signal[*theme.Confirm]
+
 	*snippetBatchSheet
 }
 
@@ -81,6 +83,7 @@ func newSnippetsController(app *state.AppState) *snippetsController {
 		code:              ui.NewSignal(""),
 		comment:           ui.NewSignal(""),
 		editorErr:         ui.NewSignal(""),
+		confirm:           ui.NewSignal[*theme.Confirm](nil),
 	}
 }
 
@@ -145,7 +148,7 @@ func (c *snippetsController) save() {
 	}
 	c.editorErr.Set("")
 	c.editorOpen.Set(false)
-	c.app.ShowToast("Saved snippet "+sn.Name, theme.ToneOK)
+	c.app.ShowToast(text(c.app, "Saved snippet ", "已保存片段 ")+sn.Name, theme.ToneOK)
 }
 
 func (c *snippetsController) duplicateSnippet(sn domain.Snippet) {
@@ -153,10 +156,10 @@ func (c *snippetsController) duplicateSnippet(sn domain.Snippet) {
 	cp.ID = uuid.New()
 	cp.Name = sn.Name + " copy"
 	if err := c.app.SaveSnippet(cp); err != nil {
-		c.app.ShowToast("Duplicate failed: "+err.Error(), theme.ToneDanger)
+		c.app.ShowToast(text(c.app, "Duplicate failed: ", "复制副本失败：")+err.Error(), theme.ToneDanger)
 		return
 	}
-	c.app.ShowToast("Duplicated snippet "+cp.Name, theme.ToneOK)
+	c.app.ShowToast(text(c.app, "Duplicated snippet ", "已复制片段 ")+cp.Name, theme.ToneOK)
 }
 
 func (c *snippetsController) runInTerminal(sn domain.Snippet) {
@@ -167,7 +170,7 @@ func (c *snippetsController) runInTerminal(sn domain.Snippet) {
 		targetID = all[0].ID
 	}
 	if targetID == uuid.Nil {
-		c.app.ShowToast("Add a server first to run in Terminal", theme.ToneWarn)
+		c.app.ShowToast(text(c.app, "Add a server first to run in Terminal", "请先添加服务器，再在终端运行"), theme.ToneWarn)
 		return
 	}
 	c.app.OpenTerminalWithSnippet(targetID, sn.Code)
@@ -248,22 +251,20 @@ func (c *snippetsController) page() ui.Element {
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
-	gridCols := ui.NewMemo(func() int {
+	type gridLayout struct {
+		cols    int
+		compact bool
+	}
+	grid := ui.NewMemo(func() gridLayout {
 		w := winSize.Get().Width
 		if theme.IsCompact(w) || w <= 0 {
-			return 1
+			return gridLayout{1, isCompact.Get()}
 		}
 		avail := w - theme.S6*2
 		cols := int((avail + theme.S4) / (280 + theme.S4))
-		if cols < 1 {
-			return 1
-		}
-		if cols > 4 {
-			return 4
-		}
-		return cols
+		return gridLayout{min(max(cols, 1), 4), isCompact.Get()}
 	})
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
@@ -282,13 +283,14 @@ func (c *snippetsController) page() ui.Element {
 				},
 				Search:       c.query,
 				SearchPrompt: c.app.TLoc(loc, i18n.KeySnippetsSearch),
+				Compact: &theme.CompactBar{
+					Title: func() string { return c.app.TLoc(loc, i18n.KeyNavSnippets) },
+					Below: func() { c.groupChips(loc, groupsMemo, effectiveGroup) },
+				},
 			}
 
 			theme.PageScaffold("", tb, true, func() {
-				theme.PageTitle(c.app.TLoc(loc, i18n.KeyNavSnippets), "")
-				ui.Show(func() bool { return len(groupsMemo.Get()) > 1 && isCompact.Get() }, func() {
-					c.groupTabs(groupsMemo, effectiveGroup)
-				})
+				theme.DesktopPageTitle(c.app.TLoc(loc, i18n.KeyNavSnippets))
 			}, func() {
 				ui.Show(func() bool { return len(c.app.Snippets.Get()) == 0 }, func() {
 					theme.EmptyStateIcon(
@@ -308,14 +310,18 @@ func (c *snippetsController) page() ui.Element {
 							nil,
 						)
 					}, func() {
-						ui.DynamicOn(gridCols.Get, func(cols int) {
+						ui.DynamicOn(grid.Get, func(g gridLayout) {
+							tile, gap := c.snippetTile, theme.S4
+							if g.compact {
+								tile, gap = c.snippetCard, theme.S3
+							}
 							ui.Column().Style(
 								s.Width(s.Fill),
-								s.Columns(s.Repeat(cols, s.Fr(1))),
-								s.Gap(theme.S4),
+								s.Columns(s.Repeat(g.cols, s.Fr(1))),
+								s.Gap(gap),
 							).Children(func() {
 								ui.For(filteredMemo, func(sn domain.Snippet) uuid.UUID { return sn.ID }, func(sn domain.Snippet) {
-									c.snippetTile(sn)
+									tile(sn)
 								})
 							})
 						})
@@ -325,6 +331,7 @@ func (c *snippetsController) page() ui.Element {
 		})
 
 		c.editorDialog()
+		theme.ConfirmDialog(c.confirm)
 		ui.Show(func() bool { return !c.app.Locked.Get() }, c.batchDialog)
 	})
 }
@@ -415,22 +422,17 @@ func (c *snippetsController) snippetTile(sn domain.Snippet) {
 				c.openBatch(item)
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-				theme.IconButton(theme.IconSquareTerminal, "Run in Terminal", theme.ButtonGhost, theme.ButtonSmall, func() {
+				theme.IconButton(theme.IconSquareTerminal, c.app.TPeek(i18n.KeySnippetsRunInTerm), theme.ButtonGhost, theme.ButtonSmall, func() {
 					c.runInTerminal(item)
 				})
-				theme.IconButton(theme.IconCopy, "Copy Command", theme.ButtonGhost, theme.ButtonSmall, func() {
-					ui.Current().WriteClipboard(item.Code)
-					c.app.ShowToast("Copied command", theme.ToneOK)
+				theme.IconButton(theme.IconCopy, c.app.TPeek(i18n.KeySnippetsCopyCmd), theme.ButtonGhost, theme.ButtonSmall, func() {
+					c.copyCommand(item)
 				})
-				theme.IconButton(theme.IconPencil, "Edit", theme.ButtonGhost, theme.ButtonSmall, func() {
+				theme.IconButton(theme.IconPencil, c.app.TPeek(i18n.KeyCommonEdit), theme.ButtonGhost, theme.ButtonSmall, func() {
 					c.openEdit(item)
 				})
-				theme.IconButton(theme.IconTrash, "Delete", theme.ButtonGhost, theme.ButtonSmall, func() {
-					if err := c.app.DeleteSnippet(item.ID); err != nil {
-						c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-						return
-					}
-					c.app.ShowToast("Deleted snippet "+item.Name, theme.ToneOK)
+				theme.IconButton(theme.IconTrash, c.app.TPeek(i18n.KeyCommonDelete), theme.ButtonGhost, theme.ButtonSmall, func() {
+					c.deleteSnippet(item)
 				})
 			})
 		})
@@ -440,35 +442,17 @@ func (c *snippetsController) snippetTile(sn domain.Snippet) {
 		m.Item(c.app.TLoc(c.app.Locale.Peek(), i18n.KeySnippetsBatchRun) + "…").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
 			c.openBatch(item)
 		})
-		m.Item("Run in Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+		m.Item(c.app.TPeek(i18n.KeySnippetsRunInTerm)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 			c.runInTerminal(item)
 		})
-		m.Item("Copy Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-			ui.Current().WriteClipboard(item.Code)
-			c.app.ShowToast("Copied command", theme.ToneOK)
-		})
-		m.Separator()
-		m.Item("Edit…").Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
-			c.openEdit(item)
-		})
-		m.Item("Duplicate").Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
-			c.duplicateSnippet(item)
-		})
-		m.Separator()
-		m.Item("Delete").Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
-			if err := c.app.DeleteSnippet(item.ID); err != nil {
-				c.app.ShowToast("Delete failed: "+err.Error(), theme.ToneDanger)
-				return
-			}
-			c.app.ShowToast("Deleted snippet "+item.Name, theme.ToneOK)
-		})
+		c.snippetItems(m, item)
 	})
 }
 
 func (c *snippetsController) editorDialog() {
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
@@ -554,20 +538,17 @@ func (c *snippetsController) editorDialog() {
 							})
 						})
 
-						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								fieldBlock("Name", func() {
-									theme.TextField(c.name, "Restart nginx", false).Label("Snippet name")
-								})
+						fieldPair(0, 160, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonName), func() {
+								theme.TextField(c.name, agentText(loc, "Restart nginx", "重启 nginx"), false).Label("Snippet name")
 							})
-							ui.Column().Style(s.Width(160), s.Shrink(0)).Children(func() {
-								fieldBlock("Group", func() {
-									theme.TextField(c.group, "Diagnostics", false).Label("Snippet group")
-								})
+						}, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
+								theme.TextField(c.group, agentText(loc, "Diagnostics", "诊断"), false).Label("Snippet group")
 							})
 						})
 
-						fieldBlock("Icon", func() {
+						fieldBlock(c.app.TLoc(loc, i18n.KeySnippetsIcon), func() {
 							ui.Row().Style(
 								s.Width(s.Fill),
 								s.Padding(theme.S2),
@@ -596,6 +577,7 @@ func (c *snippetsController) editorDialog() {
 											}
 											return s.Palette.TextMuted
 										}),
+										s.When(theme.Compact, s.Width(theme.TouchTarget), s.Height(theme.TouchTarget)),
 									).Tooltip(string(iconName)).OnClick(func() {
 										c.iconChoice.Set(iconName)
 									}).Children(func() {
@@ -605,9 +587,11 @@ func (c *snippetsController) editorDialog() {
 							})
 						})
 
-						fieldBlock("Command", func() {
+						fieldBlock(c.app.TLoc(loc, i18n.KeySnippetsCommand), func() {
 							ui.TextArea(c.code).
 								Placeholder("df -h && free -m").
+								Capitalize(ui.CapitalizeNone).
+								Autocorrect(false).
 								Lines(4, 9).
 								Label("Snippet command").
 								Style(
@@ -618,11 +602,12 @@ func (c *snippetsController) editorDialog() {
 									s.Background(theme.CTerminalBg),
 									s.TextColor(theme.CTerminalFg),
 									s.PlaceholderColor(theme.CTerminalMuted),
+									s.When(theme.Compact, s.FontSize(16)),
 								)
 						})
 
-						fieldBlock("Comment", func() {
-							theme.TextField(c.comment, "Optional description", false).Label("Snippet comment")
+						fieldBlock(c.app.TLoc(loc, i18n.KeyCommonComment), func() {
+							theme.TextField(c.comment, agentText(loc, "Optional description", "可选说明"), false).Label("Snippet comment")
 						})
 					})
 				})
@@ -640,7 +625,7 @@ func (c *snippetsController) editorDialog() {
 func (c *snippetsController) batchDialog() {
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(winSize.Get().Width)
+		return theme.IsCompactSize(winSize.Get())
 	})
 
 	ui.Watch(c.batchOpen.Get, func(open, _ bool) {

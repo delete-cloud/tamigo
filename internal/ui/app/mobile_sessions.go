@@ -6,6 +6,7 @@ import (
 
 	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -55,16 +56,19 @@ func (c *sidebarSessions) mobileEditorOpen(p *sessionClose) bool {
 
 func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 	app := c.app
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-		ui.Text(func() string { return app.T(i18n.KeyNavSessions) }).Style(theme.FPageTitle, s.Grow(1))
-		ui.Show(func() bool { return c.ownersKey.Get() != "" }, func() {
-			theme.Button(func() string { return mobileText(app.Locale.Get(), "Close All", "全部关闭") },
-				theme.ButtonDanger, c.closeAllMobile).Style(s.MinHeight(44))
-		})
-	})
-
-	ui.DynamicOn(c.ownersKey.Get, func(key string) {
-		if key == "" {
+	ui.DynamicOn(func() struct {
+		key string
+		loc i18n.Locale
+	} {
+		return struct {
+			key string
+			loc i18n.Locale
+		}{c.ownersKey.Get(), app.Locale.Get()}
+	}, func(cur struct {
+		key string
+		loc i18n.Locale
+	}) {
+		if cur.key == "" {
 			theme.EmptyStateIcon(theme.IconSquareTerminal,
 				func() string { return app.T(i18n.KeyShellNoActiveSessions) },
 				func() string { return app.T(i18n.KeyShellNoActiveDesc) }, "", nil)
@@ -81,13 +85,23 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 						return o.title
 					}
 					detail := func() string {
-						if len(o.terminals) > 1 {
-							return fmt.Sprintf("#%d", i+1)
+						parts := make([]string, 0, 3)
+						if title() != o.title {
+							parts = append(parts, o.title)
 						}
-						return ""
+						if len(o.terminals) > 1 {
+							parts = append(parts, fmt.Sprintf("#%d", i+1))
+						}
+						return strings.Join(parts, " · ")
+					}
+					tone := func() theme.Tone {
+						if tab.Status.Get() == terminal.StatusConnected {
+							return theme.ToneOK
+						}
+						return theme.ToneWarn
 					}
 					closeLabel := fmt.Sprintf("%s %s #%d", app.TPeek(i18n.KeyCommonClose), tab.HostLabel, i+1)
-					renderMobileSessionRow(theme.IconSquareTerminal, title, detail, closeLabel, func() {
+					renderMobileSessionRow(theme.IconSquareTerminal, title, detail, tone, closeLabel, func() {
 						if c.term.FindTab(tab.ID) == tab {
 							c.term.SelectTab(tab.ID)
 							open(state.RouteTerminal)
@@ -97,7 +111,7 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 			}
 			if o.monitorID != uuid.Nil {
 				monitors = append(monitors, func() {
-					renderMobileSessionRow(theme.IconActivity, func() string { return o.title }, nil,
+					renderMobileSessionRow(theme.IconActivity, func() string { return o.title }, nil, nil,
 						app.TPeek(i18n.KeyCommonClose)+" "+app.TPeek(i18n.KeyNavMonitor)+" "+o.title, func() {
 							if app.MonitorSessionID(o.machineID) == o.monitorID {
 								app.SetActiveSessionMachine(&o.machineID)
@@ -114,7 +128,7 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 					if target.pane == c.files.Left {
 						side = i18n.KeyFilesLeftPane
 					}
-					renderMobileSessionRow(theme.IconFolder, func() string { return o.title }, func() string { return app.T(side) },
+					renderMobileSessionRow(theme.IconFolder, func() string { return o.title }, func() string { return app.T(side) }, nil,
 						app.TPeek(i18n.KeyCommonClose)+" "+app.TPeek(side)+" "+o.title, func() {
 							if target.pane.SessionID.Peek() == target.session && target.pane.MachineID.Peek() == target.machine {
 								c.files.ShowPane(target.pane)
@@ -130,26 +144,52 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 				})
 			}
 		}
-		section := func(en, zh string, rows []func()) {
-			if len(rows) == 0 {
-				return
+		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S5)).Children(func() {
+			section := func(en, zh string, rows []func()) {
+				if len(rows) > 0 {
+					theme.MobileGroup(mobileText(cur.loc, en, zh), "", rows...)
+				}
 			}
-			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
-				ui.Text(func() string { return mobileText(app.Locale.Get(), en, zh) }).Style(theme.FBodyStrong)
-				theme.Card(func() { theme.DividedStack(rows...) }, s.PaddingY(theme.S1), s.PaddingX(theme.S3))
-			})
-		}
-		section("Terminals", "终端会话", terms)
-		section("Monitors", "监控会话", monitors)
-		section("File Transfers", "文件传输", panes)
+			section("Terminals", "终端会话", terms)
+			section("Monitors", "监控会话", monitors)
+			section("File Transfers", "文件传输", panes)
+		})
 	})
 }
 
-func renderMobileSessionRow(icon theme.IconName, title, detail func() string, closeLabel string, open, closeSession func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-		ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-			renderMobileGroupedRow(icon, title, detail, open)
+// renderMobileSessionRow renders one open session: the row reopens it, the
+// trailing button, set apart by a divider, closes it.
+func renderMobileSessionRow(icon theme.IconName, title, detail func() string, tone func() theme.Tone, closeLabel string, open, closeSession func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.PaddingRight(theme.S1)).Children(func() {
+		ui.ButtonBase().Style(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.MinHeight(60),
+			s.PaddingLeft(theme.S4),
+			s.PaddingRight(theme.S2),
+			s.PaddingY(theme.S2),
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Gap(theme.S3),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Cursor(s.CursorPointer),
+			s.Pressed(s.Background(theme.CFill7)),
+		).OnClick(open).Children(func() {
+			theme.SymbolTile(icon, 32, true)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
+				ui.Text(title).Style(theme.FBody, s.SingleLine(true), s.MaxWidth(s.Fill))
+				if detail != nil {
+					ui.Show(func() bool { return detail() != "" }, func() {
+						ui.Text(detail).Style(theme.FHelp, theme.FTabular, s.SingleLine(true), s.MaxWidth(s.Fill))
+					})
+				}
+			})
+			if tone != nil {
+				theme.DynamicStatusDot(tone, 8)
+			}
 		})
-		theme.IconButton(theme.IconX, closeLabel, theme.ButtonGhost, theme.ButtonRegular, closeSession).Style(s.Width(44), s.Height(44))
+		ui.Box().Style(s.Width(1), s.Height(24), s.Shrink(0), s.Background(s.Palette.Border))
+		theme.IconButton(theme.IconX, closeLabel, theme.ButtonGhost, theme.ButtonRegular, closeSession)
 	})
 }

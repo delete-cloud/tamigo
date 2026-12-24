@@ -190,6 +190,56 @@ func TestShellDesktopRouteSwitchingSessionsAndToast(t *testing.T) {
 	}
 }
 
+func TestMobileKeyboardToastPlacement(t *testing.T) {
+	st := newTestAppState(t)
+	st.Navigate(state.RouteServers)
+	pages := stubPages()
+	tt := ui.NewTester(func() { app.Shell(st, pages) }, 360, 800)
+	defer tt.Close()
+	tt.SetInsets(32, 0, 290, 0)
+	tt.Frame()
+	st.ShowToast("Saved", theme.ToneOK)
+	tt.Frame()
+	if r, ok := tt.Find("Toast"); !ok || r.Y < 380 || r.Y+r.H > 510 {
+		t.Fatalf("expected toast above keyboard, clear of server search, got %v", r)
+	}
+	st.Navigate(state.RouteTerminal)
+	tt.Frame()
+	if r, ok := tt.Find("Toast"); !ok || r.Y < 52 || r.Y+r.H > 200 {
+		t.Fatalf("expected toast below header, clear of terminal prompt, got %v", r)
+	}
+}
+
+func TestMobileToastReplacement(t *testing.T) {
+	st := newTestAppState(t)
+	pages := stubPages()
+	tt := ui.NewTester(func() { app.Shell(st, pages) }, 800, 360)
+	defer tt.Close()
+	tt.Frame()
+	st.ShowToast("Saved", theme.ToneOK)
+	tt.Frame()
+	tt.Advance(3 * time.Second)
+	st.ShowToast("Copied", theme.ToneOK)
+	tt.Frame()
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	if !tt.HasExactText("Copied") {
+		t.Fatal("earlier timeout dismissed a new confirmation")
+	}
+	tt.Advance(3 * time.Second)
+	tt.Frame()
+	if st.Toast.Peek() != nil {
+		t.Fatal("confirmation still covers landscape content")
+	}
+	st.ShowToast("Connection failed", theme.ToneDanger)
+	tt.Frame()
+	tt.Advance(6 * time.Second)
+	tt.Frame()
+	if !tt.HasExactText("Connection failed") {
+		t.Fatal("error should remain visible until dismissed")
+	}
+}
+
 func TestShellMobileFiveTabNavigationAndResize(t *testing.T) {
 	st := newTestAppState(t)
 	pages := stubPages()

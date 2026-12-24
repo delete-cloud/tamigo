@@ -319,20 +319,21 @@ func UsageColor(percent float64, base s.Color) s.Color {
 	}
 }
 
-// Type bundles (Font in Tokens.swift).
+// Type bundles (Font in Tokens.swift). Phone text steps up a size: the
+// bundles hold the condition, so every view using them follows the window.
 var (
 	FPageTitle    = s.Of(s.FontSize(FontPageTitle), s.FontWeight(s.Bold), s.LetterSpacing(-0.26), s.TextColor(s.Palette.Text))
 	FSheetTitle   = s.Of(s.FontSize(FontSheetTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 	FMetricXL     = s.Of(s.FontSize(FontMetricXL), s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.TextColor(s.Palette.Text))
 	FMetricMD     = s.Of(s.FontSize(FontMetricMD), s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.TextColor(s.Palette.Text))
-	FSectionTitle = s.Of(s.FontSize(FontBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-	FBody         = s.Of(s.FontSize(FontBody), s.TextColor(s.Palette.Text))
-	FBodyStrong   = s.Of(s.FontSize(FontBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-	FCaption      = s.Of(s.FontSize(FontCaption), s.FontWeight(s.Medium), s.LetterSpacing(CapsTracking), s.TextColor(s.Palette.TextMuted))
-	FHelp         = s.Of(s.FontSize(FontCaption), s.TextColor(s.Palette.TextMuted))
-	FUnit         = s.Of(s.FontSize(FontBody), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-	FAxis         = s.Of(s.FontSize(FontAxis), s.FontFeatures("tnum"), s.TextColor(CInkTertiary))
-	FCode         = s.Of(s.FontSize(FontCode), s.Font("monospace"), s.TextColor(s.Palette.Text))
+	FSectionTitle = s.Of(s.FontSize(FontBody), s.When(Compact, s.FontSize(15)), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	FBody         = s.Of(s.FontSize(FontBody), s.When(Compact, s.FontSize(16)), s.TextColor(s.Palette.Text))
+	FBodyStrong   = s.Of(s.FontSize(FontBody), s.When(Compact, s.FontSize(16)), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	FCaption      = s.Of(s.FontSize(FontCaption), s.When(Compact, s.FontSize(13)), s.FontWeight(s.Medium), s.LetterSpacing(CapsTracking), s.TextColor(s.Palette.TextMuted))
+	FHelp         = s.Of(s.FontSize(FontCaption), s.When(Compact, s.FontSize(13)), s.TextColor(s.Palette.TextMuted))
+	FUnit         = s.Of(s.FontSize(FontBody), s.When(Compact, s.FontSize(15)), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+	FAxis         = s.Of(s.FontSize(FontAxis), s.When(Compact, s.FontSize(11)), s.FontFeatures("tnum"), s.TextColor(CInkTertiary))
+	FCode         = s.Of(s.FontSize(FontCode), s.When(Compact, s.FontSize(14)), s.Font("monospace"), s.TextColor(s.Palette.Text))
 	FTabular      = s.FontFeatures("tnum")
 )
 
@@ -365,7 +366,7 @@ var (
 	)
 	TitleStyle        = FPageTitle
 	SectionTitleStyle = FSectionTitle
-	SubtitleStyle     = s.Of(s.FontSize(FontBody), s.TextColor(s.Palette.TextMuted))
+	SubtitleStyle     = s.Of(s.FontSize(FontBody), s.When(Compact, s.FontSize(14)), s.TextColor(s.Palette.TextMuted))
 	BodyStyle         = FBody
 	MutedStyle        = FHelp
 	MonoStyle         = FCode

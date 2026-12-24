@@ -280,12 +280,22 @@ func TestCompactServerDeleteConfirmation(t *testing.T) {
 	}
 	tt := ui.NewTester(mountServersWithHost(app), 390, 844)
 	defer tt.Close()
+	tt.SetSystemMenus(true)
 	tt.Frame()
 	for _, name := range []string{"Delete", "Cancel", "Delete", "Confirm Delete"} {
 		if len(app.Machines.Peek()) != 1 {
 			t.Fatalf("deleted before %s", name)
 		}
-		if err := tt.Click(name); err != nil {
+		var err error
+		if name == "Delete" {
+			// Delete is only in the row's "…" menu, away from everyday actions.
+			if err = tt.Click("More actions for compact"); err == nil {
+				err = tt.ChooseMenuItem(name)
+			}
+		} else {
+			err = tt.Click(name)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
