@@ -16,8 +16,10 @@ import (
 
 // desktopGhosttyRenderer wraps MyGo's Ghostty GPU terminal plugin for desktop OSes.
 type desktopGhosttyRenderer struct {
-	term *pluginterm.Terminal
-	once sync.Once
+	term              *pluginterm.Terminal
+	once              sync.Once
+	clipboard         desktopClipboard
+	setClipboardWrite func(bool)
 }
 
 // tamigoTerminalTheme builds Tamigo's default Ghostty palette using concrete
@@ -149,16 +151,32 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 	}
 
 	opts := buildDesktopTerminalOptions(conn, cb)
+	r := &desktopGhosttyRenderer{}
+	r.clipboard.chinese = cb.Prefs.Locale == "zh-CN"
+	opts.OnPaste = r.clipboard.onPaste
+	onExit := opts.OnExit
+	opts.OnExit = func(code int) {
+		r.clipboard.stop()
+		onExit(code)
+	}
+	if conn != nil {
+		ready := make(chan struct{})
+		defer close(ready)
+		opts.Conn = desktopStartupConn{conn, ready}
+	}
 	term, err := pluginterm.New(opts)
 	if err != nil {
 		return nil, fmt.Errorf("terminal: init Ghostty view: %w", err)
 	}
-	return &desktopGhosttyRenderer{term: term}, nil
+	r.term = term
+	r.setClipboardWrite = observeBlockedWrites(term, r.clipboard.blocked)
+	return r, nil
 }
 
 func (r *desktopGhosttyRenderer) Render() ui.Element {
 	el := pluginterm.View(r.term).Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1))
 	el.Focus()
+	r.clipboard.render(r.term.Paste)
 	return el
 }
 
@@ -197,11 +215,19 @@ func (r *desktopGhosttyRenderer) ApplyPreferences(prefs domain.Preferences) {
 	r.term.SetTheme(lightTheme, darkTheme)
 	r.term.SetMinimumContrast(gs.MinimumContrast)
 	r.term.SetCopyOnSelect(resolveCopyOnSelect(gs.CopyOnSelect))
+	r.clipboard.chinese = prefs.Locale == "zh-CN"
+	if r.setClipboardWrite != nil {
+		r.setClipboardWrite(gs.AllowClipboardWrite)
+		if gs.AllowClipboardWrite {
+			r.clipboard.dismiss(false)
+		}
+	}
 }
 
 func (r *desktopGhosttyRenderer) Close() error {
 	var err error
 	r.once.Do(func() {
+		r.clipboard.stop()
 		if r.term != nil {
 			err = r.term.Close()
 		}
