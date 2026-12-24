@@ -123,6 +123,24 @@ class MacOS(unittest.TestCase):
                 "ref-only", run.build_prompt("a" * 40, VERSION, "b" * 64, "", "macos")
             )
 
+    def test_slow_mac(self):
+        agent = "bc-" + "a" * 36
+        receipt = "b" * 64 + "  build.txt"
+        job = {"id": "run-" + "a" * 36, "agentId": agent}
+        with (
+            patch.object(run.time, "monotonic", side_effect=[0, 1, 26 * 60]),
+            patch.object(run.time, "sleep"),
+            patch.object(
+                run,
+                "api",
+                side_effect=[
+                    dict(job, status="RUNNING"),
+                    dict(job, status="FINISHED", result=receipt),
+                ],
+            ),
+        ):
+            self.assertEqual(run.wait(agent, job["id"], minutes=45), receipt)
+
     def test_finished_without_receipt(self):
         agent = "bc-" + "a" * 36
         job = {
