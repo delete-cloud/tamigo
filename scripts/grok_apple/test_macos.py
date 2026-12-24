@@ -1,4 +1,5 @@
 import io
+import os
 import plistlib
 import struct
 import subprocess
@@ -106,6 +107,35 @@ class MacOS(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 macos.verify_dmg("dmg", version, "arm64")
+
+    def test_ref_token_stays_on_github(self):
+        with (
+            patch.dict(os.environ, GH_REF_TOKEN="ref-only"),
+            patch.object(run, "request", return_value=b"[]") as get,
+        ):
+            run.check_remote(
+                {"repoUrl": "github.com/" + run.REPO, "branch": "cursor/test"}
+            )
+            url, _, headers = get.call_args.args
+            self.assertTrue(url.startswith("https://api.github.com/"))
+            self.assertEqual(headers["Authorization"], "Bearer ref-only")
+            self.assertNotIn(
+                "ref-only", run.build_prompt("a" * 40, VERSION, "b" * 64, "", "macos")
+            )
+
+    def test_finished_without_receipt(self):
+        agent = "bc-" + "a" * 36
+        job = {
+            "id": "run-" + "a" * 36,
+            "agentId": agent,
+            "status": "FINISHED",
+            "result": "build failed",
+        }
+        with (
+            patch.object(run, "api", return_value=job),
+            self.assertRaisesRegex(ValueError, "no build receipt"),
+        ):
+            run.wait(agent, job["id"])
 
     def test_scripts(self):
         for platform in ("ios", "macos"):

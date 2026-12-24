@@ -48,6 +48,7 @@ jobs:
       - name: Build and verify iOS on Grok Build
         if: runner.os == 'Linux'
         env:
+          GH_REF_TOKEN: ${{ github.token }}
           GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
           SOURCE_SHA: ${{ inputs.sha || github.sha }}
         run: |

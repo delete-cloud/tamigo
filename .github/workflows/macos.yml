@@ -68,6 +68,7 @@ jobs:
           echo "$RUNNER_TEMP/dmg-tools" >> "$GITHUB_PATH"
       - name: Build and verify both macOS architectures on Grok Build
         env:
+          GH_REF_TOKEN: ${{ github.token }}
           GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
           SOURCE_SHA: ${{ inputs.sha || github.sha }}
           VERSION: ${{ inputs.version }}
