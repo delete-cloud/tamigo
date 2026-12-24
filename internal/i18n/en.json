@@ -388,6 +388,7 @@
   "identities.secret_placeholder": "Enter secret (never displayed after saving)",
   "identities.priv_key_stored": "Private Key Stored",
   "identities.password_stored": "Password Stored",
+  "identities.key_pair": "Key pair",
   "identities.no_credentials": "No credentials",
   "identities.keygen_toast": "Generated new Ed25519 key pair (private key write-only)",
   "identities.loaded_key_toast": "Loaded SSH key file (write-only)",

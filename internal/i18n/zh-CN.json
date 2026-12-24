@@ -388,6 +388,7 @@
   "identities.secret_placeholder": "输入密钥（保存后不再明文显示）",
   "identities.priv_key_stored": "已存储私钥",
   "identities.password_stored": "已存储密码",
+  "identities.key_pair": "密钥对",
   "identities.no_credentials": "无凭据",
   "identities.keygen_toast": "已生成新 Ed25519 密钥对（私钥只写隔离）",
   "identities.loaded_key_toast": "已加载 SSH 私钥文件（只写）",

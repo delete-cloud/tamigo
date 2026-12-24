@@ -623,3 +623,22 @@ func TestSSHImportExpandsIncludeIteratesCandidateKeysRejectsGarbageAndNotesEncry
 		t.Fatalf("expected post-import toast mentioning passphrase-encrypted key id_encrypted, got %+v", toast)
 	}
 }
+
+func TestIdentityPickerSummary(t *testing.T) {
+	app := newTestApp(t)
+	agent := domain.Identity{ID: uuid.New(), Username: "prod", PublicKey: "ssh-ed25519 public", Comment: "ops"}
+	socket := domain.OnePasswordAgentSocket
+	agent.SetAgentSocket(&socket)
+	private := domain.Identity{ID: uuid.New(), Username: "hidden", Password: "private"}
+	private.SetPrivate(true)
+	for _, id := range []domain.Identity{agent, private} {
+		if err := app.SaveIdentity(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := newEditorController(app)
+	opts := e.sharedIdentityOptions()
+	if len(opts) != 2 || opts[1].Label != "prod · 1Password · ed25519 · ops" || opts[1].Value != agent.ID.String() {
+		t.Fatalf("options: %v", opts)
+	}
+}

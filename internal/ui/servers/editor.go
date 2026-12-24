@@ -885,17 +885,15 @@ func (e *editorController) dialogBody() {
 
 func (e *editorController) identitiesDigest() string {
 	var b strings.Builder
+	b.WriteString(string(e.app.Locale.Get()))
 	for _, id := range e.app.Identities.Get() {
 		if id.IsPrivate {
 			continue
 		}
 		b.WriteString(id.ID.String())
 		b.WriteByte(':')
-		b.WriteString(id.DisplayName)
-		b.WriteByte(':')
-		b.WriteString(id.KeyAlgorithm)
-		b.WriteByte(':')
-		b.WriteString(string(id.AuthKind))
+		title, subtitle := e.app.IdentityLabels(e.app.Locale.Peek(), id)
+		fmt.Fprintf(&b, "%q:%q", title, subtitle)
 		b.WriteByte(';')
 	}
 	return b.String()
@@ -915,14 +913,14 @@ func (e *editorController) snippetsDigest() string {
 func (e *editorController) sharedIdentityOptions() []theme.Option[string] {
 	all := e.app.Identities.Peek()
 	opts := make([]theme.Option[string], 0, len(all)+1)
-	opts = append(opts, theme.Option[string]{Value: "", Label: "Select an identity…"})
+	opts = append(opts, theme.Option[string]{Value: "", Label: e.app.TPeek(i18n.KeyServersSelectIdentity)})
 	for _, id := range all {
 		if id.IsPrivate {
 			continue
 		}
-		label := id.DisplayName
-		if id.KeyAlgorithm != "" {
-			label = fmt.Sprintf("%s · %s", label, strings.ToUpper(id.KeyAlgorithm))
+		label, subtitle := e.app.IdentityLabels(e.app.Locale.Peek(), id)
+		if subtitle != "" {
+			label += " · " + subtitle
 		}
 		icon := theme.IconKeyRound
 		if id.UsesAgent {

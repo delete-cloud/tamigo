@@ -415,6 +415,7 @@ const (
 	KeyIdentitiesSecretPlaceholder     Key = "identities.secret_placeholder"
 	KeyIdentitiesPrivKeyStored         Key = "identities.priv_key_stored"
 	KeyIdentitiesPasswordStored        Key = "identities.password_stored"
+	KeyIdentitiesKeyPair               Key = "identities.key_pair"
 	KeyIdentitiesNoCredentials         Key = "identities.no_credentials"
 	KeyIdentitiesKeygenToast           Key = "identities.keygen_toast"
 	KeyIdentitiesLoadedKeyToast        Key = "identities.loaded_key_toast"

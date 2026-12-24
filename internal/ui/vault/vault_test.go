@@ -183,7 +183,7 @@ func TestIdentitiesPageMasterDetailRedactionKeygenAndMobile(t *testing.T) {
 	// Verify Mobile (390x844) compact list renders cleanly without leaking secrets.
 	tt.Resize(390, 844)
 	tt.Frame()
-	if !tt.HasText("Prod Root Key") || !tt.HasText("CI Deploy Key") {
+	if !tt.HasText("Prod Root Key") || !tt.HasText("CI Deploy Key") || !tt.HasText("Key pair · ed25519 · Primary prod credential") {
 		t.Fatalf("mobile identities list missing items: %v", tt.Texts())
 	}
 	assertNoSecretInTexts(t, tt, rawPassword, rawKeyBody, stored.PrivateKey, "BEGIN OPENSSH PRIVATE KEY")
