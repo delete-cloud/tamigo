@@ -61,21 +61,21 @@ func (s *AppState) StartMCPServer() error {
 	if err != nil {
 		s.mcpLastErr = err.Error()
 		s.mcpMu.Unlock()
-		s.post(func() { s.MCPRunning.Set(false) })
+		s.post(func() { s.MCPRunning.Set(false); s.recordDiagnostic("MCP", "start failed") })
 		return err
 	}
 	tr, err := mcp.StartTransport(s.mcpServer, endpoint)
 	if err != nil {
 		s.mcpLastErr = err.Error()
 		s.mcpMu.Unlock()
-		s.post(func() { s.MCPRunning.Set(false) })
+		s.post(func() { s.MCPRunning.Set(false); s.recordDiagnostic("MCP", "start failed") })
 		return err
 	}
 	s.mcpTransport = tr
 	s.mcpEndpoint = tr.Endpoint()
 	s.mcpLastErr = ""
 	s.mcpMu.Unlock()
-	s.post(func() { s.MCPRunning.Set(true) })
+	s.post(func() { s.MCPRunning.Set(true); s.recordDiagnostic("MCP", "started") })
 	return nil
 }
 

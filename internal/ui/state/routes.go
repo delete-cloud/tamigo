@@ -68,6 +68,7 @@ type ToastMessage struct {
 
 // TerminalRequest instructs the Terminal view to open or focus an SSH tab for MachineID.
 type TerminalRequest struct {
+	target        *domain.Machine
 	ID            uint64
 	MachineID     uuid.UUID
 	Local         bool
@@ -78,6 +79,7 @@ type TerminalRequest struct {
 
 // SFTPRequest instructs the Files view to open or focus a remote SFTP pane for MachineID.
 type SFTPRequest struct {
+	target        *domain.Machine
 	ID            uint64
 	MachineID     uuid.UUID
 	InitialPath   string
