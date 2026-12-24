@@ -1,0 +1,110 @@
+name: iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_m1:
+        description: Test the M1 backup for this build only
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+      version:
+        description: Release version from the resolved tag. Empty for CI.
+        type: string
+        default: ''
+    secrets:
+      GROK_BUILD_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    # Only trusted upstream refs may use the API key or persistent Mac.
+    runs-on: >-
+      ${{ github.repository == 'delete-cloud/tamigo' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+          ((inputs.use_m1 || vars.IOS_RUNNER == 'm1') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') || 'ubuntu-latest')
+          || 'macos-latest' }}
+    timeout-minutes: 45
+    env:
+      RUST_TOOLCHAIN: stable
+      VERSION: ${{ inputs.version }}
+    steps:
+      # For manual releases of older tags, use the caller's driver to build the resolved SHA.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ runner.os == 'Linux' && github.sha || inputs.sha || github.sha }}
+          persist-credentials: false
+      - name: Test Grok Build driver
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest discover -s scripts/grok_ios
+      - name: Build and verify iOS on Grok Build
+        if: runner.os == 'Linux'
+        env:
+          GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
+          SOURCE_SHA: ${{ inputs.sha || github.sha }}
+        run: |
+          python3 -Bu scripts/grok_ios/run.py --sha "$SOURCE_SHA" --release-version "$VERSION" --out build
+
+      - name: Prepare local Xcode build
+        if: runner.os == 'macOS'
+        run: |
+          rm -rf build release-stage .mygo/native internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework
+          for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
+      - uses: actions/setup-go@v5
+        if: runner.os == 'macOS'
+        with:
+          go-version-file: go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'macOS'
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        if: runner.os == 'macOS' && runner.environment != 'self-hosted'
+        with:
+          workspaces: internal/opendalnative/desktopffi/rust
+          key: ios-xcframework
+      - name: Build and verify iOS locally
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/build-opendal-ios.sh
+          if [[ -n "$VERSION" ]]; then
+            go tool mygo build -platform ios -version "$VERSION"
+            cp "build/ios-arm64/tamigo-$VERSION.ipa" "build/tamigo-$VERSION-ios-unsigned.ipa"
+            plist="$RUNNER_TEMP/ios-release.plist"
+            unzip -p "build/tamigo-$VERSION-ios-unsigned.ipa" Payload/Tamigo.app/Info.plist > "$plist"
+          else
+            go tool mygo build -platform ios
+            go tool mygo build -platform ios/simulator
+            plist=build/ios-simulator/Tamigo.app/Info.plist
+          fi
+          plutil -extract NSLocalNetworkUsageDescription raw "$plist"
+          plutil -extract NSFaceIDUsageDescription raw "$plist"
+      - name: Upload iOS artifacts
+        if: inputs.version == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: tamigo-ios
+          path: |
+            build/ios-arm64
+            build/ios-simulator
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload staged unsigned IPA
+        if: inputs.version != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: build/tamigo-${{ inputs.version }}-ios-unsigned.ipa
+          compression-level: 0
+          if-no-files-found: error

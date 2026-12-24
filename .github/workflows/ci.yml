@@ -214,53 +214,11 @@ jobs:
 
   build-ios:
     name: iOS Build (unsigned IPA + Simulator)
-    # Keep all pull requests and fork builds off the persistent runner.
-    runs-on: >-
-      ${{ github.repository == 'delete-cloud/tamigo' && github.event_name == 'push' &&
-          github.ref == 'refs/heads/main' &&
-          fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') || 'macos-latest' }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Clean previous build artifacts (macOS self-hosted hygiene)
-        run: rm -rf build release-stage .mygo/native internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework
-      - name: Ensure Homebrew and rustup are on PATH (macOS)
-        run: |
-          for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
-            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
-          done
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: ${{ runner.environment != 'self-hosted' }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-        if: runner.environment != 'self-hosted'
-        with:
-          workspaces: internal/opendalnative/desktopffi/rust
-          key: ios-xcframework
-      - name: Build TamioOpenDAL.xcframework
-        run: ./scripts/build-opendal-ios.sh
-      - name: Build unsigned iOS IPA
-        run: go tool mygo build -platform ios
-      - name: Build iOS Simulator app
-        run: go tool mygo build -platform ios/simulator
-      - name: Verify iOS Info.plist privacy keys
-        run: |
-          PLIST="build/ios-simulator/Tamigo.app/Info.plist"
-          plutil -extract NSLocalNetworkUsageDescription raw "$PLIST"
-          plutil -extract NSFaceIDUsageDescription raw "$PLIST"
-      - name: Upload iOS artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: tamigo-ios
-          path: |
-            build/ios-arm64
-            build/ios-simulator
-          compression-level: 0
-          if-no-files-found: error
+    uses: ./.github/workflows/ios.yml
+    with:
+      sha: ${{ github.sha }}
+    secrets:
+      GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
 
   build-android:
     name: Android Build (arm64 APK + AAB)

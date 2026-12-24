@@ -118,13 +118,26 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 4. `build-ios` — builds `TamioOpenDAL.xcframework`, unsigned `.ipa`, and iOS Simulator `.app`.
 5. `build-android` — builds 16 KB ELF-aligned `libtamio_opendal.so` (`arm64-v8a`) and Android `.apk` + `.aab`.
 
-### Self-Hosted macOS Runner (`kinadeAir`) Policy
+### Apple build runners
 
-To avoid GitHub-hosted macOS runner queue delays while keeping this public repository safe:
+[The iOS workflow](../.github/workflows/ios.yml) defaults to Grok Build for
+`delete-cloud/tamigo` on trusted pushes and manual runs from `main` or `v*` tags.
+Pull requests and forks use GitHub-hosted macOS and never run the Grok step.
+The desktop macOS jobs still use `kinadeAir` for trusted builds.
 
-- **Trusted upstream builds only**: macOS desktop (`macos-arm64`, `macos-x64`) and iOS (`build-ios`) jobs use the self-hosted Apple Silicon runner `kinadeAir` (labels `["self-hosted", "macOS", "ARM64", "kinadeAir"]`) **only** for:
-  - `push` events directly on `delete-cloud/tamigo` (`main` branch in `ci.yml`), and
-  - maintainer-triggered releases (`v*` tag push or `workflow_dispatch` on `delete-cloud/tamigo` in `release.yml`).
-- **iOS builds** also require the `tamio-ios` runner label. Keep Xcode and the iOS device and Simulator SDKs available on the M1 MacBook Air. If the runner is busy or offline, these jobs wait for it.
-- **Pull requests & forks**: All `pull_request` events (including untrusted external forks) and any workflow runs on forked repositories **never** touch `kinadeAir`; they always run on ephemeral GitHub-hosted `macos-latest` runners.
-- **Workspace hygiene**: Every macOS job explicitly clears `build/`, `release-stage/`, `.mygo/native/`, and `internal/opendalnative/mobilebridge/swift/TamioOpenDAL.xcframework` before building so artifacts never leak across sequential self-hosted runs.
+Configure the Actions secret `GROK_BUILD_API_KEY` for an account with a macOS
+cloud environment for this repository. A Linux runner submits the pinned source
+SHA and source archive checksum, downloads the native artifacts and checks
+their hashes, bundle metadata and arm64 platforms. CI uploads `tamigo-ios`
+with the device IPA and simulator app. Release uses the resolved tag commit
+and version, and stages only the unsigned IPA in `release-ios`.
+A timeout can leave a cloud task running. Check the logged agent ID before
+retrying because each submission creates a new task.
+
+To use the M1 MacBook Air for both iOS workflows, set the repository variable
+`IOS_RUNNER` to `m1` and start a new run. Remove the variable to return to Grok.
+This switch is manual so a failed verification remains visible.
+To test just the backup without publishing or changing the default, run
+`gh workflow run ios.yml --ref main -f use_m1=true`.
+The Mac needs the labels `self-hosted`, `macOS`, `ARM64`, `kinadeAir` and
+`tamio-ios`, plus Xcode with the matching iOS platform and Simulator runtime.
