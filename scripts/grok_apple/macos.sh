@@ -2,6 +2,21 @@
 # Shared between the hosted Mac (both targets) and native matrix jobs.
 set -euo pipefail
 archs=("$@")
+# MyGo spawns cargo from PATH. The VM's default may differ from rustup stable.
+export RUSTUP_TOOLCHAIN=stable
+cargo_bin=$(rustup which --toolchain stable cargo)
+RUSTC=$(rustup which --toolchain stable rustc)
+export RUSTC
+export PATH="${cargo_bin%/*}:$PATH"
+test "$(command -v cargo)" = "$cargo_bin"
+for arch in "${archs[@]}"; do
+    case "$arch" in
+        arm64) triple=aarch64-apple-darwin ;;
+        amd64) triple=x86_64-apple-darwin ;;
+        *) exit 1 ;;
+    esac
+    test -d "$("$RUSTC" --print target-libdir --target "$triple")"
+done
 if [ -z "${VERSION:-}" ]; then
     VERSION=$(plutil -extract version raw mygo.json)
 fi

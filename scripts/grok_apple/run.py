@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -93,7 +94,10 @@ def check_remote(ref):
         "unexpected branch name",
     )
     url = f"https://api.github.com/repos/{REPO}/git/matching-refs/heads/{branch}"
-    refs = json.loads(request(url, "GitHub ref check", {"Cache-Control": "no-cache"}))
+    headers = {"Cache-Control": "no-cache"}
+    if token := os.environ.get("GH_REF_TOKEN"):
+        headers["Authorization"] = "Bearer " + token
+    refs = json.loads(request(url, "GitHub ref check", headers))
     check(
         isinstance(refs, list)
         and all(item["ref"] != "refs/heads/" + branch for item in refs),
@@ -119,10 +123,19 @@ def wait(agent, run):
             print(agent, run, status, flush=True)
             last = status
         if status == "FINISHED":
+            # FINISHED describes the agent, not the compiler's exit status.
+            reply = job.get("result") or ""
+            receipt = re.search(r"[0-9a-f]{64}\s+build\.txt\b", reply)
+            if not receipt:
+                print(
+                    "Missing build receipt. Inspect https://cursor.com/agents/" + agent,
+                    flush=True,
+                )
             # A clean build can return a repo-only entry, with neither optional field.
             for ref in (job.get("git") or {}).get("branches", []):
                 check_remote(ref)
-            return job.get("result") or ""
+            check(receipt, "no build receipt")
+            return reply
         check(status in ACTIVE, "run failed or cancelled")
         time.sleep(15)
     raise RuntimeError("run timed out")
