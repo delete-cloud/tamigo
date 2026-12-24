@@ -78,6 +78,7 @@ type PaneState struct {
 
 	Kind          *ui.Signal[PaneKind]
 	MachineID     *ui.Signal[uuid.UUID]
+	SessionID     *ui.Signal[uuid.UUID] // changes on remote connect, not directory navigation
 	CurrentPath   *ui.Signal[string]
 	Entries       *ui.Signal[[]sftp.FileEntry]
 	SelectedPath  *ui.Signal[string]
@@ -108,6 +109,7 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 		AllowLocal:    allowLocal,
 		Kind:          ui.NewSignal(initialKind),
 		MachineID:     ui.NewSignal(uuid.Nil),
+		SessionID:     ui.NewSignal(uuid.Nil),
 		CurrentPath:   ui.NewSignal(initialLocalDir),
 		Entries:       ui.NewSignalFunc([]sftp.FileEntry{}, nil),
 		SelectedPath:  ui.NewSignal(""),
@@ -522,6 +524,7 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 		}
 	}
 	pane.Kind.Set(PaneRemote)
+	pane.SessionID.Set(uuid.New())
 	pane.MachineID.Set(machineID)
 	pane.SelectedPath.Set("")
 	pane.Filter.Set("")

@@ -68,6 +68,7 @@ type AppState struct {
 	SelectedMachineID      *ui.Signal[*uuid.UUID]
 	ActiveSessionMachineID *ui.Signal[*uuid.UUID]
 	OpenMonitorIDs         *ui.Signal[[]uuid.UUID]
+	monitorSessions        map[uuid.UUID]uuid.UUID // UI thread, one token per open monitor
 	EditorTarget           *ui.Signal[*EditorRequest]
 	MetricsByMachine       *ui.Signal[map[uuid.UUID]*domain.ServerStatusInfo]
 	MonitorPolling         *ui.Signal[map[uuid.UUID]bool]
@@ -207,6 +208,7 @@ func NewAppState(opts Options) (*AppState, error) {
 		SelectedMachineID:      ui.NewSignal[*uuid.UUID](nil),
 		ActiveSessionMachineID: ui.NewSignal[*uuid.UUID](nil),
 		OpenMonitorIDs:         ui.NewSignalFunc([]uuid.UUID{}, nil),
+		monitorSessions:        make(map[uuid.UUID]uuid.UUID),
 		EditorTarget:           ui.NewSignalFunc[*EditorRequest](nil, nil),
 		MetricsByMachine:       ui.NewSignalFunc(map[uuid.UUID]*domain.ServerStatusInfo{}, nil),
 		MonitorPolling:         ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
@@ -748,6 +750,7 @@ func (s *AppState) DeleteMachine(id uuid.UUID) error {
 				}
 			}
 			if len(nextMonitors) != len(curMonitors) {
+				delete(s.monitorSessions, id)
 				s.OpenMonitorIDs.Set(nextMonitors)
 			}
 		}
@@ -1355,6 +1358,7 @@ func (s *AppState) OpenMonitorForMachine(machineID uuid.UUID) {
 		}
 		if !found {
 			next := append(append([]uuid.UUID(nil), cur...), machineID)
+			s.monitorSessions[machineID] = uuid.New()
 			s.OpenMonitorIDs.Set(next)
 		}
 		id := machineID
@@ -1366,7 +1370,23 @@ func (s *AppState) OpenMonitorForMachine(machineID uuid.UUID) {
 // CloseMonitorForMachine removes machineID from OpenMonitorIDs and navigates back
 // to RouteHome if it was the active monitor session.
 func (s *AppState) CloseMonitorForMachine(machineID uuid.UUID) {
+	s.CloseMonitorSession(machineID, uuid.Nil)
+}
+
+// MonitorSessionID identifies the currently open monitor on the UI thread.
+// Read OpenMonitorIDs first to subscribe to session changes.
+func (s *AppState) MonitorSessionID(machineID uuid.UUID) uuid.UUID {
+	return s.monitorSessions[machineID]
+}
+
+// CloseMonitorSession checks the captured token at dispatch time so a queued
+// confirmation cannot close a newly reopened monitor on the same machine.
+func (s *AppState) CloseMonitorSession(machineID, sessionID uuid.UUID) {
 	s.post(func() {
+		if sessionID != uuid.Nil && s.monitorSessions[machineID] != sessionID {
+			return
+		}
+		delete(s.monitorSessions, machineID)
 		cur := s.OpenMonitorIDs.Peek()
 		next := make([]uuid.UUID, 0, len(cur))
 		for _, id := range cur {
@@ -1377,6 +1397,7 @@ func (s *AppState) CloseMonitorForMachine(machineID uuid.UUID) {
 		s.OpenMonitorIDs.Set(next)
 		if s.ActiveRoute.Peek() == RouteMonitor {
 			if active := s.ActiveSessionMachineID.Peek(); active != nil && *active == machineID {
+				s.ActiveSessionMachineID.Set(nil)
 				s.ActiveRoute.Set(RouteHome)
 			}
 		}

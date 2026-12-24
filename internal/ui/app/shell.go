@@ -110,8 +110,8 @@ type sessionOwner struct {
 	title     string
 	flag      string
 	terminals []*terminal.Tab
-	hasFiles  bool
-	hasMon    bool
+	panes     []paneSession
+	monitorID uuid.UUID
 }
 
 type mobileMode string
@@ -365,6 +365,9 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 	termCtrl := terminal.Shared(app)
 	filesCtrl := files.Shared(app)
 
+	sessions := newSidebarSessions(app, termCtrl, filesCtrl)
+	sessions.renderConfirmation()
+
 	ui.ZStack().Style(shellRootStyle).Children(func() {
 		// Detail content column sits to the right of the floating sidebar card (SidebarSpan = 232pt),
 		// expanding to full width when the user collapses the sidebar (Toggle Sidebar / Ctrl+Cmd+S).
@@ -453,137 +456,104 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 					})
 				})
 
-			// Scrollable main navigation list: Home · Manage · Sessions.
-			ui.ScrollView().Scrollbars(false).Style(
-				s.Width(s.Fill),
-				s.Grow(1),
-				s.MinHeight(0),
-			).Children(func() {
+				// Scrollable main navigation list: Home · Manage · Sessions.
+				ui.ScrollView().Scrollbars(false).Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+				).Children(func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.PaddingX(10),
+						s.PaddingBottom(theme.S3),
+					).Children(func() {
+						// Home.
+						renderSidebarPlaceRow(app, sidebarItemSpec{
+							route: state.RouteHome,
+							icon:  theme.IconHouse,
+							label: func(a *state.AppState) string { return a.T(i18n.KeyNavHome) },
+						})
+
+						// Manage section.
+						renderSidebarHeader(func() string { return app.T(i18n.KeyNavManage) })
+						for _, entry := range manageNavItems {
+							renderSidebarPlaceRow(app, entry)
+						}
+
+						// Sessions section (shown dynamically whenever any server has open Terminal/Files/Monitor).
+						owners, ownersKey := sessions.owners, sessions.ownersKey
+						ui.Show(func() bool { return ownersKey.Get() != "" }, func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								renderSidebarHeader(func() string { return app.T(i18n.KeyNavSessions) })
+								ui.Show(func() bool { return len(owners.Get()) > 1 || len(termCtrl.Tabs.Get()) > 1 }, func() {
+									theme.IconButton(theme.IconX, app.TPeek(i18n.KeyShellCloseAllSessions), theme.ButtonGhost, theme.ButtonSmall, sessions.closeAll)
+								})
+							})
+							ui.DynamicOn(ownersKey.Get, func(_ string) {
+								list := owners.Peek()
+								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+									for _, owner := range list {
+										renderSidebarOwnerRows(sessions, owner)
+									}
+								})
+							})
+						})
+					})
+				})
+
+				// Bottom-pinned footer: compact sync/MCP status pill + Settings row.
 				ui.Column().Style(
 					s.Width(s.Fill),
+					s.Shrink(0),
 					s.PaddingX(10),
-					s.PaddingBottom(theme.S3),
+					s.PaddingTop(theme.S2),
+					s.PaddingBottom(10),
+					s.Gap(6),
 				).Children(func() {
-					// Home.
-					renderSidebarPlaceRow(app, sidebarItemSpec{
-						route: state.RouteHome,
-						icon:  theme.IconHouse,
-						label: func(a *state.AppState) string { return a.T(i18n.KeyNavHome) },
-					})
-
-					// Manage section.
-					renderSidebarHeader(func() string { return app.T(i18n.KeyNavManage) })
-					for _, entry := range manageNavItems {
-						renderSidebarPlaceRow(app, entry)
-					}
-
-					// Sessions section (shown dynamically whenever any server has open Terminal/Files/Monitor).
-					owners := ui.NewMemoFunc(func() []sessionOwner {
-						return collectSessionOwners(app, termCtrl, filesCtrl)
-					}, nil)
-					ownersKey := ui.NewMemo(func() string {
-						return sessionOwnersKey(owners.Get())
-					})
-
-					ui.Show(func() bool { return ownersKey.Get() != "" }, func() {
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							renderSidebarHeader(func() string { return app.T(i18n.KeyNavSessions) })
-							ui.Show(func() bool { return len(owners.Get()) > 1 || len(termCtrl.Tabs.Get()) > 1 }, func() {
-								var closeAllRemaining func()
-								closeAllRemaining = func() {
-									for _, tab := range termCtrl.Tabs.Peek() {
-										termCtrl.RequestCloseTabThen(tab.ID, closeAllRemaining)
-										if termCtrl.PendingCloseTabID.Peek() == tab.ID {
-											termCtrl.SelectTab(tab.ID)
-											app.Navigate(state.RouteTerminal)
-											return
-										}
-										// Tab closed synchronously and called closeAllRemaining recursively.
-										return
+					renderSidebarStatusFooter(app)
+					ui.Show(func() bool {
+						u := app.AvailableUpdate.Get()
+						return u != nil && u.UpdateAvailable && u.LatestVersion != ""
+					}, func() {
+						ui.ButtonBase().Label("Update Available").Style(
+							s.Width(s.Fill),
+							s.Height(26),
+							s.PaddingX(theme.S2),
+							s.Radius(8),
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(theme.S2),
+							s.Background(theme.CAccentFill),
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(theme.CFill11)),
+						).OnClick(func() {
+							app.OpenSettingsTab("about")
+						}).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+								theme.Icon(theme.IconDownload, 12, theme.CAccent)
+								ui.Text(func() string {
+									if app.Locale.Get() == i18n.LocaleZHCN {
+										return "发现新版本"
 									}
-									for _, mid := range app.OpenMonitorIDs.Peek() {
-										app.CloseMonitorForMachine(mid)
-									}
-									if filesCtrl != nil {
-										for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
-											if pane != nil && pane.Kind.Peek() == files.PaneRemote && pane.MachineID.Peek() != uuid.Nil {
-												filesCtrl.DisconnectPane(pane)
-											}
-										}
-									}
-									app.SetActiveSessionMachine(nil)
-									if app.ActiveRoute.Peek().IsSession() {
-										app.Navigate(state.RouteHome)
-									}
-								}
-								theme.IconButton(theme.IconX, app.TPeek(i18n.KeyShellCloseAllSessions), theme.ButtonGhost, theme.ButtonSmall, closeAllRemaining)
+									return "Update Available"
+								}).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), s.TextColor(theme.CAccent), s.SingleLine(true))
 							})
-						})
-						ui.DynamicOn(ownersKey.Get, func(_ string) {
-							list := owners.Peek()
-							ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-								for _, owner := range list {
-									renderSidebarOwnerRows(app, termCtrl, filesCtrl, owner)
-								}
-							})
-						})
-					})
-				})
-			})
-
-			// Bottom-pinned footer: compact sync/MCP status pill + Settings row.
-			ui.Column().Style(
-				s.Width(s.Fill),
-				s.Shrink(0),
-				s.PaddingX(10),
-				s.PaddingTop(theme.S2),
-				s.PaddingBottom(10),
-				s.Gap(6),
-			).Children(func() {
-				renderSidebarStatusFooter(app)
-				ui.Show(func() bool {
-					u := app.AvailableUpdate.Get()
-					return u != nil && u.UpdateAvailable && u.LatestVersion != ""
-				}, func() {
-					ui.ButtonBase().Label("Update Available").Style(
-						s.Width(s.Fill),
-						s.Height(26),
-						s.PaddingX(theme.S2),
-						s.Radius(8),
-						s.Direction(s.Horizontal),
-						s.Align(s.Center),
-						s.Justify(s.SpaceBetween),
-						s.Gap(theme.S2),
-						s.Background(theme.CAccentFill),
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(theme.CFill11)),
-					).OnClick(func() {
-						app.OpenSettingsTab("about")
-					}).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
-							theme.Icon(theme.IconDownload, 12, theme.CAccent)
 							ui.Text(func() string {
-								if app.Locale.Get() == i18n.LocaleZHCN {
-									return "发现新版本"
+								if u := app.AvailableUpdate.Get(); u != nil && u.LatestVersion != "" {
+									return "v" + u.LatestVersion
 								}
-								return "Update Available"
-							}).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), s.TextColor(theme.CAccent), s.SingleLine(true))
+								return ""
+							}).Style(s.FontSize(theme.FontCaption), s.Font("monospace"), s.TextColor(theme.CAccent), s.SingleLine(true))
 						})
-						ui.Text(func() string {
-							if u := app.AvailableUpdate.Get(); u != nil && u.LatestVersion != "" {
-								return "v" + u.LatestVersion
-							}
-							return ""
-						}).Style(s.FontSize(theme.FontCaption), s.Font("monospace"), s.TextColor(theme.CAccent), s.SingleLine(true))
+					})
+					renderSidebarPlaceRow(app, sidebarItemSpec{
+						route: state.RouteSettings,
+						icon:  theme.IconSettings,
+						label: func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) },
 					})
 				})
-				renderSidebarPlaceRow(app, sidebarItemSpec{
-					route: state.RouteSettings,
-					icon:  theme.IconSettings,
-					label: func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) },
-				})
 			})
-		})
 		})
 	})
 }
@@ -677,19 +647,11 @@ func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
 	})
 }
 
-func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, filesCtrl *files.Controller, owner sessionOwner) {
+func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
+	app, termCtrl := sessions.app, sessions.term
 	multiTerm := len(owner.terminals) > 1
-	isOwnerSelected := func() bool {
-		r := app.ActiveRoute.Get()
-		if !r.IsSession() {
-			return false
-		}
-		if multiTerm && r == state.RouteTerminal {
-			return false
-		}
-		cur := app.ActiveSessionMachineID.Get()
-		return cur != nil && *cur == owner.machineID
-	}
+	key := owner.rowKey()
+	isOwnerSelected := func() bool { return sessions.selected(key) }
 
 	displayName := owner.title
 	if owner.flag != "" {
@@ -697,54 +659,23 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 	}
 
 	activateOwner := func() {
+		if sessions.click(key) {
+			return
+		}
 		id := owner.machineID
 		app.SetActiveSessionMachine(&id)
 		switch {
 		case len(owner.terminals) > 0:
 			termCtrl.SelectTab(owner.terminals[0].ID)
 			app.Navigate(state.RouteTerminal)
-		case owner.hasFiles:
+		case len(owner.panes) > 0:
 			app.Navigate(state.RouteFiles)
-		case owner.hasMon:
+		case owner.monitorID != uuid.Nil:
 			app.Navigate(state.RouteMonitor)
 		}
 	}
 
-	requestCloseTab := func(tab *terminal.Tab, onClosed func()) bool {
-		termCtrl.RequestCloseTabThen(tab.ID, onClosed)
-		if termCtrl.PendingCloseTabID.Peek() == tab.ID {
-			termCtrl.SelectTab(tab.ID)
-			app.Navigate(state.RouteTerminal)
-			return false
-		}
-		return true
-	}
-
-	var closeOwner func()
-	closeOwner = func() {
-		for _, tab := range termCtrl.Tabs.Peek() {
-			matchesOwner := (owner.machineID == uuid.Nil && tab.IsLocal) || (!tab.IsLocal && tab.MachineID == owner.machineID)
-			if !matchesOwner {
-				continue
-			}
-			requestCloseTab(tab, closeOwner)
-			return
-		}
-		if owner.hasMon {
-			app.CloseMonitorForMachine(owner.machineID)
-		}
-		if filesCtrl != nil && owner.machineID != uuid.Nil {
-			for _, pane := range []*files.PaneState{filesCtrl.Left, filesCtrl.Right} {
-				if pane != nil && pane.Kind.Peek() == files.PaneRemote && pane.MachineID.Peek() == owner.machineID {
-					filesCtrl.DisconnectPane(pane)
-				}
-			}
-		}
-		if cur := app.ActiveSessionMachineID.Peek(); (cur != nil && *cur == owner.machineID) || (cur == nil && owner.machineID == uuid.Nil) {
-			app.SetActiveSessionMachine(nil)
-			app.Navigate(state.RouteHome)
-		}
-	}
+	closeOwner := func() { sessions.closeRow(key) }
 
 	row := ui.ButtonBase().Style(
 		sidebarRowBaseStyle,
@@ -759,6 +690,9 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 		}),
 		s.When(func() bool { return !isOwnerSelected() }, s.Hover(s.Background(theme.CFill6))),
 	).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
+		if sessions.multiMenu(m, key) {
+			return
+		}
 		if owner.machineID != uuid.Nil {
 			m.Item(app.TPeek(i18n.KeyNavTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 				app.SwitchServerTool(owner.machineID, state.ToolTerminal)
@@ -792,10 +726,10 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 			if len(owner.terminals) > 0 {
 				theme.Icon(theme.IconSquareTerminal, 11, s.Palette.TextMuted)
 			}
-			if owner.hasFiles {
+			if len(owner.panes) > 0 {
 				theme.Icon(theme.IconFolder, 11, s.Palette.TextMuted)
 			}
-			if owner.hasMon {
+			if owner.monitorID != uuid.Nil {
 				theme.Icon(theme.IconActivity, 11, s.Palette.TextMuted)
 			}
 			ui.ButtonBase().Label("Close "+owner.title).Tooltip(app.TPeek(i18n.KeyShellCloseAllSessions)).Style(
@@ -817,9 +751,9 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 	if multiTerm {
 		for _, t := range owner.terminals {
 			tab := t
-			isTabSelected := func() bool {
-				return app.ActiveRoute.Get() == state.RouteTerminal && termCtrl.ActiveTabID.Get() == tab.ID
-			}
+			tabKey := sessionRow{tab: tab}
+			isTabSelected := func() bool { return sessions.selected(tabKey) }
+			closeTab := func() { sessions.closeRow(tabKey) }
 			ui.ButtonBase().Style(
 				sidebarRowBaseStyle,
 				s.PaddingLeft(23),
@@ -833,22 +767,20 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 				}),
 				s.When(func() bool { return !isTabSelected() }, s.Hover(s.Background(theme.CFill6))),
 			).OnClick(func() {
-				if owner.machineID != uuid.Nil {
-					id := owner.machineID
-					app.SetActiveSessionMachine(&id)
-				} else {
-					app.SetActiveSessionMachine(nil)
+				if sessions.click(tabKey) {
+					return
 				}
 				termCtrl.SelectTab(tab.ID)
 				app.Navigate(state.RouteTerminal)
 			}).ContextMenu(func(m *ui.Menu) {
+				if sessions.multiMenu(m, tabKey) {
+					return
+				}
 				m.Item(app.TPeek(i18n.KeyCommonReconnect)).Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
 					termCtrl.ReconnectTab(tab.ID)
 				})
 				m.Separator()
-				m.Item(app.TPeek(i18n.KeyShellCloseTerminal)).Danger().OnClick(func() {
-					requestCloseTab(tab, nil)
-				})
+				m.Item(app.TPeek(i18n.KeyShellCloseTerminal)).Danger().OnClick(closeTab)
 			}).Children(func() {
 				theme.DynamicStatusDot(func() theme.Tone {
 					if tab.Status.Get() == terminal.StatusConnected {
@@ -884,9 +816,7 @@ func renderSidebarOwnerRows(app *state.AppState, termCtrl *terminal.Controller, 
 					s.Cursor(s.CursorPointer),
 					s.Background(s.Transparent),
 					s.Hover(s.Background(theme.CFill11)),
-				).OnClick(func() {
-					requestCloseTab(tab, nil)
-				}).Children(func() {
+				).OnClick(closeTab).Children(func() {
 					theme.Icon(theme.IconX, 10, s.Palette.TextMuted)
 				})
 			})
@@ -979,14 +909,15 @@ func collectSessionOwners(app *state.AppState, termCtrl *terminal.Controller, fi
 			}
 			if pane.Kind.Get() == files.PaneRemote {
 				if id := pane.MachineID.Get(); id != uuid.Nil {
-					ensure(id, "Files").hasFiles = true
+					owner := ensure(id, "Files")
+					owner.panes = append(owner.panes, paneSession{pane, id, pane.SessionID.Get()})
 				}
 			}
 		}
 	}
 	for _, id := range app.OpenMonitorIDs.Get() {
 		if id != uuid.Nil {
-			ensure(id, "Monitor").hasMon = true
+			ensure(id, "Monitor").monitorID = app.MonitorSessionID(id)
 		}
 	}
 
@@ -1007,16 +938,7 @@ func sessionOwnersKey(owners []sessionOwner) string {
 		b.WriteByte(':')
 		b.WriteString(o.title)
 		b.WriteByte(':')
-		for _, t := range o.terminals {
-			b.WriteString(t.ID)
-			b.WriteByte(',')
-		}
-		if o.hasFiles {
-			b.WriteByte('F')
-		}
-		if o.hasMon {
-			b.WriteByte('M')
-		}
+		b.WriteString(o.rowKey().members)
 		b.WriteByte(';')
 	}
 	return b.String()
@@ -1212,7 +1134,7 @@ func renderMobileSessionsHub(app *state.AppState, termCtrl *terminal.Controller,
 									case len(owner.terminals) > 0:
 										termCtrl.SelectTab(owner.terminals[0].ID)
 										app.Navigate(state.RouteTerminal)
-									case owner.hasFiles:
+									case len(owner.panes) > 0:
 										app.Navigate(state.RouteFiles)
 									default:
 										app.Navigate(state.RouteMonitor)
