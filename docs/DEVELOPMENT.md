@@ -92,7 +92,9 @@ ANDROID_ABIS="arm64-v8a armeabi-v7a x86_64" ./scripts/build-opendal-android.sh
 go tool mygo build -platform android
 ```
 
-For persistent release signing in `.github/workflows/release.yml` (required for in-place APK upgrades and Google Play uploads), configure repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and (optionally) `ANDROID_KEY_PASSWORD`.
+Android releases require all four GitHub Actions secrets. Set `ANDROID_KEYSTORE_BASE64` to the single-line Base64 of the PKCS12 file, `ANDROID_KEYSTORE_PASSWORD` to its password, `ANDROID_KEY_ALIAS` to the signing alias, and `ANDROID_KEY_PASSWORD` to the private key password (even if both passwords are identical). The prepare job checks the private key and the pinned certificate in `scripts/android_signing/SigningKey.java` before any platform builds. The Android job verifies the signed APK and AAB before staging them for publication.
+
+Keep the original signing key backed up separately. If a check fails, restore the matching key and credentials. Changing the certificate can break in-place upgrades. Regular CI uses disposable keys for `bash scripts/android_signing/test.sh` and never needs the release secrets.
 
 ### Standalone MCP Stdio Relay (`tamigo-mcp`)
 
