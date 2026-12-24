@@ -182,6 +182,14 @@ func main() {
 		}
 		appState = st
 		st.SetQuitFunc(mygo.App.Quit)
+		if !isDesktopOS(runtime.GOOS) {
+			// Mobile maps background/foreground to suspend/resume. Losing
+			// focus alone (e.g. a biometric prompt) isn't backgrounding.
+			// A background launch gets no resume on first activation.
+			st.SetLiveMonitorPaused(true)
+			mygo.Power.OnSuspend(func() { st.SetLiveMonitorPaused(true) })
+			mygo.Power.OnResume(func() { st.SetLiveMonitorPaused(false) })
+		}
 		st.StartLiveMonitor()
 		st.TriggerAutoSyncNow()
 
@@ -195,6 +203,9 @@ func main() {
 		})
 
 		mygo.App.OnDidBecomeActive(func() {
+			if !isDesktopOS(runtime.GOOS) {
+				st.SetLiveMonitorPaused(false)
+			}
 			// Never auto-disable BiometricLock or auto-unlock on resume based on
 			// BiometricsAvailable() (on iOS, temporary Face ID lockout probes as
 			// (false, nil)). Any active lock remains engaged until AuthenticateLock

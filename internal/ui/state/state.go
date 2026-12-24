@@ -127,6 +127,8 @@ type AppState struct {
 
 	monitorMu      sync.Mutex
 	monitorStarted bool
+	monitorPaused  bool
+	monitorChanged chan struct{}
 	monitorCancel  context.CancelFunc
 	monitorWG      sync.WaitGroup
 
