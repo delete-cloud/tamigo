@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -121,30 +122,6 @@ var (
 		s.PaddingY(theme.S2),
 		s.Align(s.Center),
 		s.Gap(theme.S3),
-	)
-	editorBackdropStyle = s.Of(
-		s.Position(s.Absolute),
-		s.Top(0),
-		s.Right(0),
-		s.Bottom(0),
-		s.Left(0),
-		s.ZIndex(80),
-		s.Background(theme.CScrim),
-		s.Padding(theme.S6),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-	)
-	editorTextAreaStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(320),
-		s.Padding(theme.S3),
-		s.Radius(theme.RadiusLG),
-		s.Background(theme.CSurfaceSunken),
-		s.BorderWidth(0.5),
-		s.BorderColor(s.Palette.Border),
-		s.Font("monospace"),
-		s.FontSize(theme.FontCode),
-		s.TextColor(s.Palette.Text),
 	)
 )
 
@@ -281,16 +258,16 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			uiCtx.Post(func() {
 				for _, req := range app.ConsumeSFTPRequests() {
 					if req.ReuseExisting && req.InitialPath == "" {
-						if ctrl.Right.Kind.Peek() == PaneRemote && ctrl.Right.MachineID.Peek() == req.MachineID {
+						if ctrl.Right.Kind.Peek() == PaneRemote && ctrl.Right.MachineID.Peek() == req.MachineID && app.MatchesMachine(ctrl.Right.snapshot) {
 							ctrl.ShowPane(ctrl.Right)
 							continue
 						}
-						if ctrl.Left.Kind.Peek() == PaneRemote && ctrl.Left.MachineID.Peek() == req.MachineID {
+						if ctrl.Left.Kind.Peek() == PaneRemote && ctrl.Left.MachineID.Peek() == req.MachineID && app.MatchesMachine(ctrl.Left.snapshot) {
 							ctrl.ShowPane(ctrl.Left)
 							continue
 						}
 					}
-					ctrl.SetPaneRemote(ctrl.Right, req.MachineID, req.InitialPath)
+					ctrl.SetPaneRemoteSnapshot(ctrl.Right, req.Target(), req.InitialPath)
 				}
 			})
 		}, nil)
@@ -326,6 +303,18 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 	}
 
 	return ui.ZStack().Style(filesRootStyle).Children(func() {
+		// Native macOS Edit > Paste is routed to a window shortcut. Editable
+		// fields and the remote editor keep their own text paste behavior.
+		ui.Shortcut(ui.Cmd, ui.KeyV, func() {
+			if uiCtx.FocusTakesText() || ctrl.Editor.Open.Peek() || ctrl.PendingConflict.Peek() != nil || app != nil && app.Locked.Peek() {
+				return
+			}
+			pane := ctrl.ActivePane()
+			if pane.Kind.Peek() == PaneRemote && pane.MachineID.Peek() != uuid.Nil {
+				ctrl.requestUpload(pane, ctrl.readClipboard)
+			}
+		})
+
 		ui.Column().Style(filesRootStyle).Children(func() {
 			renderFilesToolbar(app, ctrl, toolSig, isCompact)
 			theme.Hairline(false)
@@ -365,7 +354,7 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			})
 		})
 
-		// Modal Remote Text File Editor sheet + saving HUD overlay.
+		// Modal remote text editor.
 		renderEditorSheet(ctrl)
 
 		// Per-transfer file conflict resolution dialog (Keep Both / Replace / Skip / Cancel).
@@ -601,9 +590,31 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 	})
 }
 
-type paneDragItem struct {
-	SourcePaneID string
-	Entry        sftp.FileEntry
+func fileLabel(app *state.AppState, en, zh string) string {
+	if currentLocale(app) == i18n.LocaleZHCN {
+		return zh
+	}
+	return en
+}
+
+func deletePrompt(app *state.AppState, p *PaneState) string {
+	entries := p.ConfirmDelete.Get()
+	if len(entries) == 0 {
+		return ""
+	}
+	subject := entries[0].Name
+	if len(entries) > 1 {
+		subject = fmt.Sprintf(fileLabel(app, "%d items", "%d 项"), len(entries))
+	}
+	if p.Kind.Get() == PaneLocal {
+		return fmt.Sprintf(fileLabel(app, "Move %s to Trash?", "将%s移到废纸篓？"), subject)
+	}
+	return fmt.Sprintf(fileLabel(app, "Permanently delete %s?", "永久删除%s？"), subject)
+}
+
+func dropFolder(row ui.Element, c *Controller, p *PaneState, dir func() string) {
+	row.OnDrop(func(item paneDragItem, _ ui.Point) { c.report(p, c.drop(item, p, dir())) })
+	row.OnFileDrop(func(paths []string) { c.report(p, c.externalDrop(p, dir(), paths)) })
 }
 
 func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, isCompact func() bool) {
@@ -615,23 +626,8 @@ func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, u
 	}
 
 	paneCol := ui.Column().Style(paneColStyle).
-		OnFileDrop(func(paths []string) {
-			if err := ctrl.HandleFileDrop(pane, paths); err != nil {
-				pane.Error.Set(err.Error())
-			}
-		}).
-		OnDrop(func(item paneDragItem, _ ui.Point) {
-			if item.SourcePaneID == "" || item.SourcePaneID == pane.ID {
-				return
-			}
-			src := ctrl.Left
-			if item.SourcePaneID == "right" {
-				src = ctrl.Right
-			}
-			if _, err := ctrl.TransferEntry(src, pane, item.Entry); err != nil {
-				pane.Error.Set(err.Error())
-			}
-		})
+		OnFileDrop(func(paths []string) { ctrl.report(pane, ctrl.HandleFileDrop(pane, paths)) }).
+		OnDrop(func(item paneDragItem, _ ui.Point) { ctrl.report(pane, ctrl.drop(item, pane, pane.CurrentPath.Peek())) })
 	paneCol.Children(func() {
 		// 1. Pane Header (44pt): SourceMenu + spinner + Filter field + Actions menu.
 		ui.Row().Style(paneHeaderStyle).Children(func() {
@@ -786,7 +782,7 @@ func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
 
 func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane *PaneState, paneTitle string, uiCtx *ui.Context) {
 	ui.ButtonBase().
-		Label(paneTitle + " Actions").
+		Label(paneTitle+" Actions").
 		Tooltip("Pane actions").
 		Style(
 			s.Width(theme.ControlHeight),
@@ -824,6 +820,10 @@ func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane *PaneStat
 			if pane.Kind.Peek() == PaneRemote && pane.MachineID.Peek() != uuid.Nil && app != nil {
 				mid := pane.MachineID.Peek()
 				dir := pane.CurrentPath.Peek()
+				m.Separator()
+				upload := fileLabel(app, "Upload Files…", "选择文件上传…")
+				m.Item(upload).OnClick(func() { ctrl.chooseUpload(pane, upload) })
+				m.Item(fileLabel(app, "Paste Files", "粘贴文件")).OnClick(func() { ctrl.requestUpload(pane, ctrl.readClipboard) })
 				m.Separator()
 				m.Item(trPeek(app, i18n.KeyFilesOpenTerminalHere)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 					app.OpenTerminalWithSnippet(mid, "cd "+shellQuote(dir))
@@ -987,7 +987,7 @@ func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 	})
 
 	// Inline Delete confirmation bar.
-	ui.Show(func() bool { return pane.ConfirmDelete.Get() != "" }, func() {
+	ui.Show(func() bool { return len(pane.ConfirmDelete.Get()) > 0 }, func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.PaddingX(theme.S3),
@@ -1000,19 +1000,24 @@ func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0)).Children(func() {
 				theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
 				ui.Text(func() string {
-					return trf(ctrl.app, i18n.KeyFilesDeletePrompt, path.Base(pane.ConfirmDelete.Get()))
+					return deletePrompt(ctrl.app, pane)
 				}).Style(theme.FBodyStrong, s.TextColor(theme.CDanger), s.SingleLine(true))
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Shrink(0)).Children(func() {
-				delBtn := theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyFilesConfirmDelete) }, theme.ButtonDanger, func() {
+				delBtn := theme.SmallButton(func() string {
+					if pane.Kind.Get() == PaneLocal {
+						return fileLabel(ctrl.app, "Move to Trash", "移至废纸篓")
+					}
+					return tr(ctrl.app, i18n.KeyFilesConfirmDelete)
+				}, theme.ButtonDanger, func() {
 					if pane.Loading.Peek() {
 						return
 					}
-					ctrl.DeleteEntry(pane, pane.ConfirmDelete.Peek())
+					ctrl.deleteEntries(pane, pane.ConfirmDelete.Peek())
 				})
 				delBtn.Disabled(pane.Loading.Get)
 				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
-					pane.ConfirmDelete.Set("")
+					pane.ConfirmDelete.Set(nil)
 				})
 			})
 		})
@@ -1103,7 +1108,7 @@ func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 }
 
 func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneState, transferIcon theme.IconName, uiCtx *ui.Context, isCompact func() bool) {
-	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+	ui.ScrollView().Focusable().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S1), s.PaddingY(theme.S1), s.PaddingBottom(theme.S6), s.Gap(1)).Children(func() {
 			// Parent directory ".." shortcut row when not at filesystem root.
 			ui.Show(func() bool {
@@ -1113,6 +1118,12 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 				parentRow := ui.Row().Style(fileRowStyle).Children(func() {
 					theme.Icon(theme.IconFolder, 16, theme.CFolder)
 					ui.Text("..").Style(theme.FBody, s.SingleLine(true))
+				})
+				dropFolder(parentRow, ctrl, pane, func() string {
+					if pane.Kind.Peek() == PaneLocal {
+						return filepath.Dir(pane.CurrentPath.Peek())
+					}
+					return path.Dir(pane.CurrentPath.Peek())
 				})
 				parentRow.OnClick(func() {
 					ctrl.focusPane(pane)
@@ -1151,23 +1162,33 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 					row := ui.Row().Style(
 						fileRowStyle,
 						s.Background(func() s.Color {
-							if pane.SelectedPath.Get() == entry.Path {
+							if pane.SelectedPaths.Get()[entry.Path] {
 								return theme.CRowSelected
 							}
 							return s.Transparent
 						}),
-					).Drag(paneDragItem{SourcePaneID: pane.ID, Entry: entry}).ContextMenu(func(m *ui.Menu) {
+					).DragFrom(func() any {
+						entries := ctrl.actionEntries(pane, entry)
+						if len(entries) == 0 {
+							return nil
+						}
+						return paneDragItem{pane.location(), entries}
+					}).ContextMenu(func(m *ui.Menu) {
 						if entry.IsDir {
 							m.Item(trPeek(app, i18n.KeyCommonOpen)).Icon(theme.MenuIcon(theme.IconFolderOpen)).OnClick(func() {
 								ctrl.Navigate(pane, entry.Path)
 							})
 						}
+						m.Item(fileLabel(app, "Select", "选择")).Checked(pane.SelectedPaths.Peek()[entry.Path]).OnClick(func() { ctrl.selectEntry(pane, entry, ui.Cmd) })
 						m.Item(trPeek(app, i18n.KeyFilesCopyToPeer)).Icon(theme.MenuIcon(transferIcon)).OnClick(func() {
-							_, _ = ctrl.TransferEntry(pane, other, entry)
+							ctrl.copySelection(pane, other, entry)
 						})
 						if !entry.IsDir && pane.Kind.Peek() == PaneRemote {
+							session := pane.SessionID.Peek()
 							m.Item(trPeek(app, i18n.KeyFilesEditRemoteFile)).Icon(theme.MenuIcon(theme.IconFileText)).OnClick(func() {
-								ctrl.OpenRemoteEditor(pane, entry.Path)
+								if pane.SessionID.Peek() == session {
+									ctrl.OpenRemoteEditor(pane, entry.Path)
+								}
 							})
 						}
 						m.Separator()
@@ -1185,7 +1206,7 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 						})
 						m.Separator()
 						m.Item(trPeek(app, i18n.KeyFilesDeleteEllipsis)).Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() {
-							pane.ConfirmDelete.Set(entry.Path)
+							pane.ConfirmDelete.Set(ctrl.actionEntries(pane, entry))
 						})
 					}).Children(func() {
 						// Name column: Lucide file-type icon + filename + monospace permissions.
@@ -1199,10 +1220,7 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 							s.Cursor(s.CursorPointer),
 						).OnClick(func() {
 							ctrl.focusPane(pane)
-							pane.SelectedPath.Set(entry.Path)
-							if entry.IsDir {
-								ctrl.Navigate(pane, entry.Path)
-							}
+							ctrl.selectEntry(pane, entry, ui.Current().Modifiers())
 						}).Children(func() {
 							ui.Box().Style(s.Width(20), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 								theme.Icon(iconName, 16, iconColor)
@@ -1251,11 +1269,11 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 						ui.Row().Style(s.Width(88), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(0)).Children(func() {
 							theme.IconButton(transferIcon, "Transfer "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
 								ctrl.focusPane(pane)
-								_, _ = ctrl.TransferEntry(pane, other, entry)
+								ctrl.copySelection(pane, other, entry)
 							})
 							if !entry.IsDir {
 								ui.Show(func() bool { return pane.Kind.Get() == PaneRemote }, func() {
-									theme.IconButton(theme.IconFileText, "Edit "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
+									theme.IconButton(theme.IconFileText, ctrl.editorLabel("Edit ", "编辑 ")+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
 										ctrl.focusPane(pane)
 										ctrl.OpenRemoteEditor(pane, entry.Path)
 									})
@@ -1268,12 +1286,14 @@ func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneS
 							})
 							delBtn := theme.IconButton(theme.IconTrash, "Delete "+entry.Name, theme.ButtonGhost, theme.ButtonSmall, func() {
 								ctrl.focusPane(pane)
-								pane.ConfirmDelete.Set(entry.Path)
+								pane.ConfirmDelete.Set(ctrl.actionEntries(pane, entry))
 							})
 							delBtn.Style(s.TextColor(theme.CDanger))
 						})
 					})
-					_ = row
+					if entry.IsDir {
+						dropFolder(row, ctrl, pane, func() string { return entry.Path })
+					}
 				})
 			})
 		})
@@ -1529,72 +1549,6 @@ func transferSubtitle(app *state.AppState, cur sftp.TransferProgress) string {
 	default:
 		return string(cur.State)
 	}
-}
-
-func renderEditorSheet(ctrl *Controller) {
-	ed := ctrl.Editor
-	ui.Show(func() bool { return ed.Open.Get() }, func() {
-		ui.ZStack().Style(editorBackdropStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720)).Children(func() {
-				theme.Sheet(trPeek(ctrl.app, i18n.KeyFilesRemoteEditorTitle), "", func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						// File path + Modified pill row.
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0), s.Grow(1)).Children(func() {
-								theme.Icon(theme.IconFileText, 14, theme.CAccent)
-								ui.Text(func() string { return ed.FilePath.Get() }).Style(theme.FCode, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-							})
-							ui.Show(func() bool { return ed.IsDirty() }, func() {
-								theme.Tag(func() string { return tr(ctrl.app, i18n.KeyFilesEditorModified) }, theme.IconPencil, theme.TagWarning)
-							})
-						})
-
-						ui.Show(func() bool { return ed.Error.Get() != "" }, func() {
-							ui.Row().Style(
-								s.Width(s.Fill),
-								s.Padding(theme.S2),
-								s.Radius(theme.RadiusMD),
-								s.Background(theme.CDangerFill),
-								s.Align(s.Center),
-								s.Gap(theme.S2),
-							).Children(func() {
-								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-								ui.Text(func() string { return ed.Error.Get() }).Style(theme.FHelp, s.TextColor(theme.CDanger))
-							})
-						})
-
-						ui.Show(func() bool { return ed.Loading.Get() }, func() {
-							ui.Row().Style(s.Width(s.Fill), s.Height(200), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
-								ui.Spinner()
-								ui.Text(func() string { return tr(ctrl.app, i18n.KeyFilesEditorLoading) }).Style(theme.FHelp)
-							})
-						}, func() {
-							ui.TextArea(ed.Content).Placeholder(trPeek(ctrl.app, i18n.KeyFilesEditorPlaceholder)).Style(editorTextAreaStyle)
-						})
-					})
-				}, func() {
-					theme.Button(func() string { return tr(ctrl.app, i18n.KeyFilesEditorClose) }, theme.ButtonGhost, func() {
-						ctrl.CloseEditor()
-					})
-					theme.Button(func() string { return tr(ctrl.app, i18n.KeyCommonRevert) }, theme.ButtonSecondary, func() {
-						ctrl.RevertEditor()
-					})
-					theme.ButtonWith(func() string {
-						if ed.Saving.Get() {
-							return tr(ctrl.app, i18n.KeyFilesEditorSaving)
-						}
-						return tr(ctrl.app, i18n.KeyFilesEditorSaveFile)
-					}, theme.IconCheck, theme.ButtonPrimary, theme.ButtonRegular, func() {
-						ctrl.SaveEditor()
-					})
-				})
-			})
-
-			ui.Show(func() bool { return ed.Saving.Get() }, func() {
-				theme.ProgressHUD(trPeek(ctrl.app, i18n.KeyFilesEditorSavingHUD))
-			})
-		})
-	})
 }
 
 func shellQuote(p string) string {
