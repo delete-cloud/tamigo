@@ -314,6 +314,23 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 }
 
 func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, loc i18n.Locale) {
+	if pins := app.MenuBarPins(); pins != nil {
+		theme.ButtonWith(func() string {
+			if slices.Contains(pins.IDs(), machineID) {
+				if loc == i18n.LocaleZHCN {
+					return "从菜单栏移除"
+				}
+				return "Remove from Menu Bar"
+			}
+			if loc == i18n.LocaleZHCN {
+				return "在菜单栏监控"
+			}
+			return "Monitor in Menu Bar"
+		}, theme.IconMonitor, theme.ButtonGhost, theme.ButtonSmall, func() {
+			pins.Set(machineID, !slices.Contains(pins.IDs(), machineID))
+		})
+	}
+
 	hasMetrics := ui.NewMemo(func() bool {
 		return app.MetricsByMachine.Get()[machineID] != nil
 	})
@@ -1238,6 +1255,24 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 								theme.IconButton(theme.IconFileText, app.TLoc(loc, i18n.KeyInspectorLogs), theme.ButtonGhost, theme.ButtonSmall, func() {
 									fetchContainerLogs(app, is, machineID, ct.ID, ct.Name)
 								})
+							})
+						})
+
+						ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+							launch := func(cmd string, err error) {
+								if err != nil {
+									app.ShowToast(app.TLoc(loc, i18n.KeyInspectorInvalidContainer), theme.ToneDanger)
+									return
+								}
+								app.OpenTerminalWithSnippet(machineID, cmd)
+							}
+							if ct.Running() {
+								theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorShell), theme.ButtonSecondary, func() {
+									launch(monitor.BuildContainerShellCommand(is.containerRuntime.Peek(), ct.ID))
+								})
+							}
+							theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorFollowLogs), theme.ButtonSecondary, func() {
+								launch(monitor.BuildContainerLogsCommand(is.containerRuntime.Peek(), ct.ID, 200, true))
 							})
 						})
 

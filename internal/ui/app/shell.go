@@ -13,6 +13,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
+	"github.com/delete-cloud/tamigo/internal/ui/vault"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -243,13 +244,13 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 			lockDialogOpen.Set(true)
 		}
 	})
-	ui.Watch(app.ActiveRoute.Get, func(_, _ state.Route) {
-		if mMode.Peek() != mobileModeRoute {
-			mMode.Set(mobileModeRoute)
-		}
+	uiCtx := ui.Current()
+	vault.BindSnippetWindow(app)
+	watchTerminalDirectories(app, mMode, terminal.Shared(app), files.Shared(app))
+	isCompact := ui.NewMemo(func() bool {
+		return theme.IsCompact(uiCtx.Size().Get().Width)
 	})
 
-	uiCtx := ui.Current()
 	// When OpenInterfaceAutomatically is disabled, terminal/SFTP launches stay on
 	// the current page while opening the session in the background so it appears
 	// immediately in the sidebar Sessions list.
@@ -266,11 +267,7 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 			termCtrl := terminal.Shared(app)
 			termCtrl.BindUIContext(uiCtx)
 			for _, req := range app.ConsumeTerminalRequests() {
-				if req.Local {
-					termCtrl.OpenLocalTab()
-					continue
-				}
-				termCtrl.OpenOrFocusTab(req.MachineID, req.SnippetCode, req.ReuseExisting)
+				termCtrl.OpenRequest(req)
 			}
 		})
 	}, nil)
@@ -287,13 +284,10 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 			filesCtrl := files.Shared(app)
 			filesCtrl.BindUIContext(uiCtx)
 			for _, req := range app.ConsumeSFTPRequests() {
-				filesCtrl.SetPaneRemote(filesCtrl.Right, req.MachineID, req.InitialPath)
+				filesCtrl.SetPaneRemoteSnapshot(filesCtrl.Right, req.Target(), req.InitialPath)
 			}
 		})
 	}, nil)
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompact(uiCtx.Size().Get().Width)
-	})
 	glassActive := ui.NewMemo(func() bool {
 		prefs := app.Preferences.Get()
 		return prefs.FrostedGlass && !uiCtx.Preferences().ReduceTransparency && uiCtx.Vibrancy().Get()
@@ -947,7 +941,28 @@ func sessionOwnersKey(owners []sessionOwner) string {
 
 func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobileMode], mBackOrigin *ui.Signal[mobileMode]) {
 	termCtrl := terminal.Shared(app)
-	filesCtrl := files.Shared(app)
+	sessions := newSidebarSessions(app, termCtrl, files.Shared(app))
+	ui.Watch(app.ActiveRoute.Get, func(route, prev state.Route) {
+		// Session teardown may reset the underlying route to Home, and a
+		// reopened monitor may immediately change it back. Keep the visible
+		// hub and its captured confirmation. The Home tab sets mode itself.
+		if mMode.Peek() == mobileModeSessions && ((prev.IsSession() && route == state.RouteHome) ||
+			(sessions.pending.Peek() != nil && route.IsSession())) {
+			return
+		}
+		mMode.Set(mobileModeRoute)
+	})
+
+	// Only pop on a nonempty -> empty transition. The Terminal shortcut
+	// intentionally opens the empty quick-connect screen.
+	ui.Watch(func() int { return len(termCtrl.Tabs.Get()) }, func(n, prev int) {
+		if n == 0 && prev > 0 && app.ActiveRoute.Peek() == state.RouteTerminal &&
+			mMode.Peek() == mobileModeRoute && len(app.TerminalRequests.Peek()) == 0 {
+			mMode.Set(mobileModeSessions)
+			app.SetActiveSessionMachine(nil)
+			app.Navigate(state.RouteHome)
+		}
+	})
 
 	ui.Column().Style(shellRootStyle, s.Background(theme.CWindow)).Children(func() {
 		// Compact back bar when viewing a pushed sub-page from More or Sessions.
@@ -996,7 +1011,7 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 			ui.DynamicOn(mMode.Get, func(mode mobileMode) {
 				switch mode {
 				case mobileModeSessions:
-					renderMobileSessionsHub(app, termCtrl, filesCtrl, mMode, mBackOrigin)
+					sessions.renderMobileHub(mMode, mBackOrigin)
 				case mobileModeMore:
 					renderMobileMoreHub(app, mMode, mBackOrigin)
 				default:
@@ -1098,72 +1113,40 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 	})
 }
 
-func renderMobileSessionsHub(app *state.AppState, termCtrl *terminal.Controller, filesCtrl *files.Controller, mMode, mBackOrigin *ui.Signal[mobileMode]) {
-	owners := ui.NewMemoFunc(func() []sessionOwner {
-		return collectSessionOwners(app, termCtrl, filesCtrl)
-	}, nil)
-	ownersKey := ui.NewMemo(func() string {
-		return sessionOwnersKey(owners.Get())
-	})
+func (sessions *sidebarSessions) renderMobileHub(mMode, mBackOrigin *ui.Signal[mobileMode]) {
+	app := sessions.app
+	// The tab confirmation lives on the terminal page. Leaving that page
+	// cancels the hidden request so it cannot block hub close actions.
+	if sessions.term.PendingCloseTabID.Peek() != "" {
+		sessions.term.CancelCloseTab()
+	}
+	ui.OnCleanup(func() { sessions.pending.Set(nil) })
+	sessions.renderConfirmation()
+	open := func(route state.Route) {
+		mBackOrigin.Set(mobileModeSessions)
+		if app.ActiveRoute.Peek() == route {
+			mMode.Set(mobileModeRoute)
+		} else {
+			// The route watcher reveals the destination after Navigate posts.
+			app.Navigate(route)
+		}
+	}
 
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S4), s.Gap(theme.S4)).Children(func() {
-			theme.PageTitle(func() string { return app.T(i18n.KeyNavSessions) }, "")
-
-			ui.Show(func() bool { return ownersKey.Get() == "" }, func() {
-				theme.EmptyStateIcon(
-					theme.IconSquareTerminal,
-					func() string { return app.T(i18n.KeyShellNoActiveSessions) },
-					func() string { return app.T(i18n.KeyShellNoActiveDesc) },
-					"",
-					nil,
-				)
-			}, func() {
-				ui.DynamicOn(ownersKey.Get, func(_ string) {
-					list := owners.Peek()
-					theme.Card(func() {
-						rows := make([]func(), 0, len(list))
-						for _, o := range list {
-							owner := o
-							rows = append(rows, func() {
-								renderMobileGroupedRow(theme.IconSquareTerminal, func() string { return owner.title }, nil, func() {
-									id := owner.machineID
-									app.SetActiveSessionMachine(&id)
-									mBackOrigin.Set(mobileModeSessions)
-									mMode.Set(mobileModeRoute)
-									switch {
-									case len(owner.terminals) > 0:
-										termCtrl.SelectTab(owner.terminals[0].ID)
-										app.Navigate(state.RouteTerminal)
-									case len(owner.panes) > 0:
-										filesCtrl.ShowPane(owner.panes[0].pane)
-										app.Navigate(state.RouteFiles)
-									default:
-										app.Navigate(state.RouteMonitor)
-									}
-								})
-							})
-						}
-						theme.DividedStack(rows...)
-					}, s.PaddingY(theme.S1), s.PaddingX(theme.S3))
-				})
-			})
+			sessions.renderMobileList(open)
 
 			// Quick open tools.
 			theme.Card(func() {
 				theme.DividedStack(
 					func() {
 						renderMobileGroupedRow(theme.IconSquareTerminal, func() string { return app.T(i18n.KeyNavTerminal) }, nil, func() {
-							mBackOrigin.Set(mobileModeSessions)
-							mMode.Set(mobileModeRoute)
-							app.Navigate(state.RouteTerminal)
+							open(state.RouteTerminal)
 						})
 					},
 					func() {
 						renderMobileGroupedRow(theme.IconFolder, func() string { return app.T(i18n.KeyNavFiles) }, nil, func() {
-							mBackOrigin.Set(mobileModeSessions)
-							mMode.Set(mobileModeRoute)
-							app.Navigate(state.RouteFiles)
+							open(state.RouteFiles)
 						})
 					},
 				)

@@ -1,13 +1,9 @@
-//go:build ios || android || windows
+//go:build !((darwin && !ios) || (linux && !android) || freebsd || openbsd || netbsd)
 
 package ssh
 
-import (
-	"io"
+import "net"
 
-	"golang.org/x/crypto/ssh"
-)
-
-func connectAgent(_ string) (ssh.AuthMethod, io.Closer, error) {
-	return nil, nil, ErrAgentUnsupported
+func dialAgent(_ string) (net.Conn, error) {
+	return nil, ErrAgentUnsupported
 }

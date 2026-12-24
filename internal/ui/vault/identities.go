@@ -46,6 +46,7 @@ type identitiesController struct {
 	detailGroup        *ui.Signal[string]
 	detailComment      *ui.Signal[string]
 	detailMode         *ui.Signal[identAuthMode]
+	detailAgent        *identityAgentEditor
 	detailPassword     *ui.Signal[string] // STRICT WRITE-ONLY
 	detailPrivKey      *ui.Signal[string] // STRICT WRITE-ONLY
 	detailPublicKey    *ui.Signal[string]
@@ -57,13 +58,14 @@ type identitiesController struct {
 	detailGenAppliedPass string
 
 	// Add / Edit Identity Sheet signals.
-	editorOpen *ui.Signal[bool]
-	editingID  *ui.Signal[uuid.UUID]
-	name       *ui.Signal[string]
-	username   *ui.Signal[string]
-	group      *ui.Signal[string]
-	comment    *ui.Signal[string]
-	authMode   *ui.Signal[identAuthMode]
+	editorOpen  *ui.Signal[bool]
+	editingID   *ui.Signal[uuid.UUID]
+	name        *ui.Signal[string]
+	username    *ui.Signal[string]
+	group       *ui.Signal[string]
+	comment     *ui.Signal[string]
+	authMode    *ui.Signal[identAuthMode]
+	editorAgent *identityAgentEditor
 	// Write-only secret inputs — NEVER pre-populated from vault and cleared immediately after Save.
 	passwordInput        *ui.Signal[string]
 	privateKeyInput      *ui.Signal[string]
@@ -98,6 +100,7 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 		detailGroup:        ui.NewSignal(""),
 		detailComment:      ui.NewSignal(""),
 		detailMode:         ui.NewSignal(identModeKey),
+		detailAgent:        newIdentityAgentEditor(),
 		detailPassword:     ui.NewSignal(""),
 		detailPrivKey:      ui.NewSignal(""),
 		detailPublicKey:    ui.NewSignal(""),
@@ -111,6 +114,7 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 		group:              ui.NewSignal(""),
 		comment:            ui.NewSignal(""),
 		authMode:           ui.NewSignal(identModeKey),
+		editorAgent:        newIdentityAgentEditor(),
 		passwordInput:      ui.NewSignal(""),
 		privateKeyInput:    ui.NewSignal(""),
 		publicKeyView:      ui.NewSignal(""),
@@ -130,7 +134,7 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 func authModeFromRedacted(red domain.RedactedIdentity) identAuthMode {
 	switch red.AuthKind {
 	case domain.IdentityAuthAgent:
-		if red.AgentName == "1Password" {
+		if red.AgentSocket != nil && *red.AgentSocket == domain.OnePasswordAgentSocket {
 			return identMode1Password
 		}
 		return identModeSSHAgent
@@ -151,7 +155,7 @@ func (c *identitiesController) loadDetail(red domain.RedactedIdentity) {
 	// STRICT WRITE-ONLY INVARIANT: never populate Password or PrivateKey into UI signals.
 	c.detailPassword.Set("")
 	c.detailPrivKey.Set("")
-	c.detailPublicKey.Set(red.PublicKey)
+	c.detailAgent.load(red, c.detailPublicKey)
 	c.detailReplacingKey.Set(!red.HasPrivateKey)
 	c.detailHasGenKey.Set(false)
 	c.detailGenPrivKey = ""
@@ -189,6 +193,7 @@ func (c *identitiesController) saveDetail() {
 		c.detailPrivKey.Peek(),
 		genPriv,
 		c.detailPublicKey.Peek(),
+		c.detailAgent,
 	)
 	if err != nil {
 		c.detailErr.Set(err.Error())
@@ -203,7 +208,7 @@ func (c *identitiesController) saveDetail() {
 	c.detailReplacingKey.Set(false)
 	c.detailErr.Set("")
 	if updated, ok := c.app.IdentityByID(id); ok {
-		c.detailPublicKey.Set(updated.PublicKey)
+		c.detailAgent.load(updated, c.detailPublicKey)
 	}
 }
 
@@ -238,7 +243,7 @@ func (c *identitiesController) openCreate() {
 	c.authMode.Set(identModeKey)
 	c.passwordInput.Set("")
 	c.privateKeyInput.Set("")
-	c.publicKeyView.Set("")
+	c.editorAgent.load(domain.RedactedIdentity{}, c.publicKeyView)
 	c.hasGeneratedKey.Set(false)
 	c.generatedPrivateKey = ""
 	c.generatedAppliedPass = ""
@@ -257,7 +262,7 @@ func (c *identitiesController) openEdit(red domain.RedactedIdentity) {
 	// STRICT WRITE-ONLY INVARIANT: never populate Password or PrivateKey into edit fields.
 	c.passwordInput.Set("")
 	c.privateKeyInput.Set("")
-	c.publicKeyView.Set(red.PublicKey)
+	c.editorAgent.load(red, c.publicKeyView)
 	c.hasGeneratedKey.Set(false)
 	c.generatedPrivateKey = ""
 	c.generatedAppliedPass = ""
@@ -322,6 +327,7 @@ func (c *identitiesController) saveEditor() {
 		c.privateKeyInput.Peek(),
 		genPriv,
 		c.publicKeyView.Peek(),
+		c.editorAgent,
 	)
 	if err != nil {
 		c.editorErr.Set(err.Error())
@@ -547,6 +553,7 @@ func (c *identitiesController) persistIdentity(
 	name, username, group, comment string,
 	mode identAuthMode,
 	passwordInput, privKeyInput, generatedPrivKey, publicKeyView string,
+	agentDraft ...*identityAgentEditor,
 ) error {
 	var ident domain.Identity
 	if existing, err := c.app.Vault().Identity(id); err == nil {
@@ -561,18 +568,18 @@ func (c *identitiesController) persistIdentity(
 	ident.SetName(strings.TrimSpace(name))
 
 	switch mode {
-	case identModeSSHAgent:
-		sock := ""
+	case identModeSSHAgent, identMode1Password:
+		if len(agentDraft) != 1 {
+			return errors.New("missing agent editor")
+		}
+		sock, err := agentDraft[0].socket(mode, c.app.Locale.Peek())
+		if err != nil {
+			return err
+		}
 		ident.SetAgentSocket(&sock)
 		ident.Password = ""
 		ident.PrivateKey = ""
-		ident.PublicKey = strings.TrimSpace(publicKeyView)
-	case identMode1Password:
-		sock := domain.OnePasswordAgentSocket
-		ident.SetAgentSocket(&sock)
-		ident.Password = ""
-		ident.PrivateKey = ""
-		ident.PublicKey = strings.TrimSpace(publicKeyView)
+		ident.PublicKey = agentDraft[0].selected.Peek()
 	case identModePassword:
 		ident.SetAgentSocket(nil)
 		ident.PrivateKey = ""
@@ -934,7 +941,9 @@ func (c *identitiesController) detailCard(loc i18n.Locale, red domain.RedactedId
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
 				theme.IconButton(theme.IconPencil, c.app.TLoc(loc, i18n.KeyIdentitiesEditInSheet), theme.ButtonGhost, theme.ButtonSmall, func() {
-					c.openEdit(item)
+					if latest, ok := c.app.IdentityByID(item.ID); ok {
+						c.openEdit(latest)
+					}
 				})
 				theme.IconButton(theme.IconCopyPlus, c.app.TLoc(loc, i18n.KeyCommonDuplicate), theme.ButtonGhost, theme.ButtonSmall, func() {
 					c.duplicateIdentity(item.ID)
@@ -999,7 +1008,7 @@ func (c *identitiesController) detailCard(loc i18n.Locale, red domain.RedactedId
 		ui.DynamicOn(c.detailMode.Get, func(mode identAuthMode) {
 			switch mode {
 			case identModeSSHAgent, identMode1Password:
-				theme.HelpText(c.app.TLoc(loc, i18n.KeyIdentitiesAgentHelp), false)
+				c.agentFields(loc, mode, c.detailAgent)
 			case identModePassword:
 				fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPasswordWriteOnly), func() {
 					theme.TextField(c.detailPassword, c.app.TLoc(loc, i18n.KeyIdentitiesPasswordPlaceholder), true).
@@ -1321,6 +1330,12 @@ func (c *identitiesController) editorDialog() {
 								{Value: identMode1Password, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuth1Password)},
 								{Value: identModePassword, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthPassword)},
 							}, true)
+						})
+
+						ui.DynamicOn(c.authMode.Get, func(mode identAuthMode) {
+							if mode == identModeSSHAgent || mode == identMode1Password {
+								c.agentFields(loc, mode, c.editorAgent)
+							}
 						})
 
 						ui.Show(func() bool {

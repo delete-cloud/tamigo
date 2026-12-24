@@ -672,6 +672,7 @@ func (s *AppState) setSyncStatus(
 ) {
 	s.post(func() {
 		prev := s.SyncStatus.Peek()
+		s.recordDiagnostic("Sync", string(status))
 		next := SyncStatusInfo{
 			Status:          status,
 			LastSyncedAt:    prev.LastSyncedAt,

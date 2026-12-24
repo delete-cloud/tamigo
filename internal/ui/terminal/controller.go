@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	tssh "github.com/delete-cloud/tamigo/internal/ssh"
@@ -64,6 +65,9 @@ type Tab struct {
 	IsLocal        bool
 	HostLabel      string
 	PendingSnippet string
+	// Captured from the vault at tab creation. A UUID alone can be
+	// reassigned to a different host while a command is waiting.
+	machine domain.Machine
 
 	Title         *ui.Signal[string]
 	Status        *ui.Signal[SessionStatus]
@@ -81,8 +85,12 @@ type Tab struct {
 	closed     bool
 }
 
-func (t *Tab) closeActiveResources() {
+func (t *Tab) closeActiveResources(seq uint64) {
 	t.mu.Lock()
+	if seq != 0 && t.dialSeq != seq {
+		t.mu.Unlock()
+		return
+	}
 	cancel := t.cancelDial
 	t.cancelDial = nil
 	rend := t.renderer
@@ -164,6 +172,9 @@ type Controller struct {
 	rendererFactory RendererFactory
 	dialPTY         DialPTYFunc
 	postFn          func(func())
+	retryDelay      time.Duration
+
+	DirectoryReports *ui.Signal[map[uuid.UUID]DirectoryReport]
 
 	Tabs              *ui.Signal[[]*Tab]
 	ActiveTabID       *ui.Signal[string]
@@ -184,6 +195,8 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 	c := &Controller{
 		app:               app,
 		rendererFactory:   newPlatformRenderer,
+		retryDelay:        10 * time.Second,
+		DirectoryReports:  ui.NewSignalFunc(map[uuid.UUID]DirectoryReport{}, nil),
 		Tabs:              ui.NewSignalFunc([]*Tab{}, nil),
 		ActiveTabID:       ui.NewSignal(""),
 		PendingCloseTabID: ui.NewSignal(""),
@@ -191,7 +204,6 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 		SnippetQuery:      ui.NewSignal(""),
 		QuickConnect:      ui.NewSignal(false),
 	}
-	c.dialPTY = c.defaultDialPTY
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
@@ -228,11 +240,11 @@ func (c *Controller) post(fn func()) {
 	fn()
 }
 
-func (c *Controller) defaultDialPTY(ctx context.Context, machineID uuid.UUID) (PTYConn, io.Closer, error) {
+func (c *Controller) defaultDialPTY(ctx context.Context, machine domain.Machine, automatic bool) (PTYConn, io.Closer, error) {
 	if c.app == nil {
 		return nil, nil, fmt.Errorf("terminal: app state is nil")
 	}
-	client, err := c.app.DialMachine(ctx, machineID)
+	client, err := c.app.DialTerminalSnapshot(ctx, machine, automatic)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -289,9 +301,33 @@ func (c *Controller) OpenTab(machineID uuid.UUID, snippetCode string) *Tab {
 // OpenOrFocusTab opens a terminal tab for machineID, or selects an already-open tab
 // for machineID when reuseExisting is true and snippetCode is empty.
 func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reuseExisting bool) *Tab {
+	m := domain.Machine{ID: machineID}
+	if c.app != nil {
+		var ok bool
+		m, ok = c.app.MachineByID(machineID)
+		if !ok {
+			return nil
+		}
+	}
+	return c.openTarget(m, snippetCode, reuseExisting)
+}
+
+// OpenRequest must not re-resolve a queued command against a new host.
+func (c *Controller) OpenRequest(req state.TerminalRequest) *Tab {
+	if req.Local {
+		return c.OpenLocalTab()
+	}
+	return c.openTarget(req.Target(), req.SnippetCode, req.ReuseExisting)
+}
+
+func (c *Controller) openTarget(machine domain.Machine, snippetCode string, reuseExisting bool) *Tab {
+	machineID := machine.ID
+	if c.app != nil && !c.app.MatchesMachine(machine) {
+		return nil
+	}
 	if reuseExisting && snippetCode == "" && machineID != uuid.Nil {
 		for _, existing := range c.Tabs.Peek() {
-			if existing.MachineID == machineID {
+			if existing.MachineID == machineID && c.matchesTarget(existing) {
 				c.SelectTab(existing.ID)
 				return existing
 			}
@@ -299,10 +335,11 @@ func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reu
 	}
 	label := machineID.String()
 	initialDir := ""
+	startup := ""
 	if c.app != nil {
-		m, ok := c.app.MachineByID(machineID)
-		if !ok {
-			return nil
+		m := machine
+		if report, ok := c.DirectoryReports.Peek()[machineID]; ok && !c.IsCurrentDirectory(machineID, report) {
+			c.forgetDirectory(machineID)
 		}
 		if m.Name != "" {
 			label = m.Name
@@ -310,13 +347,11 @@ func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reu
 			label = m.RemoteAddress
 		}
 		initialDir = m.FileTransferLoginPath()
-		if snippetCode == "" {
-			if sid, hasStartup := m.StartupSnippet(); hasStartup {
-				for _, sn := range c.app.Snippets.Peek() {
-					if sn.ID == sid {
-						snippetCode = sn.Code
-						break
-					}
+		if sid, hasStartup := m.StartupSnippet(); hasStartup {
+			for _, sn := range c.app.Snippets.Peek() {
+				if sn.ID == sid {
+					startup = sn.Code
+					break
 				}
 			}
 		}
@@ -325,8 +360,9 @@ func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reu
 	tab := &Tab{
 		ID:             fmt.Sprintf("tab-%d", c.seq.Add(1)),
 		MachineID:      machineID,
+		machine:        machine,
 		HostLabel:      label,
-		PendingSnippet: snippetCode,
+		PendingSnippet: shellInput(startup, snippetCode),
 		Title:          ui.NewSignal(label),
 		Status:         ui.NewSignal(StatusConnecting),
 		StatusMessage:  ui.NewSignal("Connecting…"),
@@ -351,8 +387,13 @@ func (c *Controller) OpenOrFocusTab(machineID uuid.UUID, snippetCode string, reu
 }
 
 func (c *Controller) connectTab(tab *Tab) {
+	c.connect(tab, 0, 0)
+}
+
+func (c *Controller) connect(tab *Tab, previousSeq uint64, attempt int) {
 	tab.mu.Lock()
-	if tab.closed {
+	// A manual reconnect or a close wins even if the timer just fired.
+	if tab.closed || (attempt > 0 && tab.dialSeq != previousSeq) {
 		tab.mu.Unlock()
 		return
 	}
@@ -393,6 +434,10 @@ func (c *Controller) connectTab(tab *Tab) {
 		if !isCurrent() {
 			return
 		}
+		if mySeq > 1 && !tab.IsLocal {
+			c.forgetTabDirectory(tab)
+			tab.CurrentDir.Set(tab.machine.FileTransferLoginPath())
+		}
 		tab.Renderer.Set(nil)
 		tab.HostKeyPrompt.Set(nil)
 		tab.Status.Set(StatusConnecting)
@@ -405,7 +450,24 @@ func (c *Controller) connectTab(tab *Tab) {
 		err       error
 	)
 	if !tab.IsLocal {
-		ptyConn, sshCloser, err = c.dialPTY(dialCtx, tab.MachineID)
+		if c.dialPTY != nil {
+			if !c.matchesTarget(tab) {
+				err = errTargetChanged
+			} else {
+				ptyConn, sshCloser, err = c.dialPTY(dialCtx, tab.MachineID)
+			}
+		} else {
+			ptyConn, sshCloser, err = c.defaultDialPTY(dialCtx, tab.machine, attempt > 0)
+		}
+		if err == nil && !c.matchesTarget(tab) {
+			if ptyConn != nil {
+				_ = ptyConn.Close()
+			}
+			if sshCloser != nil {
+				_ = sshCloser.Close()
+			}
+			err = errTargetChanged
+		}
 		if err != nil {
 			if dialCtx.Err() != nil || !isCurrent() {
 				return
@@ -440,7 +502,7 @@ func (c *Controller) connectTab(tab *Tab) {
 					return
 				}
 				tab.Status.Set(StatusError)
-				tab.StatusMessage.Set(err.Error())
+				tab.StatusMessage.Set(c.retryMessage(dialCtx, tab, mySeq, attempt, err))
 			})
 			return
 		}
@@ -466,8 +528,17 @@ func (c *Controller) connectTab(tab *Tab) {
 		prefs = c.app.Preferences.Peek()
 	}
 
+	// Renderers report EOF (often code 0) for both a clean exit and a
+	// broken connection. SSH's exit status distinguishes the two.
+	waiter, hasWait := ptyConn.(interface{ Wait() error })
+	// The mobile WebView bridge routes input by renderer session ID. Late
+	// messages or cleanup from an old page must not target its replacement.
+	sessionID := tab.ID
+	if mySeq > 1 {
+		sessionID = fmt.Sprintf("%s.%d", tab.ID, mySeq)
+	}
 	rend, err := c.rendererFactory(ptyConn, RendererCallbacks{
-		SessionID: tab.ID,
+		SessionID: sessionID,
 		Local:     tab.IsLocal,
 		Prefs:     prefs,
 		PostFn:    c.post,
@@ -476,9 +547,7 @@ func (c *Controller) connectTab(tab *Tab) {
 				return
 			}
 			c.post(func() {
-				if isCurrent() {
-					tab.CurrentDir.Set(dir)
-				}
+				c.reportSessionDirectory(tab, mySeq, dir)
 			})
 		},
 		OnTitle: func(title string) {
@@ -491,7 +560,7 @@ func (c *Controller) connectTab(tab *Tab) {
 			}
 		},
 		OnExit: func(code int) {
-			if !isCurrent() {
+			if hasWait || !isCurrent() {
 				return
 			}
 			c.post(func() {
@@ -502,9 +571,15 @@ func (c *Controller) connectTab(tab *Tab) {
 			})
 		},
 	})
+	// Renderer initialization can block. Check again before publishing it
+	// and sending the hook, startup snippet or initial command.
+	if err == nil && !c.matchesTarget(tab) {
+		_ = rend.Close()
+		err = errTargetChanged
+	}
 	if err != nil {
 		if isCurrent() {
-			tab.closeActiveResources()
+			tab.closeActiveResources(mySeq)
 			c.post(func() {
 				if isCurrent() {
 					tab.Status.Set(StatusError)
@@ -535,10 +610,19 @@ func (c *Controller) connectTab(tab *Tab) {
 		return
 	}
 	tab.renderer = rend
+	// Snippets may have side effects. Consume once, even if the connection
+	// drops mid-write. The session-scoped hook is safe to repeat.
 	pending := tab.PendingSnippet
 	tab.PendingSnippet = ""
 	tab.mu.Unlock()
 
+	if tab.machine.ShellIntegration() {
+		pending = shellInput(shellDirectoryHook) + pending
+	}
+	if pending != "" && isCurrent() {
+		// Address this renderer directly, never a newer connection on this tab.
+		_ = rend.Write([]byte(pending))
+	}
 	c.post(func() {
 		if !isCurrent() {
 			return
@@ -548,8 +632,22 @@ func (c *Controller) connectTab(tab *Tab) {
 		tab.StatusMessage.Set("Connected")
 	})
 
-	if pending != "" {
-		_ = tab.SendBytes([]byte(pending + "\n"))
+	if hasWait {
+		go func() {
+			exitErr := waiter.Wait()
+			c.post(func() {
+				if !isCurrent() || dialCtx.Err() != nil {
+					return
+				}
+				tab.Status.Set(StatusDisconnected)
+				if exitErr == nil {
+					tab.StatusMessage.Set("Session ended (exit 0)")
+					return
+				}
+				// A successful connection resets the retry budget.
+				tab.StatusMessage.Set(c.retryMessage(dialCtx, tab, mySeq, 0, exitErr))
+			})
+		}()
 	}
 }
 
@@ -621,6 +719,9 @@ func (c *Controller) TrustUnknownAndReconnect(tabID string) error {
 	}
 	if prompt.Mismatch {
 		return fmt.Errorf("terminal: refusing to auto-trust mismatched host key for %s:%d", prompt.Host, prompt.Port)
+	}
+	if !c.matchesTarget(tab) {
+		return errTargetChanged
 	}
 	if c.app != nil {
 		if err := c.app.TrustHostKey(prompt.Host, prompt.Port, prompt.Offered.Line()); err != nil {
@@ -713,12 +814,13 @@ func (c *Controller) CloseTab(tabID string) {
 	closing.mu.Lock()
 	closing.closed = true
 	closing.mu.Unlock()
-	closing.closeActiveResources()
+	closing.closeActiveResources(0)
 	closing.Renderer.Set(nil)
 
 	next := make([]*Tab, 0, len(tabs)-1)
 	next = append(next, tabs[:idx]...)
 	next = append(next, tabs[idx+1:]...)
+	c.forgetTabDirectory(closing)
 	c.Tabs.Set(next)
 
 	if c.ActiveTabID.Peek() == tabID {
@@ -837,7 +939,12 @@ func (c *Controller) OpenSFTPForActiveTab() {
 	if tab == nil || tab.IsLocal || tab.MachineID == uuid.Nil || c.app == nil {
 		return
 	}
-	c.app.OpenSFTPAtPath(tab.MachineID, tab.CurrentDir.Peek())
+	if !c.matchesTarget(tab) {
+		c.forgetTabDirectory(tab)
+		c.app.ShowToast(errTargetChanged.Error(), theme.ToneWarn)
+		return
+	}
+	c.app.OpenSFTPSnapshot(tab.machine, tab.CurrentDir.Peek(), false)
 }
 
 // CloseTabsForMachine closes every open remote terminal tab targeting machineID.
@@ -846,6 +953,7 @@ func (c *Controller) CloseTabsForMachine(machineID uuid.UUID) {
 		return
 	}
 	c.post(func() {
+		c.forgetDirectory(machineID)
 		var toClose []string
 		for _, tab := range c.Tabs.Peek() {
 			if !tab.IsLocal && tab.MachineID == machineID {
@@ -877,6 +985,7 @@ func (c *Controller) CloseAll() {
 		t.mu.Lock()
 		t.closed = true
 		t.mu.Unlock()
-		t.closeActiveResources()
+		t.closeActiveResources(0)
 	}
+	c.DirectoryReports.Set(map[uuid.UUID]DirectoryReport{})
 }

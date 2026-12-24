@@ -414,6 +414,10 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("expected 2 parsed hosts in preview, got: %v", tt.Texts())
 	}
 
+	if err := tt.Click("Allow this command when connecting"); err != nil {
+		t.Fatalf("confirm proxy: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("Import Selected"); err != nil {
 		t.Fatalf("Click(Import Selected): %v", err)
 	}
@@ -473,19 +477,23 @@ func TestSSHImportLinksAuthAndEditorDoesNotLeakOrphanedIdentityOnInvalidSave(t *
 			"openssh.identity_agent": "/tmp/test-agent.sock",
 		},
 	}
-	ctrl := &controller{app: app}
-	imported := []domain.Machine{mKey, mAgent}
-	linked := ctrl.linkImportedAuth(imported)
-	if linked != 2 {
-		t.Fatalf("linkImportedAuth returned %d, want 2", linked)
+	ctrl := newController(app)
+	ctrl.populateImportCandidates([]domain.Machine{mKey, mAgent}, nil)
+	cands := ctrl.importCandidates.Peek()
+	cands[0].Credential.Set("file:" + keyPath)
+	cands[0].CopyKey.Set(true)
+	cands[1].Credential.Set("agent:")
+	ctrl.commitImport()
+	imported := app.Machines.Peek()
+	if len(imported) != 2 {
+		t.Fatalf("import failed: %s", ctrl.importErr.Peek())
 	}
 	mKey, mAgent = imported[0], imported[1]
-
 	if mKey.AssociatedIdentity == nil || *mKey.AssociatedIdentity == "" {
-		t.Fatal("linkImportedAuth did not create & link Identity for readable IdentityFile")
+		t.Fatal("SSH import did not create & link Identity for readable IdentityFile")
 	}
 	if mAgent.AssociatedIdentity == nil || *mAgent.AssociatedIdentity == "" {
-		t.Fatal("linkImportedAuth did not create & link Identity for IdentityAgent")
+		t.Fatal("SSH import did not create & link Identity for IdentityAgent")
 	}
 	if len(app.Identities.Peek()) != 2 {
 		t.Fatalf("expected 2 linked identities, got %d", len(app.Identities.Peek()))
@@ -587,40 +595,46 @@ func TestSSHImportExpandsIncludeIteratesCandidateKeysRejectsGarbageAndNotesEncry
 		t.Fatalf("expected 3 hosts expanded from Include, got %d", len(cands))
 	}
 
-	// Verify preview flagged inc-encrypted with EncryptedKeys = ["id_encrypted"].
-	foundEncryptedBadge := false
+	// The preview lists every file without inspecting or copying private keys.
 	for _, cand := range cands {
-		if cand.Machine.Name == "inc-encrypted" {
-			foundEncryptedBadge = slices.Contains(cand.EncryptedKeys, "id_encrypted")
-		}
-		if cand.Machine.Name == "inc-fallback" && len(cand.EncryptedKeys) != 0 {
-			t.Fatalf("inc-fallback has usable plain key, should not have EncryptedKeys: %v", cand.EncryptedKeys)
+		if cand.Credential.Peek() != "" || cand.CopyKey.Peek() {
+			t.Fatal("key copy must be opt-in")
 		}
 	}
-	if !foundEncryptedBadge {
-		t.Fatal("expected inc-encrypted candidate to flag id_encrypted as passphrase-protected")
+	if len(candidateIdentityFiles(cands[0].Machine)) != 3 {
+		t.Fatal("expected all candidate paths")
 	}
-
-	// Commit import:
-	// - inc-fallback must skip missing + garbage keys and link id_plain!
-	// - inc-garbage must NOT write raw garbage PEM into vault!
-	// - inc-encrypted must surface a clear toast mentioning id_encrypted!
+	reject := func() {
+		t.Helper()
+		ctrl.commitImport()
+		if ctrl.importErr.Peek() == "" || len(app.Vault().Machines()) != 0 || len(app.Vault().Identities()) != 0 {
+			t.Fatal("invalid selection must leave the entire vault unchanged")
+		}
+	}
+	cands[0].Credential.Set("file:" + plainKey)
+	reject() // no consent
+	cands[0].CopyKey.Set(true)
+	cands[1].Credential.Set("file:" + encKey)
+	cands[1].CopyKey.Set(true)
+	reject() // missing passphrase
+	cands[1].Passphrase.Set("wrong")
+	reject()
+	cands[1].Passphrase.Set("secret-passphrase")
+	cands[2].Credential.Set("file:" + garbageKey)
+	cands[2].CopyKey.Set(true)
+	reject()
+	cands[2].Credential.Set("")
 	ctrl.commitImport()
-
-	if len(app.Machines.Peek()) != 3 {
-		t.Fatalf("expected 3 imported machines, got %d", len(app.Machines.Peek()))
+	machines, idents := app.Machines.Peek(), app.Identities.Peek()
+	if len(machines) != 3 || len(idents) != 2 || machines[2].AssociatedIdentity != nil {
+		t.Fatalf("unexpected import result: %s", ctrl.importErr.Peek())
 	}
-	idents := app.Identities.Peek()
-	if len(idents) != 1 || idents[0].Name != "id_plain" {
-		t.Fatalf("expected only valid id_plain saved to vault (garbage/encrypted excluded), got %+v", idents)
+	stored, err := app.Vault().Identity(idents[1].ID)
+	if err != nil || stored.Password != "secret-passphrase" || strings.TrimSpace(encPEM) != stored.PrivateKey || cands[1].Passphrase.Peek() != "" {
+		t.Fatal("encrypted key import or passphrase cleanup failed")
 	}
-	storedPlain, err := app.Vault().Identity(idents[0].ID)
-	if err != nil || strings.Contains(storedPlain.PrivateKey, "NOT A PEM KEY") {
-		t.Fatalf("stored identity invalid or leaked garbage PEM: err=%v", err)
-	}
-	toast := app.Toast.Peek()
-	if toast == nil || !strings.Contains(toast.Text, "id_encrypted") {
-		t.Fatalf("expected post-import toast mentioning passphrase-encrypted key id_encrypted, got %+v", toast)
+	if idents[0].Name != "id_plain" || idents[0].HasPassword {
+		t.Fatal("expected unencrypted key")
 	}
 }
 

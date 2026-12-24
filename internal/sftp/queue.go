@@ -23,10 +23,11 @@ const DefaultConcurrentTransfers = 2
 
 const maxTransferDepth = 64
 
-// TransferDirection identifies whether a job uploads, downloads, or relays between servers.
+// TransferDirection identifies local copies, uploads, downloads, or relays between servers.
 type TransferDirection string
 
 const (
+	DirectionLocal    TransferDirection = "local copy"
 	DirectionUpload   TransferDirection = "upload"
 	DirectionDownload TransferDirection = "download"
 	DirectionRelay    TransferDirection = "relay"
@@ -50,7 +51,8 @@ type TransferRequest struct {
 	From        *domain.Machine // Required for download and relay.
 	To          *domain.Machine // Required for upload and relay.
 	Destination string
-	Collision   CollisionPolicy // Defaults to CollisionReplace if empty.
+	TrashLocal  func(context.Context, string, os.FileInfo) error // Required to replace an existing item during a local copy.
+	Collision   CollisionPolicy                                  // Defaults to CollisionReplace if empty.
 }
 
 // Validate checks required TransferRequest invariants fail-fast.
@@ -74,6 +76,10 @@ func (r TransferRequest) Validate() error {
 		return err
 	}
 	switch r.Direction {
+	case DirectionLocal:
+		if len(r.Sources) != 1 {
+			return fmt.Errorf("sftp: local copy requires one source per job")
+		}
 	case DirectionUpload:
 		if r.To == nil {
 			return fmt.Errorf("sftp: upload transfer requires destination machine")
@@ -388,10 +394,44 @@ func (q *TransferQueue) Close() {
 	q.wg.Wait()
 }
 
+// Keep Both and directory merges can generate new names in the destination.
+// Order those jobs so they see earlier placements. Explicitly named,
+// disjoint replacements can still transfer concurrently.
+func placementConflict(a, b TransferRequest) bool {
+	if a.To == nil || b.To == nil {
+		if a.To != nil || b.To != nil || !strings.EqualFold(filepath.Clean(a.Destination), filepath.Clean(b.Destination)) {
+			return false
+		}
+	} else if !sameMachine(*a.To, *b.To) || !strings.EqualFold(path.Clean(a.Destination), path.Clean(b.Destination)) {
+		return false
+	}
+	if a.Collision == CollisionKeepBoth || a.Collision == CollisionMerge || b.Collision == CollisionKeepBoth || b.Collision == CollisionMerge {
+		return true
+	}
+	for _, x := range a.Sources {
+		for _, y := range b.Sources {
+			if strings.EqualFold(filepath.Base(x), filepath.Base(y)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (q *TransferQueue) pumpLocked() {
 	if q.closed {
 		return
 	}
+	if q.running >= q.maxConcurrent {
+		return
+	}
+	var active []*transferJob
+	for _, job := range q.jobs {
+		if job.progress.State == StateRunning {
+			active = append(active, job)
+		}
+	}
+next:
 	for _, job := range q.jobs {
 		if q.running >= q.maxConcurrent {
 			return
@@ -399,6 +439,12 @@ func (q *TransferQueue) pumpLocked() {
 		if job.progress.State != StateQueued {
 			continue
 		}
+		for _, other := range active {
+			if placementConflict(other.req, job.req) {
+				continue next
+			}
+		}
+		active = append(active, job)
 		ctx, cancel := context.WithCancel(context.Background())
 		job.cancel = cancel
 		job.progress.State = StateRunning
@@ -437,6 +483,8 @@ func (q *TransferQueue) runJob(ctx context.Context, cancel context.CancelFunc, j
 
 	var err error
 	switch job.req.Direction {
+	case DirectionLocal:
+		err = execLocalCopy(ctx, job.req, tracker)
 	case DirectionUpload:
 		err = q.execUpload(ctx, job.req, tracker)
 	case DirectionDownload:
@@ -619,7 +667,10 @@ func (q *TransferQueue) execUpload(ctx context.Context, req TransferRequest, tra
 		if err := ValidateEntryName(baseName); err != nil {
 			return err
 		}
-		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
+		name, needsClear, skip, err := resolveDestination(dstClient, req.Destination, baseName, info.IsDir(), existing, req.Collision)
+		if err != nil {
+			return err
+		}
 		if skip {
 			continue
 		}
@@ -637,7 +688,7 @@ func (q *TransferQueue) execUpload(ctx context.Context, req TransferRequest, tra
 				return err
 			}
 		} else {
-			if err := uploadFile(ctx, dstClient, src, target, tracker); err != nil {
+			if err := uploadFile(ctx, req.Collision, dstClient, src, target, tracker); err != nil {
 				return err
 			}
 		}
@@ -678,7 +729,10 @@ func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir strin
 		if err != nil {
 			return fmt.Errorf("sftp: stat local %q: %w", srcChild, err)
 		}
-		name, needsClear, skip := ResolvePlacement(entry.Name(), info.IsDir(), existing, policy)
+		name, needsClear, skip, err := resolveDestination(dstClient, remoteDir, entry.Name(), info.IsDir(), existing, policy)
+		if err != nil {
+			return err
+		}
 		if skip {
 			continue
 		}
@@ -696,7 +750,7 @@ func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir strin
 				return err
 			}
 		} else {
-			if err := uploadFile(ctx, dstClient, srcChild, dstChild, tracker); err != nil {
+			if err := uploadFile(ctx, policy, dstClient, srcChild, dstChild, tracker); err != nil {
 				return err
 			}
 		}
@@ -704,7 +758,7 @@ func uploadDir(ctx context.Context, dstClient *Client, localDir, remoteDir strin
 	return nil
 }
 
-func uploadFile(ctx context.Context, dstClient *Client, localPath, remotePath string, tracker *progressTracker) error {
+func uploadFile(ctx context.Context, policy CollisionPolicy, dstClient *Client, localPath, remotePath string, tracker *progressTracker) error {
 	tracker.startFile(path.Base(remotePath))
 	src, err := os.Open(localPath)
 	if err != nil {
@@ -726,7 +780,7 @@ func uploadFile(ctx context.Context, dstClient *Client, localPath, remotePath st
 		_ = dstClient.raw.Remove(tmpPath)
 		return fmt.Errorf("sftp: close remote temp %q: %w", tmpPath, err)
 	}
-	if err := atomicRemoteRename(dstClient, tmpPath, remotePath); err != nil {
+	if err := commitRemoteFile(dstClient, policy, tmpPath, remotePath); err != nil {
 		_ = dstClient.raw.Remove(tmpPath)
 		return fmt.Errorf("sftp: commit remote %q: %w", remotePath, err)
 	}
@@ -779,7 +833,10 @@ func (q *TransferQueue) execDownload(ctx context.Context, req TransferRequest, t
 		if info.Mode()&fs.ModeSymlink != 0 {
 			continue
 		}
-		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
+		name, needsClear, skip, err := resolveDestination(nil, req.Destination, baseName, info.IsDir(), existing, req.Collision)
+		if err != nil {
+			return err
+		}
 		if skip {
 			continue
 		}
@@ -803,7 +860,7 @@ func (q *TransferQueue) execDownload(ctx context.Context, req TransferRequest, t
 				return err
 			}
 		} else {
-			if err := downloadFile(ctx, srcClient, src, target, tracker); err != nil {
+			if err := downloadFile(ctx, req.Collision, srcClient, src, target, tracker); err != nil {
 				return err
 			}
 		}
@@ -846,7 +903,10 @@ func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir str
 			continue
 		}
 		srcChild := path.Join(remoteDir, entry.Name())
-		name, needsClear, skip := ResolvePlacement(entry.Name(), entry.IsDir(), existing, policy)
+		name, needsClear, skip, err := resolveDestination(nil, localDir, entry.Name(), entry.IsDir(), existing, policy)
+		if err != nil {
+			return err
+		}
 		if skip {
 			continue
 		}
@@ -870,7 +930,7 @@ func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir str
 				return err
 			}
 		} else {
-			if err := downloadFile(ctx, srcClient, srcChild, dstChild, tracker); err != nil {
+			if err := downloadFile(ctx, policy, srcClient, srcChild, dstChild, tracker); err != nil {
 				return err
 			}
 		}
@@ -878,7 +938,7 @@ func downloadDir(ctx context.Context, srcClient *Client, remoteDir, localDir str
 	return nil
 }
 
-func downloadFile(ctx context.Context, srcClient *Client, remotePath, localPath string, tracker *progressTracker) error {
+func downloadFile(ctx context.Context, policy CollisionPolicy, srcClient *Client, remotePath, localPath string, tracker *progressTracker) error {
 	if err := rejectLocalSymlink(localPath); err != nil {
 		return err
 	}
@@ -907,7 +967,11 @@ func downloadFile(ctx context.Context, srcClient *Client, remotePath, localPath 
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, localPath); err != nil {
+	commit := publishLocalCopy
+	if policy == CollisionReplace {
+		commit = os.Rename
+	}
+	if err := commit(tmpPath, localPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("sftp: commit local %q: %w", localPath, err)
 	}
@@ -1045,7 +1109,10 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 		if isSymlink {
 			continue
 		}
-		name, needsClear, skip := ResolvePlacement(baseName, info.IsDir(), existing, req.Collision)
+		name, needsClear, skip, err := resolveDestination(dstClient, req.Destination, baseName, info.IsDir(), existing, req.Collision)
+		if err != nil {
+			return err
+		}
 		if skip {
 			continue
 		}
@@ -1106,7 +1173,7 @@ func (q *TransferQueue) execRelay(ctx context.Context, req TransferRequest, trac
 				return err
 			}
 		} else {
-			if err := relayFile(ctx, srcClient, dstClient, item.src, item.target, tracker); err != nil {
+			if err := relayFile(ctx, req.Collision, srcClient, dstClient, item.src, item.target, tracker); err != nil {
 				return err
 			}
 		}
@@ -1146,7 +1213,10 @@ func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir 
 			continue
 		}
 		srcChild := path.Join(srcDir, entry.Name())
-		name, needsClear, skip := ResolvePlacement(entry.Name(), entry.IsDir(), existing, policy)
+		name, needsClear, skip, err := resolveDestination(dstClient, dstDir, entry.Name(), entry.IsDir(), existing, policy)
+		if err != nil {
+			return err
+		}
 		if skip {
 			continue
 		}
@@ -1164,7 +1234,7 @@ func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir 
 				return err
 			}
 		} else {
-			if err := relayFile(ctx, srcClient, dstClient, srcChild, dstChild, tracker); err != nil {
+			if err := relayFile(ctx, policy, srcClient, dstClient, srcChild, dstChild, tracker); err != nil {
 				return err
 			}
 		}
@@ -1172,7 +1242,7 @@ func relayDir(ctx context.Context, srcClient, dstClient *Client, srcDir, dstDir 
 	return nil
 }
 
-func relayFile(ctx context.Context, srcClient, dstClient *Client, srcPath, dstPath string, tracker *progressTracker) error {
+func relayFile(ctx context.Context, policy CollisionPolicy, srcClient, dstClient *Client, srcPath, dstPath string, tracker *progressTracker) error {
 	tracker.startFile(path.Base(dstPath))
 	src, err := srcClient.raw.Open(srcPath)
 	if err != nil {
@@ -1194,7 +1264,7 @@ func relayFile(ctx context.Context, srcClient, dstClient *Client, srcPath, dstPa
 		_ = dstClient.raw.Remove(tmpPath)
 		return fmt.Errorf("sftp: close relay temp %q: %w", tmpPath, err)
 	}
-	if err := atomicRemoteRename(dstClient, tmpPath, dstPath); err != nil {
+	if err := commitRemoteFile(dstClient, policy, tmpPath, dstPath); err != nil {
 		_ = dstClient.raw.Remove(tmpPath)
 		return fmt.Errorf("sftp: commit relay target %q: %w", dstPath, err)
 	}
@@ -1261,6 +1331,20 @@ func rejectLocalSymlink(localPath string) error {
 
 func remoteTempSibling(dstPath string) string {
 	return path.Join(path.Dir(dstPath), ".tamio-part-"+uuid.NewString())
+}
+
+// Only explicit replacement may invoke the POSIX overwrite or backup path.
+// Check again after streaming and use SFTP v3 no-replace rename.
+func commitRemoteFile(client *Client, policy CollisionPolicy, tmpPath, dstPath string) error {
+	if policy == CollisionReplace {
+		return atomicRemoteRename(client, tmpPath, dstPath)
+	}
+	if _, err := client.raw.Lstat(dstPath); err == nil {
+		return os.ErrExist
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return client.MoveNoReplace(tmpPath, dstPath)
 }
 
 type remoteRenamer interface {

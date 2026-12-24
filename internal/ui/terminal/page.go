@@ -201,11 +201,7 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			}
 			uiCtx.Post(func() {
 				for _, req := range app.ConsumeTerminalRequests() {
-					if req.Local {
-						ctrl.OpenLocalTab()
-						continue
-					}
-					ctrl.OpenOrFocusTab(req.MachineID, req.SnippetCode, req.ReuseExisting)
+					ctrl.OpenRequest(req)
 				}
 			})
 		}, nil)
@@ -226,18 +222,25 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 			}
 			mid := resolveSessionMachineIDPeek(app, ctrl)
 			tab := ctrl.ActiveTab()
-			cwd := ""
-			if tab != nil {
-				cwd = tab.CurrentDir.Peek()
-			}
 			uiCtx.Post(func() {
 				toolSig.Set(state.ToolTerminal)
 				if mid == uuid.Nil {
 					return
 				}
-				if next == state.ToolFiles && cwd != "" {
-					app.OpenSFTPAtPath(mid, cwd)
-					return
+				if tab != nil {
+					if ctrl.ActiveTab() != tab || tab.IsLocal {
+						return
+					}
+					if !ctrl.matchesTarget(tab) {
+						ctrl.forgetTabDirectory(tab)
+						app.ShowToast(errTargetChanged.Error(), theme.ToneWarn)
+						return
+					}
+					if next == state.ToolFiles {
+						dir := tab.CurrentDir.Peek()
+						app.OpenSFTPSnapshot(tab.machine, dir, dir == "")
+						return
+					}
 				}
 				app.SwitchServerTool(mid, next)
 			})
@@ -1106,123 +1109,123 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 
 func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context) {
 	theme.CardChrome(func() {
-				// Header: SNIPPETS title + close icon + search field.
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.PaddingX(theme.S4),
-					s.PaddingTop(theme.S3),
-					s.PaddingBottom(theme.S2),
-					s.Gap(theme.S2),
-				).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsHeader) }).Style(
-							s.FontSize(theme.FontBody),
-							s.FontWeight(s.Bold),
-							s.LetterSpacing(0.3),
-							s.TextColor(s.Palette.Text),
-						)
-						theme.IconButton(theme.IconX, "Close Snippets", theme.ButtonGhost, theme.ButtonSmall, func() {
-							ctrl.SnippetDrawer.Set(false)
-						})
-					})
-					ui.Show(func() bool { return len(app.Snippets.Get()) > 0 }, func() {
-						theme.SearchField(ctrl.SnippetQuery, trPeek(app, i18n.KeySnippetsSearch), 0)
-					})
+		// Header: SNIPPETS title + close icon + search field.
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S4),
+			s.PaddingTop(theme.S3),
+			s.PaddingBottom(theme.S2),
+			s.Gap(theme.S2),
+		).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsHeader) }).Style(
+					s.FontSize(theme.FontBody),
+					s.FontWeight(s.Bold),
+					s.LetterSpacing(0.3),
+					s.TextColor(s.Palette.Text),
+				)
+				theme.IconButton(theme.IconX, "Close Snippets", theme.ButtonGhost, theme.ButtonSmall, func() {
+					ctrl.SnippetDrawer.Set(false)
 				})
+			})
+			ui.Show(func() bool { return len(app.Snippets.Get()) > 0 }, func() {
+				theme.SearchField(ctrl.SnippetQuery, trPeek(app, i18n.KeySnippetsSearch), 0)
+			})
+		})
 
-				// Body: empty state or grouped snippet rows.
-				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-					ui.Show(func() bool { return len(app.Snippets.Get()) == 0 }, func() {
-						ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-							theme.Icon(theme.IconCodeXML, 26, theme.CInkTertiary)
-							ui.Text(func() string { return tr(app, i18n.KeySnippetsEmptyTitle) }).Style(theme.FBodyStrong, s.MarginTop(theme.S2))
-							ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsEmptyDesc) }).Style(theme.FHelp, s.TextAlign(s.Center), s.MarginTop(theme.S1))
-						})
-					}, func() {
-						rowsFn := func() []snippetRowItem {
-							return flattenSnippets(app.Snippets.Get(), ctrl.SnippetQuery.Get())
-						}
-						ui.Show(func() bool { return len(rowsFn()) == 0 }, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
-								theme.Icon(theme.IconSearch, 24, theme.CInkTertiary)
-								ui.Text(func() string { return tr(app, i18n.KeyCommonNoMatches) }).Style(theme.FBodyStrong)
-							})
-						}, func() {
-							ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-								ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S2), s.PaddingBottom(theme.S2), s.Gap(2)).Children(func() {
-									ui.For(rowsFn, func(it snippetRowItem) string { return it.Key }, func(it snippetRowItem) {
-										if it.IsGroup {
-											ui.Box().Style(s.PaddingX(theme.S2), s.PaddingTop(theme.S2), s.PaddingBottom(2)).Children(func() {
-												theme.CapsLabel(it.Group, s.Color{})
-											})
-											return
-										}
-										snippet := it.Snippet
-										name := snippet.Name
-										if name == "" {
-											name = "Untitled"
-										}
-										preview := snippetFirstLine(snippet.Code)
-										row := ui.Row().Style(snippetRowStyle).ContextMenu(func(m *ui.Menu) {
-											m.Item("Run").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
-												_ = ctrl.SendSnippet(snippet.Code)
-											})
-											m.Item("Insert Without Running").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
-												_ = ctrl.InsertSnippet(snippet.Code)
-											})
-											m.Item("Copy Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-												if uiCtx != nil {
-													uiCtx.Clipboard().SetText(snippet.Code)
-												}
-												app.ShowToast("Copied snippet command", theme.ToneOK)
-											})
-										}).Children(func() {
-											theme.SymbolTile(theme.IconCodeXML, 24, false)
-											ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-												ui.Text(name).Style(theme.FBody, s.SingleLine(true))
-												ui.Text(preview).Style(
-													s.FontSize(theme.FontCaption),
-													s.Font("monospace"),
-													s.TextColor(s.Palette.TextMuted),
-													s.SingleLine(true),
-												)
-											})
-											playBtn := theme.IconButton(theme.IconPlay, "Run "+name, theme.ButtonGhost, theme.ButtonSmall, func() {
-												_ = ctrl.SendSnippet(snippet.Code)
-											})
-											playBtn.Style(s.TextColor(theme.CAccent))
-										})
-										row.OnClick(func() {
-											_ = ctrl.SendSnippet(snippet.Code)
-										})
+		// Body: empty state or grouped snippet rows.
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Show(func() bool { return len(app.Snippets.Get()) == 0 }, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					theme.Icon(theme.IconCodeXML, 26, theme.CInkTertiary)
+					ui.Text(func() string { return tr(app, i18n.KeySnippetsEmptyTitle) }).Style(theme.FBodyStrong, s.MarginTop(theme.S2))
+					ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsEmptyDesc) }).Style(theme.FHelp, s.TextAlign(s.Center), s.MarginTop(theme.S1))
+				})
+			}, func() {
+				rowsFn := func() []snippetRowItem {
+					return flattenSnippets(app.Snippets.Get(), ctrl.SnippetQuery.Get())
+				}
+				ui.Show(func() bool { return len(rowsFn()) == 0 }, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
+						theme.Icon(theme.IconSearch, 24, theme.CInkTertiary)
+						ui.Text(func() string { return tr(app, i18n.KeyCommonNoMatches) }).Style(theme.FBodyStrong)
+					})
+				}, func() {
+					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S2), s.PaddingBottom(theme.S2), s.Gap(2)).Children(func() {
+							ui.For(rowsFn, func(it snippetRowItem) string { return it.Key }, func(it snippetRowItem) {
+								if it.IsGroup {
+									ui.Box().Style(s.PaddingX(theme.S2), s.PaddingTop(theme.S2), s.PaddingBottom(2)).Children(func() {
+										theme.CapsLabel(it.Group, s.Color{})
 									})
+									return
+								}
+								snippet := it.Snippet
+								name := snippet.Name
+								if name == "" {
+									name = "Untitled"
+								}
+								preview := snippetFirstLine(snippet.Code)
+								row := ui.Row().Style(snippetRowStyle).ContextMenu(func(m *ui.Menu) {
+									m.Item("Run").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+										_ = ctrl.SendSnippet(snippet.Code)
+									})
+									m.Item("Insert Without Running").Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(func() {
+										_ = ctrl.InsertSnippet(snippet.Code)
+									})
+									m.Item("Copy Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+										if uiCtx != nil {
+											uiCtx.Clipboard().SetText(snippet.Code)
+										}
+										app.ShowToast("Copied snippet command", theme.ToneOK)
+									})
+								}).Children(func() {
+									theme.SymbolTile(theme.IconCodeXML, 24, false)
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+										ui.Text(name).Style(theme.FBody, s.SingleLine(true))
+										ui.Text(preview).Style(
+											s.FontSize(theme.FontCaption),
+											s.Font("monospace"),
+											s.TextColor(s.Palette.TextMuted),
+											s.SingleLine(true),
+										)
+									})
+									playBtn := theme.IconButton(theme.IconPlay, "Run "+name, theme.ButtonGhost, theme.ButtonSmall, func() {
+										_ = ctrl.SendSnippet(snippet.Code)
+									})
+									playBtn.Style(s.TextColor(theme.CAccent))
+								})
+								row.OnClick(func() {
+									_ = ctrl.SendSnippet(snippet.Code)
 								})
 							})
 						})
 					})
 				})
+			})
+		})
 
-				// Footer: saved count + New Snippet button.
-				theme.Hairline(false)
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.PaddingX(theme.S4),
-					s.PaddingY(theme.S2),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(theme.S2),
-				).Children(func() {
-					ui.Text(func() string {
-						if tab := activeTabReactive(ctrl); tab != nil && tab.Status.Get() != StatusConnected {
-							return tr(app, i18n.KeyTerminalReconnectToRun)
-						}
-						return app.Tf(i18n.KeyCommonSavedCount, len(app.Snippets.Get()))
-					}).Style(theme.FHelp)
-					theme.SmallButton(func() string { return tr(app, i18n.KeyTerminalNewSnippetEllipsis) }, theme.ButtonSecondary, func() {
-						app.Navigate(state.RouteSnippets)
-					})
-				})
-			}, s.Height(s.Fill))
+		// Footer: saved count + New Snippet button.
+		theme.Hairline(false)
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.PaddingX(theme.S4),
+			s.PaddingY(theme.S2),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(theme.S2),
+		).Children(func() {
+			ui.Text(func() string {
+				if tab := activeTabReactive(ctrl); tab != nil && tab.Status.Get() != StatusConnected {
+					return tr(app, i18n.KeyTerminalReconnectToRun)
+				}
+				return app.Tf(i18n.KeyCommonSavedCount, len(app.Snippets.Get()))
+			}).Style(theme.FHelp)
+			theme.SmallButton(func() string { return tr(app, i18n.KeyTerminalNewSnippetEllipsis) }, theme.ButtonSecondary, func() {
+				app.Navigate(state.RouteSnippets)
+			})
+		})
+	}, s.Height(s.Fill))
 }
 
 func renderCloseConfirmModal(app *state.AppState, ctrl *Controller) {

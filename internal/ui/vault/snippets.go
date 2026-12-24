@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,43 +52,54 @@ type snippetsController struct {
 	comment    *ui.Signal[string]
 	editorErr  *ui.Signal[string]
 
-	// Batch Run sheet signals.
+	*snippetBatchSheet
+}
+
+type snippetBatchSheet struct {
 	batchOpen      *ui.Signal[bool]
 	batchSnippetID *ui.Signal[uuid.UUID]
 	batchTitle     *ui.Signal[string]
 	batchCode      *ui.Signal[string]
 	batchTargets   *ui.Signal[[]batchTarget]
-	batchRunning   *ui.Signal[bool]
+	batchQuery     *ui.Signal[string]
+	batchRun       *ui.Signal[*snippetBatch]
+	confirmClose   *ui.Signal[bool]
 	batchErr       *ui.Signal[string]
-	batchResults   *ui.Signal[[]state.SnippetRunResult]
 }
 
 func newSnippetsController(app *state.AppState) *snippetsController {
 	return &snippetsController{
-		app:            app,
-		query:          ui.NewSignal(""),
-		selectedGroup:  ui.NewSignal(snippetGroupAll),
-		editorOpen:     ui.NewSignal(false),
-		editingID:      ui.NewSignal(uuid.Nil),
-		name:           ui.NewSignal(""),
-		group:          ui.NewSignal(""),
-		iconChoice:     ui.NewSignal(theme.IconTerminal),
-		code:           ui.NewSignal(""),
-		comment:        ui.NewSignal(""),
-		editorErr:      ui.NewSignal(""),
+		app:               app,
+		snippetBatchSheet: newSnippetBatchSheet(),
+		query:             ui.NewSignal(""),
+		selectedGroup:     ui.NewSignal(snippetGroupAll),
+		editorOpen:        ui.NewSignal(false),
+		editingID:         ui.NewSignal(uuid.Nil),
+		name:              ui.NewSignal(""),
+		group:             ui.NewSignal(""),
+		iconChoice:        ui.NewSignal(theme.IconTerminal),
+		code:              ui.NewSignal(""),
+		comment:           ui.NewSignal(""),
+		editorErr:         ui.NewSignal(""),
+	}
+}
+
+func newSnippetBatchSheet() *snippetBatchSheet {
+	return &snippetBatchSheet{
 		batchOpen:      ui.NewSignal(false),
 		batchSnippetID: ui.NewSignal(uuid.Nil),
 		batchTitle:     ui.NewSignal(""),
 		batchCode:      ui.NewSignal(""),
 		batchTargets:   ui.NewSignalFunc([]batchTarget{}, nil),
-		batchRunning:   ui.NewSignal(false),
+		batchQuery:     ui.NewSignal(""),
+		batchRun:       ui.NewSignal[*snippetBatch](nil),
+		confirmClose:   ui.NewSignal(false),
 		batchErr:       ui.NewSignal(""),
-		batchResults:   ui.NewSignalFunc([]state.SnippetRunResult{}, nil),
 	}
 }
 
 func (c *snippetsController) openCreate() {
-	c.batchOpen.Set(false)
+	c.closeBatch()
 	c.editingID.Set(uuid.Nil)
 	c.name.Set("")
 	c.group.Set("")
@@ -101,7 +111,7 @@ func (c *snippetsController) openCreate() {
 }
 
 func (c *snippetsController) openEdit(sn domain.Snippet) {
-	c.batchOpen.Set(false)
+	c.closeBatch()
 	c.editingID.Set(sn.ID)
 	c.name.Set(sn.Name)
 	c.group.Set(sn.Group)
@@ -164,60 +174,33 @@ func (c *snippetsController) runInTerminal(sn domain.Snippet) {
 }
 
 func (c *snippetsController) openBatch(sn domain.Snippet) {
+	c.resetBatch()
 	c.editorOpen.Set(false)
 	machines := c.app.Machines.Peek()
 	targets := make([]batchTarget, len(machines))
 	for i, m := range machines {
 		targets[i] = batchTarget{
 			Machine:  m,
-			Selected: ui.NewSignal(true),
+			Selected: ui.NewSignal(false),
 		}
 	}
 	c.batchSnippetID.Set(sn.ID)
 	c.batchTitle.Set(sn.Name)
-	c.batchCode.Set(strings.TrimSpace(sn.Code))
+	c.batchCode.Set(sn.Code)
 	c.batchTargets.Set(targets)
 	c.batchErr.Set("")
-	c.batchResults.Set([]state.SnippetRunResult{})
-	c.batchRunning.Set(false)
+	c.batchQuery.Set("")
 	c.batchOpen.Set(true)
 }
 
-func (c *snippetsController) executeBatch() {
-	if c.batchRunning.Peek() {
-		return
-	}
-	targets := c.batchTargets.Peek()
-	ids := make([]uuid.UUID, 0, len(targets))
-	for _, t := range targets {
-		if t.Selected.Peek() {
-			ids = append(ids, t.Machine.ID)
-		}
-	}
-	if len(ids) == 0 {
-		c.batchErr.Set("Select at least one target server")
-		return
-	}
-	snippetID := c.batchSnippetID.Peek()
-	c.batchErr.Set("")
-	c.batchRunning.Set(true)
-	c.batchResults.Set([]state.SnippetRunResult{})
-
-	uiCtx := ui.Current()
-	go func() {
-		results, err := c.app.RunSnippetOnMachines(context.Background(), snippetID, ids)
-		uiCtx.Post(func() {
-			c.batchRunning.Set(false)
-			if err != nil {
-				c.batchErr.Set(err.Error())
-				return
-			}
-			c.batchResults.Set(results)
-		})
-	}()
-}
-
 func (c *snippetsController) page() ui.Element {
+	if sheet := snippetWindows[snippetWindow{ui.Current(), c.app}]; sheet != nil {
+		c.snippetBatchSheet = sheet
+	} else {
+		// A standalone page has no shell to own its batch.
+		ui.OnCleanup(c.closeBatch)
+	}
+
 	groupsMemo := ui.NewMemoFunc(func() []string {
 		seen := make(map[string]struct{})
 		for _, sn := range c.app.Snippets.Get() {
@@ -342,7 +325,7 @@ func (c *snippetsController) page() ui.Element {
 		})
 
 		c.editorDialog()
-		c.batchDialog()
+		ui.Show(func() bool { return !c.app.Locked.Get() }, c.batchDialog)
 	})
 }
 
@@ -454,7 +437,7 @@ func (c *snippetsController) snippetTile(sn domain.Snippet) {
 	})
 
 	card.ContextMenu(func(m *ui.Menu) {
-		m.Item("Batch Run…").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+		m.Item(c.app.TLoc(c.app.Locale.Peek(), i18n.KeySnippetsBatchRun) + "…").Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
 			c.openBatch(item)
 		})
 		m.Item("Run in Terminal").Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
@@ -660,6 +643,18 @@ func (c *snippetsController) batchDialog() {
 		return theme.IsCompact(winSize.Get().Width)
 	})
 
+	ui.Watch(c.batchOpen.Get, func(open, _ bool) {
+		if open {
+			return
+		}
+		// MyGo dismisses on Escape or backdrop click as well as Close.
+		if run := c.batchRun.Peek(); run != nil && run.running.Peek() {
+			c.batchOpen.Set(true)
+			c.confirmClose.Set(true)
+			return
+		}
+		c.resetBatch()
+	})
 	ui.DialogBase(c.batchOpen, func(backdrop, panel ui.Element) {
 		backdrop.Style(
 			s.Background(theme.CScrim),
@@ -744,7 +739,6 @@ func (c *snippetsController) batchDialog() {
 								s.Font("monospace"),
 								s.FontSize(theme.FontCode),
 								s.TextColor(theme.CTerminalFg),
-								s.MaxLines(3),
 							)
 						})
 
@@ -755,140 +749,19 @@ func (c *snippetsController) batchDialog() {
 							})
 						})
 
-						// Multi-host target selector
-						theme.Box(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-								theme.CapsLabel("Target Hosts", s.Color{})
-								ui.Show(func() bool { return len(c.batchTargets.Get()) > 0 }, func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-										theme.SmallButton("Select All", theme.ButtonGhost, func() {
-											for _, t := range c.batchTargets.Peek() {
-												t.Selected.Set(true)
-											}
-										})
-										theme.SmallButton("None", theme.ButtonGhost, func() {
-											for _, t := range c.batchTargets.Peek() {
-												t.Selected.Set(false)
-											}
-										})
-									})
-								})
-							})
-
-							ui.Show(func() bool { return len(c.batchTargets.Get()) == 0 }, func() {
-								theme.HelpText("No servers available to target. Add a server first.", false)
-							}, func() {
-								ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S1)).Children(func() {
-									ui.For(c.batchTargets, func(t batchTarget) uuid.UUID { return t.Machine.ID }, func(t batchTarget) {
-										target := t
-										flag := theme.Flag(target.Machine.Name)
-										label := target.Machine.Name
-										if flag != "" {
-											label = flag + " " + label
-										}
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-											ui.Checkbox(target.Selected, label)
-											ui.Text(fmt.Sprintf("%s:%s", target.Machine.RemoteAddress, target.Machine.RemotePort)).
-												Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
-										})
-									})
-								})
-							})
-						})
-
-						// Live running status
-						ui.Show(c.batchRunning, func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-								ui.Spinner()
-								ui.Text("Executing across selected hosts…").Style(theme.FHelp)
-							})
-						})
-
-						// Live per-host output cards
-						ui.Show(func() bool { return len(c.batchResults.Get()) > 0 }, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
-								theme.CapsLabel("Execution Results", s.Color{})
-								ui.For(c.batchResults, func(r state.SnippetRunResult) uuid.UUID { return r.MachineID }, func(r state.SnippetRunResult) {
-									res := r
-									tagStyle := theme.TagSuccess
-									tagIcon := theme.IconCheck
-									badge := fmt.Sprintf("Exit %d", res.ExitCode)
-									if res.Err != "" || res.ExitCode != 0 {
-										tagStyle = theme.TagDanger
-										tagIcon = theme.IconX
-										if res.Err != "" {
-											badge = "Error"
-										}
-									}
-									theme.Box(func() {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-											ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-												if flag := theme.Flag(res.MachineName); flag != "" {
-													ui.Text(flag).Style(s.FontSize(13))
-												}
-												ui.Text(res.MachineName).Style(theme.FBodyStrong)
-											})
-											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-												ui.Text(formatDurationShort(res.Duration)).Style(theme.FHelp, theme.FTabular)
-												theme.Tag(badge, tagIcon, tagStyle)
-											})
-										})
-										if res.Err != "" {
-											ui.Text(res.Err).Style(theme.FHelp, s.TextColor(theme.CDanger))
-										}
-										if out := strings.TrimSpace(res.Stdout); out != "" {
-											ui.Box().Style(
-												s.Width(s.Fill),
-												s.Padding(theme.S2),
-												s.Radius(theme.RadiusMD),
-												s.Background(theme.CTerminalBg),
-											).Children(func() {
-												ui.Text(out).Style(
-													s.Font("monospace"),
-													s.FontSize(theme.FontCode),
-													s.TextColor(theme.CTerminalFg),
-												)
-											})
-										}
-										if errOut := strings.TrimSpace(res.Stderr); errOut != "" {
-											ui.Text("stderr: "+errOut).Style(theme.FCode, s.TextColor(theme.CWarning))
-										}
-									})
-								})
-							})
+						ui.DynamicOn(c.batchRun.Get, func(run *snippetBatch) {
+							if run == nil {
+								c.batchPicker()
+								return
+							}
+							for _, row := range run.rows {
+								c.batchResult(row)
+							}
 						})
 					})
 				})
 			},
-			func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-					ui.Text(func() string {
-						results := c.batchResults.Get()
-						if len(results) == 0 {
-							return ""
-						}
-						okCount := 0
-						for _, r := range results {
-							if r.Err == "" && r.ExitCode == 0 {
-								okCount++
-							}
-						}
-						return fmt.Sprintf("%d of %d succeeded", okCount, len(results))
-					}).Style(theme.FHelp, theme.FTabular)
-
-					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-						theme.Button("Close", theme.ButtonSecondary, func() {
-							c.batchOpen.Set(false)
-						})
-						theme.Button(func() string {
-							if c.batchRunning.Get() {
-								return "Running…"
-							}
-							return "Execute Batch"
-						}, theme.ButtonPrimary, c.executeBatch)
-					})
-				})
-			},
+			c.batchFooter,
 		)
 	})
 }

@@ -193,6 +193,11 @@ func TestIdentitiesPageMasterDetailRedactionKeygenAndMobile(t *testing.T) {
 
 func startMockSSHExecServer(t *testing.T, handler func(cmd string) (stdout, stderr string, exitCode uint32)) (host, port string, signer gossh.Signer) {
 	t.Helper()
+	return startMockSSHStreamServer(t, func(_ gossh.Channel, cmd string) (string, string, uint32) { return handler(cmd) })
+}
+
+func startMockSSHStreamServer(t *testing.T, handler func(ch gossh.Channel, cmd string) (stdout, stderr string, exitCode uint32)) (host, port string, signer gossh.Signer) {
+	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("ed25519.GenerateKey: %v", err)
@@ -250,7 +255,7 @@ func startMockSSHExecServer(t *testing.T, handler func(cmd string) (stdout, stde
 								return
 							}
 							_ = req.Reply(true, nil)
-							out, errOut, code := handler(payload.Command)
+							out, errOut, code := handler(ch, payload.Command)
 							if out != "" {
 								_, _ = io.WriteString(ch, out)
 							}
@@ -340,6 +345,13 @@ func TestSnippetsPageGridGroupFilterBatchRunAndMobile(t *testing.T) {
 	// Open Batch Run sheet and execute against loopback SSH server.
 	if err := tt.Click("Batch Run"); err != nil {
 		t.Fatalf("Click(Batch Run): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("0 selected") {
+		t.Fatalf("batch must start empty: %v", tt.Texts())
+	}
+	if err := tt.Click("batch-node-01"); err != nil {
+		t.Fatal(err)
 	}
 	tt.Frame()
 	if err := tt.Click("Execute Batch"); err != nil {

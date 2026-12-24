@@ -795,48 +795,7 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 			})
 		})
 
-		ui.Show(func() bool { return len(app.Activities.Get()) == 0 }, func() {
-			theme.EmptyStateIcon(
-				theme.IconHistory,
-				trLoc(loc, "No recorded agent activity.", "暂无智能体活动记录。"),
-				trLoc(loc, "Cross-device audit trail of MCP tool invocations (secrets redacted).", "跨设备同步的 MCP 工具调用审计日志（已脱敏）。"),
-				"",
-				nil,
-			)
-		}, func() {
-			theme.Card(func() {
-				ui.Column().Style(s.Width(s.Fill)).Children(func() {
-					ui.For(app.Activities.Get, func(a domain.AgentActivity) uuid.UUID { return a.ID }, func(a domain.AgentActivity) {
-						act := a
-						tagStyle := theme.TagNeutral
-						low := strings.ToLower(act.Outcome)
-						if low == "ok" || low == "approved" {
-							tagStyle = theme.TagSuccess
-						} else if strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "declined") {
-							tagStyle = theme.TagDanger
-						}
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.MinHeight(theme.FormRowMinHeight),
-							s.PaddingY(10),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(theme.S3),
-							s.BorderWidth(0, 0, 0.5, 0),
-							s.BorderColor(s.Palette.Border),
-						).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-								ui.Text(act.Summary).Style(theme.FBodyStrong)
-								if strings.TrimSpace(act.Detail) != "" {
-									ui.Text(act.Detail).Style(theme.FHelp, s.Font("monospace"))
-								}
-							})
-							theme.Tag(act.Outcome, "", tagStyle)
-						})
-					})
-				})
-			}, groupCardAttrs...)
-		})
+		renderAgentActivity(app, loc)
 	})
 }
 
@@ -926,6 +885,10 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 			return trLoc(loc, "Up to date (v", "已是最新版本 (v") + appVer + ")"
 		}
 		return ""
+	}
+
+	if app != nil {
+		renderAppLog(app, loc)
 	}
 
 	// Group 1: Runtime & License

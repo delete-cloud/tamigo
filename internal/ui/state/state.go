@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,18 +52,20 @@ type Options struct {
 // Every mutating method updates the encrypted VaultStore first and refreshes
 // signals via post() so background goroutines never mutate UI signals off-thread.
 type AppState struct {
+	diagnosticMu sync.Mutex
+	diagnostics  []string
 	// Reactive UI signals (read inside MyGo bindings/effects only).
-	Machines          *ui.Signal[[]domain.Machine]
-	Identities        *ui.Signal[[]domain.RedactedIdentity]
-	Snippets          *ui.Signal[[]domain.Snippet]
-	PortForwards      *ui.Signal[[]domain.PortForward]
-	ForwardStatuses   *ui.Signal[map[uuid.UUID]tunnel.TunnelStatus]
-	KnownHosts        *ui.Signal[[]domain.KnownHost]
-	Preferences       *ui.Signal[domain.Preferences]
-	Activities        *ui.Signal[[]domain.AgentActivity]
-	BackupProfiles    *ui.Signal[[]domain.BackupProfile]
-	SyncStatus        *ui.Signal[SyncStatusInfo]
-	Locale            *ui.Signal[i18n.Locale]
+	Machines               *ui.Signal[[]domain.Machine]
+	Identities             *ui.Signal[[]domain.RedactedIdentity]
+	Snippets               *ui.Signal[[]domain.Snippet]
+	PortForwards           *ui.Signal[[]domain.PortForward]
+	ForwardStatuses        *ui.Signal[map[uuid.UUID]tunnel.TunnelStatus]
+	KnownHosts             *ui.Signal[[]domain.KnownHost]
+	Preferences            *ui.Signal[domain.Preferences]
+	Activities             *ui.Signal[[]domain.AgentActivity]
+	BackupProfiles         *ui.Signal[[]domain.BackupProfile]
+	SyncStatus             *ui.Signal[SyncStatusInfo]
+	Locale                 *ui.Signal[i18n.Locale]
 	ActiveRoute            *ui.Signal[Route]
 	SidebarCollapsed       *ui.Signal[bool]
 	SelectedMachineID      *ui.Signal[*uuid.UUID]
@@ -125,6 +128,8 @@ type AppState struct {
 	collectors    map[uuid.UUID]*monitor.Collector
 	metricsCache  map[uuid.UUID]*domain.ServerStatusInfo
 	pollingActive map[uuid.UUID]bool
+
+	menuBarPins *MenuBarPins // optional, UI thread only
 
 	monitorMu      sync.Mutex
 	monitorStarted bool
@@ -192,17 +197,17 @@ func NewAppState(opts Options) (*AppState, error) {
 	}
 
 	st := &AppState{
-		Machines:          ui.NewSignalFunc([]domain.Machine{}, nil),
-		Identities:        ui.NewSignalFunc([]domain.RedactedIdentity{}, nil),
-		Snippets:          ui.NewSignalFunc([]domain.Snippet{}, nil),
-		PortForwards:      ui.NewSignalFunc([]domain.PortForward{}, nil),
-		ForwardStatuses:   ui.NewSignalFunc(map[uuid.UUID]tunnel.TunnelStatus{}, nil),
-		KnownHosts:        ui.NewSignalFunc([]domain.KnownHost{}, nil),
-		Preferences:       ui.NewSignalFunc(prefs, nil),
-		Activities:        ui.NewSignalFunc([]domain.AgentActivity{}, nil),
-		BackupProfiles:    ui.NewSignalFunc([]domain.BackupProfile{}, nil),
-		SyncStatus:        ui.NewSignalFunc(SyncStatusInfo{Status: domain.BackupStatusOff}, nil),
-		Locale:            ui.NewSignal(cat.Locale()),
+		Machines:               ui.NewSignalFunc([]domain.Machine{}, nil),
+		Identities:             ui.NewSignalFunc([]domain.RedactedIdentity{}, nil),
+		Snippets:               ui.NewSignalFunc([]domain.Snippet{}, nil),
+		PortForwards:           ui.NewSignalFunc([]domain.PortForward{}, nil),
+		ForwardStatuses:        ui.NewSignalFunc(map[uuid.UUID]tunnel.TunnelStatus{}, nil),
+		KnownHosts:             ui.NewSignalFunc([]domain.KnownHost{}, nil),
+		Preferences:            ui.NewSignalFunc(prefs, nil),
+		Activities:             ui.NewSignalFunc([]domain.AgentActivity{}, nil),
+		BackupProfiles:         ui.NewSignalFunc([]domain.BackupProfile{}, nil),
+		SyncStatus:             ui.NewSignalFunc(SyncStatusInfo{Status: domain.BackupStatusOff}, nil),
+		Locale:                 ui.NewSignal(cat.Locale()),
 		ActiveRoute:            ui.NewSignal(RouteHome),
 		SidebarCollapsed:       ui.NewSignal(false),
 		SelectedMachineID:      ui.NewSignal[*uuid.UUID](nil),
@@ -275,6 +280,9 @@ func NewAppState(opts Options) (*AppState, error) {
 			if cur == nil {
 				cur = make(map[uuid.UUID]tunnel.TunnelStatus)
 			}
+			if prev, ok := cur[ts.ID]; !ok || prev.State != ts.State {
+				st.recordDiagnostic("Tunnel", string(ts.State))
+			}
 			cur[ts.ID] = ts
 			st.ForwardStatuses.Set(cur)
 		})
@@ -282,7 +290,7 @@ func NewAppState(opts Options) (*AppState, error) {
 	st.tunnels = tunMgr
 
 	tq, err := sftp.NewTransferQueue(func(ctx context.Context, m domain.Machine) (*sftp.Client, error) {
-		return st.OpenSFTPClient(ctx, m.ID)
+		return st.DialSFTPSnapshot(ctx, m)
 	}, sftp.DefaultConcurrentTransfers)
 	if err != nil {
 		return nil, fmt.Errorf("state: init SFTP transfer queue: %w", err)
@@ -308,6 +316,7 @@ func NewAppState(opts Options) (*AppState, error) {
 	}
 	st.mcpServer = mcpSrv
 
+	st.recordDiagnostic("App", "initialized")
 	// Initial hydrate from vault.
 	st.reloadAllSignals()
 	st.refreshMCPApprovals()
@@ -379,12 +388,12 @@ func (s *AppState) Close() error {
 }
 
 // Accessors for Wave 2B views and cmd/tamio.
-func (s *AppState) Vault() *store.VaultStore          { return s.vault }
-func (s *AppState) Transfers() *sftp.TransferQueue    { return s.transfers }
-func (s *AppState) Tunnels() *tunnel.Manager          { return s.tunnels }
-func (s *AppState) Catalog() *i18n.Catalog            { return s.catalog }
-func (s *AppState) TOFUChecker() *tssh.TOFUChecker    { return s.tofu }
-func (s *AppState) MCPServer() *mcp.Server            { return s.mcpServer }
+func (s *AppState) Vault() *store.VaultStore       { return s.vault }
+func (s *AppState) Transfers() *sftp.TransferQueue { return s.transfers }
+func (s *AppState) Tunnels() *tunnel.Manager       { return s.tunnels }
+func (s *AppState) Catalog() *i18n.Catalog         { return s.catalog }
+func (s *AppState) TOFUChecker() *tssh.TOFUChecker { return s.tofu }
+func (s *AppState) MCPServer() *mcp.Server         { return s.mcpServer }
 
 // Navigate switches the active top-level route.
 func (s *AppState) Navigate(route Route) {
@@ -808,7 +817,9 @@ func (s *AppState) MachineByID(id uuid.UUID) (domain.Machine, bool) {
 // DialMachine establishes a live SSH connection for machineID using its saved
 // Identity (if any) and Tamio's strict TOFU host-key checker.
 func (s *AppState) DialMachine(ctx context.Context, machineID uuid.UUID) (*tssh.Client, error) {
-	return s.dialMachine(ctx, machineID, s.tofu, true)
+	client, err := s.dialMachine(ctx, machineID, s.tofu, true)
+	s.recordConnection("SSH", err)
+	return client, err
 }
 
 // DialMachineBackground establishes an SSH connection exclusively for automatic
@@ -825,6 +836,10 @@ func (s *AppState) dialMachine(ctx context.Context, machineID uuid.UUID, checker
 	if err != nil {
 		return nil, err
 	}
+	return s.dialSnapshot(ctx, m, checker, allowProxyCommand)
+}
+
+func (s *AppState) dialSnapshot(ctx context.Context, m domain.Machine, checker tssh.HostKeyChecker, allowProxyCommand bool) (*tssh.Client, error) {
 	if !allowProxyCommand && strings.TrimSpace(m.ProxyCommand()) != "" {
 		return nil, ErrBackgroundProxyCommandRefused
 	}
@@ -875,6 +890,41 @@ func (s *AppState) recordMachineConnectionInVault(machineID uuid.UUID, when time
 	return s.vault.RecordMachineConnection(machineID, when, banner)
 }
 
+// MatchesMachine ignores connection telemetry while checking a saved destination.
+func (s *AppState) MatchesMachine(m domain.Machine) bool {
+	current, ok := s.MachineByID(m.ID)
+	return ok && reflect.DeepEqual(current.SyncContent(), m.SyncContent())
+}
+
+// DialTerminalSnapshot keeps a tab on the target selected when it was opened.
+func (s *AppState) DialTerminalSnapshot(ctx context.Context, m domain.Machine, background bool) (*tssh.Client, error) {
+	if !s.MatchesMachine(m) {
+		return nil, errors.New("server changed, reopen the terminal")
+	}
+	if background {
+		return s.dialSnapshot(ctx, m, s.bgTOFU, false)
+	}
+	client, err := s.dialSnapshot(ctx, m, s.tofu, true)
+	s.recordConnection("SSH", err)
+	return client, err
+}
+
+// A picker, conflict prompt or retry may outlive a server edit. Never
+// re-resolve a queued transfer to a different destination by UUID.
+func (s *AppState) DialSFTPSnapshot(ctx context.Context, m domain.Machine) (*sftp.Client, error) {
+	if !s.MatchesMachine(m) {
+		return nil, errors.New("server changed, reopen the file transfer")
+	}
+	client, err := s.dialSnapshot(ctx, m, s.tofu, true)
+	s.recordConnection("SSH", err)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := sftp.NewClientOwnedContext(ctx, client)
+	s.recordConnection("SFTP", err)
+	return rc, err
+}
+
 // OpenSFTPClient opens an owned SFTP session for machineID whose Close() also
 // tears down the underlying SSH client so no SSH connections leak.
 func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sftp.Client, error) {
@@ -882,7 +932,9 @@ func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sf
 	if err != nil {
 		return nil, err
 	}
-	return sftp.NewClientOwnedContext(ctx, sshClient)
+	client, err := sftp.NewClientOwnedContext(ctx, sshClient)
+	s.recordConnection("SFTP", err)
+	return client, err
 }
 
 // RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.
@@ -1190,7 +1242,23 @@ func (s *AppState) OpenTerminalWithSnippet(machineID uuid.UUID, snippetCode stri
 }
 
 func (s *AppState) enqueueTerminalRequest(machineID uuid.UUID, snippetCode string, reuseExisting bool) {
+	m, ok := s.MachineByID(machineID)
+	if !ok {
+		return
+	}
+	s.OpenTerminalSnapshot(m, snippetCode, reuseExisting)
+}
+
+// OpenTerminalSnapshot binds a launch (including its command) to the
+// chosen configuration before it crosses any UI dispatch boundary.
+func (s *AppState) OpenTerminalSnapshot(m domain.Machine, snippetCode string, reuseExisting bool) {
+	target := launchTarget(&m)
+	if !s.MatchesMachine(target) {
+		return
+	}
+	machineID := target.ID
 	req := TerminalRequest{
+		target:        &target,
 		ID:            s.seq.Add(1),
 		MachineID:     machineID,
 		SnippetCode:   snippetCode,
@@ -1230,8 +1298,17 @@ func (s *AppState) ConsumeTerminalRequests() []TerminalRequest {
 		s.reqMu.Unlock()
 		s.TerminalRequests.Set(snap)
 	})
-	return out
+	valid := out[:0]
+	for _, req := range out {
+		if req.Local || (req.target != nil && s.MatchesMachine(*req.target)) {
+			valid = append(valid, req)
+		}
+	}
+	return valid
 }
+
+// Target returns an independent copy of the selected remote configuration.
+func (r TerminalRequest) Target() domain.Machine { return launchTarget(r.target) }
 
 // OpenSFTPForMachine queues an SFTP pane launch request and navigates to RouteFiles.
 func (s *AppState) OpenSFTPForMachine(machineID uuid.UUID) {
@@ -1244,7 +1321,39 @@ func (s *AppState) OpenSFTPAtPath(machineID uuid.UUID, initialPath string) {
 }
 
 func (s *AppState) enqueueSFTPRequest(machineID uuid.UUID, initialPath string, reuseExisting bool) {
+	if m, ok := s.MachineByID(machineID); ok {
+		s.OpenSFTPSnapshot(m, initialPath, reuseExisting)
+	}
+}
+
+// Target returns the configuration selected by the caller, independent of
+// later edits to the server or the caller's own copy.
+func (r SFTPRequest) Target() domain.Machine {
+	return launchTarget(r.target)
+}
+
+func launchTarget(target *domain.Machine) domain.Machine {
+	if target == nil {
+		return domain.Machine{}
+	}
+	m := target.SyncContent()
+	if m.AssociatedIdentity != nil {
+		id := *m.AssociatedIdentity
+		m.AssociatedIdentity = &id
+	}
+	return m
+}
+
+// OpenSFTPSnapshot keeps the terminal's selected endpoint with its path until
+// the Files view consumes the launch, including when it opens off-route.
+func (s *AppState) OpenSFTPSnapshot(m domain.Machine, initialPath string, reuseExisting bool) {
+	machineID := m.ID
+	target, ok := s.MachineByID(machineID)
+	if !ok || !reflect.DeepEqual(target.SyncContent(), m.SyncContent()) {
+		return
+	}
 	req := SFTPRequest{
+		target:        &target,
 		ID:            s.seq.Add(1),
 		MachineID:     machineID,
 		InitialPath:   initialPath,
@@ -1284,7 +1393,13 @@ func (s *AppState) ConsumeSFTPRequests() []SFTPRequest {
 		s.reqMu.Unlock()
 		s.SFTPRequests.Set(snap)
 	})
-	return out
+	valid := out[:0]
+	for _, req := range out {
+		if req.target != nil && s.MatchesMachine(*req.target) {
+			valid = append(valid, req)
+		}
+	}
+	return valid
 }
 
 // ToggleSidebar collapses or expands the desktop navigation sidebar.

@@ -7,12 +7,14 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"os"
 	"path"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	pkgsftp "github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
@@ -339,8 +341,8 @@ func (c *Client) ReadTextFile(remotePath string, maxBytes int64) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("sftp: stat %q: %w", remotePath, err)
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("sftp: %q is a directory", remotePath)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrNotText, remotePath)
 	}
 	if info.Size() > maxBytes {
 		return nil, fmt.Errorf("%w: %q is %d bytes (limit %d)", ErrFileTooLarge, remotePath, info.Size(), maxBytes)
@@ -356,27 +358,203 @@ func (c *Client) ReadTextFile(remotePath string, maxBytes int64) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("sftp: read %q: %w", remotePath, err)
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: %q exceeded limit %d bytes while reading", ErrFileTooLarge, remotePath, maxBytes)
+	if err := ValidateTextFile(data, maxBytes); err != nil {
+		return nil, fmt.Errorf("sftp: read %q: %w", remotePath, err)
+	}
+	if int64(len(data)) != info.Size() {
+		return nil, fmt.Errorf("sftp: size changed while reading %q: %w", remotePath, io.ErrUnexpectedEOF)
 	}
 	return data, nil
 }
 
-// WriteTextFile writes data to remotePath (creating or truncating it).
+// TextTarget resolves each path component before handling its successor.
+// Some SFTP servers clean RealPath lexically: "link/.." may mean a different
+// directory after link expansion. Never clean the unresolved suffix.
+func (c *Client) TextTarget(name string) (string, error) {
+	if !path.IsAbs(name) {
+		cwd, err := c.raw.RealPath(".")
+		if err != nil {
+			return "", err
+		}
+		if !path.IsAbs(cwd) {
+			return "", ErrInvalidPath
+		}
+		name = cwd + "/" + name
+	}
+	resolved := "/"
+	hops := 0
+	for n := 0; name != ""; n++ {
+		if n >= 1024 || len(name) > 65536 {
+			return "", ErrInvalidPath
+		}
+		part, rest, more := strings.Cut(name, "/")
+		name = rest
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			resolved = path.Dir(resolved)
+			continue
+		}
+		candidate := path.Join(resolved, part)
+		info, err := c.raw.Lstat(candidate)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 40 {
+				return "", fmt.Errorf("%w: too many symbolic links", ErrInvalidPath)
+			}
+			dest, err := c.raw.ReadLink(candidate)
+			if err != nil {
+				return "", err
+			}
+			if dest == "" || strings.ContainsRune(dest, 0) {
+				return "", ErrInvalidPath
+			}
+			if path.IsAbs(dest) {
+				resolved = "/"
+			}
+			if more {
+				dest += "/" + rest
+			}
+			name = dest
+			continue
+		}
+		if !more {
+			if !info.Mode().IsRegular() {
+				return "", ErrNotText
+			}
+			return candidate, nil
+		}
+		if !info.IsDir() {
+			return "", ErrInvalidPath
+		}
+		resolved = candidate
+	}
+	return "", ErrNotText
+}
+
+// WriteTextFile never opens the original for truncation. Stage a private
+// sibling and publish it only after all data and metadata writes succeed.
 func (c *Client) WriteTextFile(remotePath string, data []byte) error {
+	return c.writeText(remotePath, data, nil, "")
+}
+
+// ReplaceTextFile compares the current text when no earlier path binding
+// is available. Editors retain the target from load and use ReplaceTextTarget.
+func (c *Client) ReplaceTextFile(remotePath string, data []byte, expected string) error {
+	return c.writeText(remotePath, data, &expected, "")
+}
+
+// ReplaceTextTarget checks the link target and original text before publication.
+// SFTP offers an atomic rename but no atomic content compare-and-swap.
+func (c *Client) ReplaceTextTarget(remotePath, target string, data []byte, expected string) error {
+	return c.writeText(remotePath, data, &expected, target)
+}
+
+func (c *Client) writeText(remotePath string, data []byte, expected *string, target string) error {
 	if strings.TrimSpace(remotePath) == "" {
 		return fmt.Errorf("%w: remotePath must not be empty", ErrInvalidPath)
 	}
-	f, err := c.raw.Create(remotePath)
+	if err := ValidateTextFile(data, DefaultMaxEditFileBytes); err != nil {
+		return err
+	}
+	link := remotePath
+	old, err := c.raw.Lstat(remotePath)
+	if err == nil {
+		remotePath, err = c.TextTarget(link)
+		if err != nil {
+			return err
+		}
+		old, err = c.raw.Lstat(remotePath)
+		if err != nil {
+			return err
+		}
+	}
+	if target != "" && target != remotePath {
+		return errors.New("sftp: link changed before save")
+	}
+	if err != nil && (!os.IsNotExist(err) || expected != nil) {
+		return err
+	}
+	if old != nil && !old.Mode().IsRegular() {
+		return fmt.Errorf("%w: not a regular file", ErrInvalidPath)
+	}
+	tmp := path.Join(path.Dir(remotePath), ".tamigo-edit-"+uuid.NewString())
+	f, err := c.raw.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		return fmt.Errorf("sftp: create %q: %w", remotePath, err)
+		return fmt.Errorf("sftp: stage text: %w", err)
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sftp: write %q: %w", remotePath, err)
+	defer func() {
+		if tmp != "" {
+			_ = c.raw.Remove(tmp)
+		}
+	}()
+	if err = c.raw.Chmod(tmp, 0600); err == nil {
+		var n int
+		n, err = f.Write(data)
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
+		}
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("sftp: close %q: %w", remotePath, err)
+	closeErr := f.Close()
+	if err != nil {
+		return fmt.Errorf("sftp: write text: %w", err)
 	}
+	if closeErr != nil {
+		return fmt.Errorf("sftp: close text: %w", closeErr)
+	}
+	if old == nil {
+		err = c.raw.Rename(tmp, remotePath)
+	} else {
+		// Avoid silently transferring ownership of a file edited by another user.
+		staged, statErr := c.raw.Lstat(tmp)
+		if statErr != nil {
+			return statErr
+		}
+		a, ok := old.Sys().(*pkgsftp.FileStat)
+		b, has := staged.Sys().(*pkgsftp.FileStat)
+		if ok && has && (a.UID != b.UID || a.GID != b.GID) {
+			if err := c.raw.Chown(tmp, int(a.UID), int(a.GID)); err != nil {
+				return err
+			}
+		}
+		if err := c.raw.Chmod(tmp, old.Mode().Perm()); err != nil {
+			return err
+		}
+		if expected != nil {
+			current, err := c.ReadTextFile(remotePath, DefaultMaxEditFileBytes)
+			if err != nil {
+				return err
+			}
+			if string(current) != *expected {
+				return errors.New("sftp: original changed before save")
+			}
+		}
+		latest, err := c.raw.Lstat(remotePath)
+		if err != nil {
+			return err
+		}
+		if latest.Mode() != old.Mode() || latest.Size() != old.Size() || !latest.ModTime().Equal(old.ModTime()) {
+			return errors.New("sftp: original changed before save")
+		}
+		if resolved, err := c.TextTarget(link); err != nil || resolved != remotePath {
+			return errors.New("sftp: link changed before save")
+		}
+		// Never fall back to deleting or moving the original out of the way.
+		err = c.raw.PosixRename(tmp, remotePath)
+	}
+	if err != nil {
+		return fmt.Errorf("sftp: publish text: %w", err)
+	}
+	tmp = ""
 	return nil
+}
+
+// MoveNoReplace uses ordinary SFTP rename. PosixRename would overwrite the
+// target if another client created it between the listing and the drop.
+func (c *Client) MoveNoReplace(src, dst string) error {
+	return c.raw.Rename(src, dst)
 }

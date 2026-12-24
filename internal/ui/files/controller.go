@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -73,6 +74,7 @@ type HostKeyPrompt struct {
 
 // PaneState holds reactive browser state for one pane (left or right).
 type PaneState struct {
+	snapshot   domain.Machine // UI thread. A server UUID can be redirected by edits or sync.
 	ID         string
 	AllowLocal bool
 
@@ -81,7 +83,8 @@ type PaneState struct {
 	SessionID     *ui.Signal[uuid.UUID] // changes on remote connect, not directory navigation
 	CurrentPath   *ui.Signal[string]
 	Entries       *ui.Signal[[]sftp.FileEntry]
-	SelectedPath  *ui.Signal[string]
+	SelectedPath  *ui.Signal[string] // range anchor
+	SelectedPaths *ui.Signal[map[string]bool]
 	Filter        *ui.Signal[string]
 	SortBy        *ui.Signal[SortColumn]
 	SortAsc       *ui.Signal[bool]
@@ -94,7 +97,7 @@ type PaneState struct {
 	NewFolderName *ui.Signal[string]
 	RenameTarget  *ui.Signal[string]
 	RenameName    *ui.Signal[string]
-	ConfirmDelete *ui.Signal[string]
+	ConfirmDelete *ui.Signal[[]sftp.FileEntry]
 
 	mu           sync.Mutex
 	remoteClient RemoteClient
@@ -113,6 +116,7 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 		CurrentPath:   ui.NewSignal(initialLocalDir),
 		Entries:       ui.NewSignalFunc([]sftp.FileEntry{}, nil),
 		SelectedPath:  ui.NewSignal(""),
+		SelectedPaths: ui.NewSignalFunc(map[string]bool{}, nil),
 		Filter:        ui.NewSignal(""),
 		SortBy:        ui.NewSignal(SortName),
 		SortAsc:       ui.NewSignal(true),
@@ -125,7 +129,7 @@ func newPaneState(id string, allowLocal bool, initialKind PaneKind, initialLocal
 		NewFolderName: ui.NewSignal(""),
 		RenameTarget:  ui.NewSignal(""),
 		RenameName:    ui.NewSignal(""),
-		ConfirmDelete: ui.NewSignal(""),
+		ConfirmDelete: ui.NewSignalFunc([]sftp.FileEntry(nil), nil),
 	}
 }
 
@@ -201,38 +205,6 @@ func isFilesystemErr(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrExist)
 }
 
-// EditorState holds reactive state for the remote text file editor.
-type EditorState struct {
-	Open            *ui.Signal[bool]
-	MachineID       *ui.Signal[uuid.UUID]
-	FilePath        *ui.Signal[string]
-	Content         *ui.Signal[string]
-	OriginalContent *ui.Signal[string]
-	Loading         *ui.Signal[bool]
-	Saving          *ui.Signal[bool]
-	Error           *ui.Signal[string]
-
-	pane *PaneState
-}
-
-func newEditorState() *EditorState {
-	return &EditorState{
-		Open:            ui.NewSignal(false),
-		MachineID:       ui.NewSignal(uuid.Nil),
-		FilePath:        ui.NewSignal(""),
-		Content:         ui.NewSignal(""),
-		OriginalContent: ui.NewSignal(""),
-		Loading:         ui.NewSignal(false),
-		Saving:          ui.NewSignal(false),
-		Error:           ui.NewSignal(""),
-	}
-}
-
-// IsDirty reports whether the editor buffer differs from the loaded remote file.
-func (e *EditorState) IsDirty() bool {
-	return e.Content.Get() != e.OriginalContent.Get()
-}
-
 // Option customizes a Controller (primarily for deterministic tests).
 type Option func(*Controller)
 
@@ -265,10 +237,13 @@ func WithPostFn(fn func(func())) Option {
 
 // Controller manages the dual-pane SFTP browser, transfer queue drawer, and remote editor.
 type Controller struct {
-	app          *state.AppState
-	remoteOpener RemoteOpener
-	localRoot    string
-	postFn       func(func())
+	app           *state.AppState
+	remoteOpener  RemoteOpener
+	trash         func(string) error
+	readClipboard func() ([]string, error)
+	stopped       chan struct{}
+	localRoot     string
+	postFn        func(func())
 
 	Left         *PaneState
 	Right        *PaneState
@@ -285,9 +260,9 @@ type Controller struct {
 	// Skip, or Cancel.
 	PendingConflict *ui.Signal[*TransferConflict]
 
-	mu                 sync.Mutex
-	closed             bool
-	offMachineDeleted  func()
+	mu                sync.Mutex
+	closed            bool
+	offMachineDeleted func()
 }
 
 // TransferConflict describes a single colliding transfer waiting for user resolution.
@@ -300,10 +275,10 @@ type TransferConflict struct {
 }
 
 type pendingTransferItem struct {
-	name  string
-	isDir bool
-	req   sftp.TransferRequest
-	dst   *PaneState
+	name     string
+	isDir    bool
+	req      sftp.TransferRequest
+	existing map[string]bool
 }
 
 // NewController creates a Files page controller bound to app.
@@ -321,6 +296,9 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 
 	c := &Controller{
 		app:             app,
+		trash:           systemTrash,
+		readClipboard:   systemClipboardFiles,
+		stopped:         make(chan struct{}),
 		localRoot:       home,
 		Editor:          newEditorState(),
 		ShowHidden:      ui.NewSignal(showHidden),
@@ -330,12 +308,6 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 		ActivePaneID:    ui.NewSignal(""),
 		SplitRatio:      ui.NewSignal[float32](50),
 		PendingConflict: ui.NewSignal[*TransferConflict](nil),
-	}
-	c.remoteOpener = func(ctx context.Context, machineID uuid.UUID) (RemoteClient, error) {
-		if c.app == nil {
-			return nil, fmt.Errorf("files: app state is nil")
-		}
-		return c.app.OpenSFTPClient(ctx, machineID)
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -412,6 +384,7 @@ func (c *Controller) CloseAll() {
 		return
 	}
 	c.closed = true
+	close(c.stopped)
 	off := c.offMachineDeleted
 	c.offMachineDeleted = nil
 	c.mu.Unlock()
@@ -439,9 +412,8 @@ func (c *Controller) DisconnectMachine(machineID uuid.UUID) {
 				pane.MachineID.Set(uuid.Nil)
 				pane.CurrentPath.Set("/")
 				pane.Entries.Set([]sftp.FileEntry{})
-				pane.SelectedPath.Set("")
+				pane.clearSelection()
 				pane.Error.Set("")
-				pane.ConfirmDelete.Set("")
 			}
 		}
 		if c.Editor.Open.Peek() && c.Editor.MachineID.Peek() == machineID {
@@ -509,11 +481,11 @@ func (c *Controller) SetPaneLocal(pane *PaneState, dir string) {
 	}
 	pane.Kind.Set(PaneLocal)
 	pane.MachineID.Set(uuid.Nil)
-	pane.SelectedPath.Set("")
+	pane.clearSelection()
 	pane.Filter.Set("")
 	pane.BackStack.Set([]string{})
 	pane.ForwardStack.Set([]string{})
-	pane.ConfirmDelete.Set("")
+
 	pane.RenameTarget.Set("")
 	pane.HostKeyPrompt.Set(nil)
 	c.refreshLocalSync(pane, dir)
@@ -534,23 +506,41 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 	if machineID == uuid.Nil {
 		return
 	}
+	m := domain.Machine{ID: machineID}
 	if c.app != nil {
-		m, ok := c.app.MachineByID(machineID)
+		var ok bool
+		m, ok = c.app.MachineByID(machineID)
 		if !ok {
 			return
 		}
-		if initialPath == "" {
-			initialPath = strings.TrimSpace(m.FileTransferLoginPath())
-		}
+	}
+	c.SetPaneRemoteSnapshot(pane, m, initialPath)
+}
+
+// SetPaneRemoteSnapshot keeps a deferred path bound to its original server.
+func (c *Controller) SetPaneRemoteSnapshot(pane *PaneState, m domain.Machine, initialPath string) {
+	machineID := m.ID
+	if machineID == uuid.Nil || c.app != nil && !c.app.MatchesMachine(m) {
+		c.report(pane, errEditorDisconnected)
+		return
+	}
+	if pane.snapshot.ID != uuid.Nil && !reflect.DeepEqual(pane.snapshot, m.SyncContent()) {
+		pane.closeRemote()
+	}
+	pane.snapshot = m.SyncContent()
+	if initialPath == "" {
+		initialPath = strings.TrimSpace(m.FileTransferLoginPath())
 	}
 	pane.Kind.Set(PaneRemote)
 	pane.SessionID.Set(uuid.New())
 	pane.MachineID.Set(machineID)
-	pane.SelectedPath.Set("")
+	pane.Entries.Set(nil)
+	pane.CurrentPath.Set("")
+	pane.clearSelection()
 	pane.Filter.Set("")
 	pane.BackStack.Set([]string{})
 	pane.ForwardStack.Set([]string{})
-	pane.ConfirmDelete.Set("")
+
 	pane.RenameTarget.Set("")
 	pane.HostKeyPrompt.Set(nil)
 	pane.Error.Set("")
@@ -563,7 +553,7 @@ func (c *Controller) SetPaneRemote(pane *PaneState, machineID uuid.UUID, initial
 	}
 
 	gen, ctx, cancel := pane.beginNav(remoteOpTimeout)
-	go c.loadRemoteDir(pane, machineID, initialPath, gen, ctx, cancel)
+	go c.loadRemoteDir(pane, pane.snapshot, initialPath, gen, ctx, cancel)
 }
 
 // TrustHostKeyAndReconnect saves an unseen TOFU host key for pane (strictly refusing
@@ -577,13 +567,16 @@ func (c *Controller) TrustHostKeyAndReconnect(pane *PaneState) error {
 		return fmt.Errorf("files: refusing to auto-trust mismatched host key for %s:%d", prompt.Host, prompt.Port)
 	}
 	if c.app != nil {
+		if !c.app.MatchesMachine(pane.snapshot) {
+			return errEditorDisconnected
+		}
 		if err := c.app.TrustHostKey(prompt.Host, prompt.Port, prompt.Offered.Line()); err != nil {
 			return err
 		}
 	}
 	pane.HostKeyPrompt.Set(nil)
 	pane.Error.Set("")
-	c.SetPaneRemote(pane, prompt.MachineID, prompt.Path)
+	c.SetPaneRemoteSnapshot(pane, pane.snapshot, prompt.Path)
 	return nil
 }
 
@@ -594,7 +587,7 @@ func (c *Controller) DisconnectPane(pane *PaneState) {
 	pane.MachineID.Set(uuid.Nil)
 	pane.CurrentPath.Set("/")
 	pane.Entries.Set([]sftp.FileEntry{})
-	pane.SelectedPath.Set("")
+	pane.clearSelection()
 	pane.Filter.Set("")
 	pane.BackStack.Set([]string{})
 	pane.ForwardStack.Set([]string{})
@@ -603,7 +596,21 @@ func (c *Controller) DisconnectPane(pane *PaneState) {
 	pane.Loading.Set(false)
 }
 
-func (c *Controller) ensureRemoteClient(ctx context.Context, pane *PaneState, machineID uuid.UUID) (RemoteClient, error) {
+func (c *Controller) openSnapshot(ctx context.Context, m domain.Machine) (RemoteClient, error) {
+	if c.remoteOpener != nil {
+		return c.remoteOpener(ctx, m.ID)
+	}
+	if c.app == nil {
+		return nil, errEditorDisconnected
+	}
+	return c.app.DialSFTPSnapshot(ctx, m)
+}
+
+func (c *Controller) ensureRemoteClient(ctx context.Context, pane *PaneState, m domain.Machine) (RemoteClient, error) {
+	machineID := m.ID
+	if c.app != nil && !c.app.MatchesMachine(m) {
+		return nil, errEditorDisconnected
+	}
 	pane.mu.Lock()
 	if pane.remoteClient != nil && pane.remoteID == machineID {
 		rc := pane.remoteClient
@@ -618,7 +625,7 @@ func (c *Controller) ensureRemoteClient(ctx context.Context, pane *PaneState, ma
 		_ = old.Close()
 	}
 
-	rc, err := c.remoteOpener(ctx, machineID)
+	rc, err := c.openSnapshot(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -634,9 +641,10 @@ func (c *Controller) ensureRemoteClient(ctx context.Context, pane *PaneState, ma
 	return rc, nil
 }
 
-func (c *Controller) loadRemoteDir(pane *PaneState, machineID uuid.UUID, targetPath string, gen uint64, ctx context.Context, cancel context.CancelFunc) {
+func (c *Controller) loadRemoteDir(pane *PaneState, m domain.Machine, targetPath string, gen uint64, ctx context.Context, cancel context.CancelFunc) {
+	machineID := m.ID
 	defer cancel()
-	rc, err := c.ensureRemoteClient(ctx, pane, machineID)
+	rc, err := c.ensureRemoteClient(ctx, pane, m)
 	if err != nil {
 		if !pane.isCurrentNav(gen) {
 			return
@@ -769,7 +777,7 @@ func (c *Controller) openPath(pane *PaneState, targetPath string, recordHistory 
 		pane.BackStack.Set(back)
 		pane.ForwardStack.Set([]string{})
 	}
-	pane.SelectedPath.Set("")
+	pane.clearSelection()
 	if pane.Kind.Peek() == PaneLocal {
 		c.refreshLocalSync(pane, targetPath)
 		return
@@ -780,7 +788,7 @@ func (c *Controller) openPath(pane *PaneState, targetPath string, recordHistory 
 	}
 	pane.Loading.Set(true)
 	gen, ctx, cancel := pane.beginNav(remoteOpTimeout)
-	go c.loadRemoteDir(pane, mid, targetPath, gen, ctx, cancel)
+	go c.loadRemoteDir(pane, pane.snapshot, targetPath, gen, ctx, cancel)
 }
 
 // Navigate opens targetPath in pane and records the previous path on the back stack.
@@ -866,7 +874,7 @@ func (c *Controller) RefreshPane(pane *PaneState) {
 	}
 	pane.Loading.Set(true)
 	gen, ctx, cancel := pane.beginNav(remoteOpTimeout)
-	go c.loadRemoteDir(pane, mid, pane.CurrentPath.Peek(), gen, ctx, cancel)
+	go c.loadRemoteDir(pane, pane.snapshot, pane.CurrentPath.Peek(), gen, ctx, cancel)
 }
 
 // CreateFolder creates a new folder inside pane's CurrentPath.
@@ -892,10 +900,11 @@ func (c *Controller) CreateFolder(pane *PaneState, name string) {
 	}
 	mid := pane.MachineID.Peek()
 	target := path.Join(pane.CurrentPath.Peek(), trimmed)
+	m := pane.snapshot
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
 		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, mid)
+		rc, err := c.ensureRemoteClient(ctx, pane, m)
 		if err != nil {
 			c.post(func() {
 				if pane.MachineID.Peek() == mid {
@@ -949,10 +958,11 @@ func (c *Controller) RenameEntry(pane *PaneState, oldPath, newBaseName string) {
 	}
 	mid := pane.MachineID.Peek()
 	newPath := path.Join(path.Dir(oldPath), trimmed)
+	m := pane.snapshot
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
 		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, mid)
+		rc, err := c.ensureRemoteClient(ctx, pane, m)
 		if err != nil {
 			c.post(func() {
 				if pane.MachineID.Peek() == mid {
@@ -983,254 +993,51 @@ func (c *Controller) RenameEntry(pane *PaneState, oldPath, newBaseName string) {
 	}()
 }
 
-// DeleteEntry deletes targetPath from pane (recursively for directories).
-func (c *Controller) DeleteEntry(pane *PaneState, targetPath string) {
-	if targetPath == "" {
-		return
-	}
-	if pane.Kind.Peek() == PaneLocal {
-		if err := os.RemoveAll(targetPath); err != nil {
-			pane.Error.Set(err.Error())
-			return
+func (c *Controller) submitTransferItems(items []pendingTransferItem) (uuid.UUID, error) {
+	var first uuid.UUID
+	defer func() {
+		if first != uuid.Nil {
+			c.QueueOpen.Set(true)
+			c.QueueJobs.Set(c.app.Transfers().Snapshot())
 		}
-		pane.ConfirmDelete.Set("")
-		c.RefreshPane(pane)
-		return
-	}
-	if pane.Loading.Peek() {
-		return
-	}
-	mid := pane.MachineID.Peek()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
-		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, mid)
-		if err != nil {
-			c.post(func() {
-				if pane.MachineID.Peek() == mid {
-					pane.Error.Set(err.Error())
-				}
-			})
-			return
-		}
-		if err := rc.Remove(targetPath); err != nil {
-			if !isFilesystemErr(err) {
-				pane.evictRemoteClient(rc)
-			}
-			c.post(func() {
-				if pane.MachineID.Peek() == mid {
-					pane.Error.Set(err.Error())
-				}
-			})
-			return
-		}
-		c.post(func() {
-			if pane.MachineID.Peek() != mid {
-				return
-			}
-			pane.ConfirmDelete.Set("")
-			c.RefreshPane(pane)
-		})
 	}()
-}
-
-// TransferEntry enqueues an Upload, Download, or Remote<->Remote Relay transfer
-// from srcPane to dstPane through app.Transfers().
-func (c *Controller) TransferEntry(srcPane, dstPane *PaneState, entry sftp.FileEntry) (uuid.UUID, error) {
-	if c.app == nil || c.app.Transfers() == nil {
-		return uuid.Nil, fmt.Errorf("files: transfer queue unavailable")
-	}
-
-	srcKind := srcPane.Kind.Peek()
-	dstKind := dstPane.Kind.Peek()
-	dstDir := dstPane.CurrentPath.Peek()
-	policy := c.Collision.Peek()
-
-	var req sftp.TransferRequest
-	switch {
-	case srcKind == PaneLocal && dstKind == PaneRemote:
-		m, ok := c.app.MachineByID(dstPane.MachineID.Peek())
-		if !ok {
-			return uuid.Nil, fmt.Errorf("files: select a destination server first")
-		}
-		req = sftp.TransferRequest{
-			Direction:   sftp.DirectionUpload,
-			Sources:     []string{entry.Path},
-			To:          &m,
-			Destination: dstDir,
-			Collision:   policy,
-		}
-	case srcKind == PaneRemote && dstKind == PaneLocal:
-		m, ok := c.app.MachineByID(srcPane.MachineID.Peek())
-		if !ok {
-			return uuid.Nil, fmt.Errorf("files: source server not found")
-		}
-		req = sftp.TransferRequest{
-			Direction:   sftp.DirectionDownload,
-			Sources:     []string{entry.Path},
-			From:        &m,
-			Destination: dstDir,
-			Collision:   policy,
-		}
-	case srcKind == PaneRemote && dstKind == PaneRemote:
-		srcM, ok1 := c.app.MachineByID(srcPane.MachineID.Peek())
-		dstM, ok2 := c.app.MachineByID(dstPane.MachineID.Peek())
-		if !ok1 || !ok2 {
-			return uuid.Nil, fmt.Errorf("files: both source and destination servers must be selected for relay")
-		}
-		req = sftp.TransferRequest{
-			Direction:   sftp.DirectionRelay,
-			Sources:     []string{entry.Path},
-			From:        &srcM,
-			To:          &dstM,
-			Destination: dstDir,
-			Collision:   policy,
-		}
-	default:
-		return uuid.Nil, fmt.Errorf("files: select a remote server in one of the panes to transfer")
-	}
-
-	id, err := c.submitTransferItem(pendingTransferItem{
-		name:  entry.Name,
-		isDir: entry.IsDir,
-		req:   req,
-		dst:   dstPane,
-	}, nil)
-	return id, err
-}
-
-// HandleFileDrop processes local OS filesystem paths dropped onto pane from
-// Finder/Explorer. Dropping onto a connected remote pane uploads them (through
-// the collision prompt); dropping a single directory onto a local pane navigates
-// that pane directly to the dropped directory.
-func (c *Controller) HandleFileDrop(pane *PaneState, localPaths []string) error {
-	if pane == nil || len(localPaths) == 0 {
-		return nil
-	}
-	if pane.Kind.Peek() == PaneLocal {
-		if len(localPaths) == 1 {
-			p := strings.TrimSpace(localPaths[0])
-			if info, err := os.Stat(p); err == nil && info.IsDir() {
-				c.Navigate(pane, p)
-				return nil
+	for i, item := range items {
+		req := item.req
+		if req.Collision == sftp.CollisionAsk {
+			dstIsDir, exists := item.existing[item.name]
+			if req.Direction == sftp.DirectionLocal || req.Direction == sftp.DirectionDownload {
+				if info, err := os.Lstat(filepath.Join(req.Destination, item.name)); err == nil {
+					dstIsDir, exists = info.IsDir(), true
+				}
+			}
+			// Folder copied onto an existing folder merges cleanly without prompting (matches Tamio 0.2.21).
+			if exists && !(item.isDir && dstIsDir && req.Direction != sftp.DirectionLocal) {
+				c.PendingConflict.Set(&TransferConflict{
+					FileName:    item.name,
+					Destination: req.Destination,
+					Remaining:   len(items) - i - 1,
+					req:         req,
+					remaining:   items[i+1:],
+				})
+				return first, nil
+			}
+			// No conflict (or directory merge): enqueue safely.
+			if item.isDir && dstIsDir {
+				req.Collision = sftp.CollisionMerge
+			} else {
+				req.Collision = sftp.CollisionKeepBoth
 			}
 		}
-		return nil
-	}
-	if pane.MachineID.Peek() == uuid.Nil {
-		err := fmt.Errorf("files: select a destination server before dropping files")
-		if c.app != nil {
-			c.app.ShowToast("Select a server before dropping files", theme.ToneWarn)
-		}
-		return err
-	}
-	return c.UploadLocalPaths(pane, localPaths)
-}
 
-// UploadLocalPaths uploads one or more local filesystem paths (e.g. dropped from
-// Finder/Explorer) into dstPane when dstPane is connected to a remote server,
-// routing through the same collision prompt as TransferEntry.
-func (c *Controller) UploadLocalPaths(dstPane *PaneState, localPaths []string) error {
-	if c.app == nil || c.app.Transfers() == nil {
-		return fmt.Errorf("files: transfer queue unavailable")
-	}
-	if c.PendingConflict.Peek() != nil {
-		err := fmt.Errorf("files: resolve the current file conflict before starting another transfer")
-		c.app.ShowToast("Resolve the current file conflict first", theme.ToneWarn)
-		return err
-	}
-	if dstPane == nil || dstPane.Kind.Peek() != PaneRemote {
-		return fmt.Errorf("files: drop target must be a connected remote server pane")
-	}
-	m, ok := c.app.MachineByID(dstPane.MachineID.Peek())
-	if !ok {
-		return fmt.Errorf("files: select a destination server first")
-	}
-	dstDir := dstPane.CurrentPath.Peek()
-	policy := c.Collision.Peek()
-
-	items := make([]pendingTransferItem, 0, len(localPaths))
-	for _, raw := range localPaths {
-		p := strings.TrimSpace(raw)
-		if p == "" {
-			continue
-		}
-		info, err := os.Stat(p)
+		id, err := c.app.Transfers().Enqueue(req)
 		if err != nil {
-			continue
+			return first, err
 		}
-		items = append(items, pendingTransferItem{
-			name:  filepath.Base(p),
-			isDir: info.IsDir(),
-			dst:   dstPane,
-			req: sftp.TransferRequest{
-				Direction:   sftp.DirectionUpload,
-				Sources:     []string{p},
-				To:          &m,
-				Destination: dstDir,
-				Collision:   policy,
-			},
-		})
-	}
-	if len(items) == 0 {
-		return nil
-	}
-	_, err := c.submitTransferItem(items[0], items[1:])
-	return err
-}
-
-func destinationCollisionKind(dstPane *PaneState, name string) (exists bool, existingIsDir bool) {
-	if dstPane == nil || name == "" {
-		return false, false
-	}
-	for _, e := range dstPane.Entries.Peek() {
-		if e.Name == name {
-			return true, e.IsDir
+		if i == 0 {
+			first = id
 		}
 	}
-	if dstPane.Kind.Peek() == PaneLocal {
-		if info, err := os.Stat(filepath.Join(dstPane.CurrentPath.Peek(), name)); err == nil {
-			return true, info.IsDir()
-		}
-	}
-	return false, false
-}
-
-func (c *Controller) submitTransferItem(item pendingTransferItem, rest []pendingTransferItem) (uuid.UUID, error) {
-	req := item.req
-	if req.Collision == sftp.CollisionAsk {
-		exists, dstIsDir := destinationCollisionKind(item.dst, item.name)
-		// Folder copied onto an existing folder merges cleanly without prompting (matches Tamio 0.2.21).
-		if exists && !(item.isDir && dstIsDir) {
-			c.PendingConflict.Set(&TransferConflict{
-				FileName:    item.name,
-				Destination: req.Destination,
-				Remaining:   len(rest),
-				req:         req,
-				remaining:   rest,
-			})
-			return uuid.Nil, nil
-		}
-		// No conflict (or directory merge): enqueue safely.
-		if item.isDir && dstIsDir {
-			req.Collision = sftp.CollisionReplace
-		} else {
-			req.Collision = sftp.CollisionKeepBoth
-		}
-	}
-
-	id, err := c.app.Transfers().Enqueue(req)
-	if err != nil {
-		c.app.ShowToast(err.Error(), theme.ToneDanger)
-		return uuid.Nil, err
-	}
-	c.QueueOpen.Set(true)
-	c.QueueJobs.Set(c.app.Transfers().Snapshot())
-
-	if len(rest) > 0 {
-		_, _ = c.submitTransferItem(rest[0], rest[1:])
-	}
-	return id, nil
+	return first, nil
 }
 
 // ResolveConflict resolves the active PendingConflict with choice (CollisionReplace,
@@ -1263,120 +1070,14 @@ func (c *Controller) ResolveConflict(choice sftp.CollisionPolicy, applyAll bool)
 			next[i].req.Collision = choice
 		}
 	}
-	_, _ = c.submitTransferItem(next[0], next[1:])
+	if _, err := c.submitTransferItems(next); err != nil {
+		c.app.ShowToast(err.Error(), theme.ToneDanger)
+	}
 }
 
 // CancelConflict aborts the conflicting item and any remaining items in the batch.
 func (c *Controller) CancelConflict() {
 	c.PendingConflict.Set(nil)
-}
-
-// OpenRemoteEditor loads remotePath via SFTP ReadTextFile (with size cap) into the editor.
-func (c *Controller) OpenRemoteEditor(pane *PaneState, remotePath string) {
-	if pane.Kind.Peek() != PaneRemote {
-		return
-	}
-	mid := pane.MachineID.Peek()
-	c.Editor.pane = pane
-	c.Editor.Open.Set(true)
-	c.Editor.MachineID.Set(mid)
-	c.Editor.FilePath.Set(remotePath)
-	c.Editor.Error.Set("")
-	c.Editor.Loading.Set(true)
-	c.Editor.Content.Set("")
-	c.Editor.OriginalContent.Set("")
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
-		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, mid)
-		if err != nil {
-			c.post(func() {
-				c.Editor.Loading.Set(false)
-				c.Editor.Error.Set(err.Error())
-			})
-			return
-		}
-		data, err := rc.ReadTextFile(remotePath, sftp.DefaultMaxEditFileBytes)
-		if err != nil {
-			if !isFilesystemErr(err) {
-				pane.evictRemoteClient(rc)
-			}
-			c.post(func() {
-				c.Editor.Loading.Set(false)
-				c.Editor.Error.Set(err.Error())
-			})
-			return
-		}
-		text := string(data)
-		c.post(func() {
-			if !c.Editor.Open.Peek() || c.Editor.FilePath.Peek() != remotePath || c.Editor.MachineID.Peek() != mid {
-				return
-			}
-			c.Editor.Content.Set(text)
-			c.Editor.OriginalContent.Set(text)
-			c.Editor.Error.Set("")
-			c.Editor.Loading.Set(false)
-		})
-	}()
-}
-
-// SaveEditor writes the editor buffer back to the remote SFTP file.
-func (c *Controller) SaveEditor() {
-	pane := c.Editor.pane
-	if pane == nil || !c.Editor.Open.Peek() {
-		return
-	}
-	mid := c.Editor.MachineID.Peek()
-	filePath := c.Editor.FilePath.Peek()
-	content := c.Editor.Content.Peek()
-
-	c.Editor.Saving.Set(true)
-	c.Editor.Error.Set("")
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
-		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, mid)
-		if err != nil {
-			c.post(func() {
-				c.Editor.Saving.Set(false)
-				c.Editor.Error.Set(err.Error())
-			})
-			return
-		}
-		if err := rc.WriteTextFile(filePath, []byte(content)); err != nil {
-			if !isFilesystemErr(err) {
-				pane.evictRemoteClient(rc)
-			}
-			c.post(func() {
-				c.Editor.Saving.Set(false)
-				c.Editor.Error.Set(err.Error())
-			})
-			return
-		}
-		c.post(func() {
-			c.Editor.OriginalContent.Set(content)
-			c.Editor.Saving.Set(false)
-			c.Editor.Error.Set("")
-			if c.app != nil {
-				c.app.ShowToast("Saved "+path.Base(filePath), theme.ToneOK)
-			}
-			c.RefreshPane(pane)
-		})
-	}()
-}
-
-// RevertEditor restores the editor text to the last loaded/saved content.
-func (c *Controller) RevertEditor() {
-	c.Editor.Content.Set(c.Editor.OriginalContent.Peek())
-	c.Editor.Error.Set("")
-}
-
-// CloseEditor dismisses the remote text file editor.
-func (c *Controller) CloseEditor() {
-	c.Editor.Open.Set(false)
-	c.Editor.Error.Set("")
 }
 
 // CancelJob cancels a queued or running transfer job.

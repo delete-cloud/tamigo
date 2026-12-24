@@ -4,6 +4,7 @@ package servers
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,9 +51,29 @@ func readLocalSSHKeyFile(keyPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := os.ReadFile(resolved)
+	if !filepath.IsAbs(resolved) || strings.HasPrefix(resolved, "\\\\") || strings.HasPrefix(resolved, "//") {
+		return "", fmt.Errorf("unsupported SSH key path")
+	}
+	limit := int64(1 << 20)
+	if strings.HasSuffix(resolved, ".pub") {
+		limit = 64 << 10
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return "", fmt.Errorf("invalid SSH key file")
+	}
+	f, err := os.OpenFile(resolved, os.O_RDONLY|sshImportOpenFlags, 0)
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w", resolved, err)
+		return "", err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return "", fmt.Errorf("SSH key file changed")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(raw)) > limit {
+		return "", fmt.Errorf("invalid SSH key file")
 	}
 	return string(raw), nil
 }

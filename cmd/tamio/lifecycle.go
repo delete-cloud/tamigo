@@ -9,15 +9,18 @@ import (
 	"image/png"
 	"log"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/ui/home"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
-	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/egoist/mygo"
 	"github.com/google/uuid"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 type traySessionEntry struct {
@@ -26,6 +29,7 @@ type traySessionEntry struct {
 }
 
 type traySnapshot struct {
+	Locked        bool
 	Locale        i18n.Locale
 	MCPRunning    bool
 	UpdateVersion string
@@ -56,6 +60,7 @@ type rootViewHooks struct {
 	onApprovalWake func()
 	onTraySync     func(snap traySnapshot)
 	onMounted      func()
+	onMenuBarMount func()
 }
 
 func isDesktopOS(goos string) bool {
@@ -139,12 +144,50 @@ func scheduleStartupConfirm(
 	}()
 }
 
+// Only the primary tray is guaranteed to keep a Show action after all
+// monitors are unpinned. Leave the Dock available whenever it is missing.
+func canHideDock(goos string, primaryVisible, windowVisible bool) bool {
+	return goos == "darwin" && primaryVisible && !windowVisible
+}
+
+func restoreDock() {
+	if runtime.GOOS == "darwin" && mygo.App.ActivationPolicy() == mygo.ActivationPolicyAccessory {
+		mygo.App.Dock.Show()
+	}
+}
+
+func bindDockVisibility(win *mygo.Window, tray *mygo.Tray) {
+	if runtime.GOOS != "darwin" || tray == nil {
+		return
+	}
+	win.OnHide(func() {
+		visible := slices.ContainsFunc(mygo.Windows(), func(w *mygo.Window) bool {
+			return !w.IsPanel() && w.IsVisible()
+		})
+		bounds := tray.Bounds()
+		if canHideDock(runtime.GOOS, tray.Visible() && bounds.Width > 0 && bounds.Height > 0, visible) {
+			mygo.App.Dock.Hide()
+		}
+	})
+	win.OnShow(restoreDock)
+	win.OnRestore(restoreDock)
+	tray.OnVisibleChange(func(visible bool) {
+		if !visible {
+			restoreDock()
+		}
+	})
+}
+
 func showMainWindow(win *mygo.Window) {
 	if win == nil {
 		return
 	}
 	if runtime.GOOS == "darwin" {
+		restoreDock()
 		mygo.App.Show()
+		if win.IsMinimized() {
+			win.Restore()
+		}
 	}
 	win.Show()
 	win.Focus()
@@ -207,6 +250,9 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 		mygo.Separator(),
 	}
 
+	if snap.Locked {
+		return []*mygo.MenuItem{items[0], mygo.Separator(), {Role: mygo.RoleQuit}}
+	}
 	if len(snap.Sessions) > 0 {
 		sub := make([]*mygo.MenuItem, 0, len(snap.Sessions))
 		for _, sess := range snap.Sessions {
@@ -231,17 +277,16 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 	}
 
 	if len(snap.Machines) > 0 {
-		limit := min(len(snap.Machines), 25)
-		sub := make([]*mygo.MenuItem, 0, limit)
-		for _, m := range snap.Machines[:limit] {
+		// Sort a private list so the vault and the Home order are unaffected.
+		machines := slices.Clone(snap.Machines)
+		order := collate.New(language.Make(string(snap.Locale)), collate.Numeric, collate.IgnoreCase)
+		slices.SortStableFunc(machines, func(a, b domain.Machine) int {
+			return order.CompareString(home.MachineBaseName(a), home.MachineBaseName(b))
+		})
+		sub := make([]*mygo.MenuItem, 0, len(machines))
+		for _, m := range machines {
 			mid := m.ID
-			name := strings.TrimSpace(m.Name)
-			if name == "" {
-				name = strings.TrimSpace(m.RemoteAddress)
-			}
-			if flag := theme.Flag(name); flag != "" {
-				name = flag + " " + name
-			}
+			name := home.MachineDisplayTitle(m)
 			sub = append(sub, &mygo.MenuItem{
 				Label: name,
 				Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -407,6 +452,7 @@ func setupDesktopTray(st *state.AppState, cb trayCallbacks) *mygo.Tray {
 		return nil
 	}
 	snap := traySnapshot{
+		Locked:     st.Locked.Peek(),
 		Locale:     st.Locale.Peek(),
 		MCPRunning: st.MCPRunning.Peek(),
 		Machines:   st.Machines.Peek(),
