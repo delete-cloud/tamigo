@@ -1,13 +1,18 @@
 package servers
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
+	tssh "github.com/delete-cloud/tamigo/internal/ssh"
+	"github.com/delete-cloud/tamigo/internal/store"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -27,6 +32,7 @@ const (
 type agentChoice string
 
 const (
+	agentPrivate   agentChoice = "private"
 	agentSystem    agentChoice = "system"
 	agent1Password agentChoice = "1password"
 )
@@ -63,6 +69,7 @@ type editorController struct {
 	passwordInput     *ui.Signal[string] // STRICTLY WRITE-ONLY: never pre-populated from vault
 	hasStoredPassword *ui.Signal[bool]
 	agent             *ui.Signal[agentChoice]
+	privateAgent      *ui.Signal[uuid.UUID]
 	proxyCommand      *ui.Signal[string]
 	sftpStartDir      *ui.Signal[string]
 	snippetID         *ui.Signal[string]
@@ -72,8 +79,13 @@ type editorController struct {
 	showsAdvanced     *ui.Signal[bool]
 	editorErr         *ui.Signal[string]
 	confirmDiscard    *ui.Signal[bool]
+	connecting        *ui.Signal[bool]
+	cancel            context.CancelFunc
+	post              func(func())
 
 	existingPrivateID *uuid.UUID
+	loadedMachine     domain.Machine
+	credentialCurrent func() bool
 	initial           editorSnapshot
 	allowClose        bool
 }
@@ -81,6 +93,7 @@ type editorController struct {
 func newEditorController(app *state.AppState) *editorController {
 	return &editorController{
 		app:               app,
+		post:              func(fn func()) { fn() }, // EditorHost binds the UI dispatcher.
 		editingID:         ui.NewSignal(uuid.Nil),
 		address:           ui.NewSignal(""),
 		label:             ui.NewSignal(""),
@@ -93,6 +106,7 @@ func newEditorController(app *state.AppState) *editorController {
 		passwordInput:     ui.NewSignal(""),
 		hasStoredPassword: ui.NewSignal(false),
 		agent:             ui.NewSignal(agentSystem),
+		privateAgent:      ui.NewSignal(uuid.Nil),
 		proxyCommand:      ui.NewSignal(""),
 		sftpStartDir:      ui.NewSignal(""),
 		snippetID:         ui.NewSignal(""),
@@ -102,6 +116,7 @@ func newEditorController(app *state.AppState) *editorController {
 		showsAdvanced:     ui.NewSignal(false),
 		editorErr:         ui.NewSignal(""),
 		confirmDiscard:    ui.NewSignal(false),
+		connecting:        ui.NewSignal(false),
 	}
 }
 
@@ -132,12 +147,16 @@ func (e *editorController) isDirty() bool {
 }
 
 func (e *editorController) loadRequest(req *state.EditorRequest) {
+	e.cancelConnect()
 	e.allowClose = false
 	e.confirmDiscard.Set(false)
 	e.editorErr.Set("")
 	e.passwordInput.Set("")
 	e.hasStoredPassword.Set(false)
 	e.existingPrivateID = nil
+	e.loadedMachine = domain.Machine{}
+	e.credentialCurrent = nil
+	e.privateAgent.Set(uuid.Nil)
 
 	if req == nil || req.MachineID == nil || *req.MachineID == uuid.Nil {
 		e.editingID.Set(uuid.Nil)
@@ -178,6 +197,7 @@ func (e *editorController) loadRequest(req *state.EditorRequest) {
 		return
 	}
 
+	e.loadedMachine = m.SyncContent()
 	e.editingID.Set(m.ID)
 	e.address.Set(m.RemoteAddress)
 	if m.Name == m.RemoteAddress {
@@ -223,6 +243,9 @@ func (e *editorController) loadRequest(req *state.EditorRequest) {
 		e.cred.Set(credNone)
 	} else if aid, hasID, err := m.AssociatedIdentityID(); err == nil && hasID {
 		if red, found := e.app.IdentityByID(aid); found {
+			if red.IsPrivate {
+				e.credentialCurrent = e.app.PrivateIdentityGuard(aid)
+			}
 			// Keep the matching preset ready if the user switches to Agent.
 			if red.AgentSocket != nil && *red.AgentSocket == domain.OnePasswordAgentSocket {
 				e.agent.Set(agent1Password)
@@ -231,6 +254,8 @@ func (e *editorController) loadRequest(req *state.EditorRequest) {
 			// picker. A socket preset cannot identify a particular saved agent.
 			switch {
 			case red.IsPrivate && red.UsesAgent:
+				e.privateAgent.Set(red.ID)
+				e.agent.Set(agentPrivate)
 				e.cred.Set(credAgent)
 			case red.IsPrivate && red.HasPassword:
 				e.cred.Set(credPassword)
@@ -252,6 +277,7 @@ func (e *editorController) loadRequest(req *state.EditorRequest) {
 }
 
 func (e *editorController) requestClose() {
+	e.cancelConnect()
 	if e.isDirty() {
 		e.confirmDiscard.Set(true)
 		return
@@ -260,24 +286,47 @@ func (e *editorController) requestClose() {
 }
 
 func (e *editorController) forceClose() {
+	e.cancelConnect()
 	e.passwordInput.Set("")
 	e.confirmDiscard.Set(false)
 	e.editorErr.Set("")
 	e.allowClose = true
+	e.credentialCurrent = nil
 	e.app.CloseServerEditor()
 }
 
+func (e *editorController) text(en, zh string) string {
+	if e.app.Locale.Peek() == i18n.LocaleZHCN {
+		return zh
+	}
+	return en
+}
+
+func (e *editorController) cancelConnect() {
+	if e.cancel != nil {
+		e.cancel()
+		e.cancel = nil
+		e.connecting.Set(false)
+	}
+}
+
 func (e *editorController) save(connectAfter bool) {
-	id := e.editingID.Peek()
-	var m domain.Machine
-	if id != uuid.Nil {
-		if existing, ok := e.app.MachineByID(id); ok {
-			m = existing
-		} else {
-			m.ID = id
-		}
-	} else {
-		m.ID = uuid.New()
+	if e.connecting.Peek() || e.allowClose {
+		return
+	}
+	draft, err := e.app.NewServerDraft(e.editingID.Peek())
+	if err != nil {
+		e.editorErr.Set(err.Error())
+		return
+	}
+	if e.credentialCurrent != nil && !e.credentialCurrent() {
+		e.editorErr.Set(e.text("Stored credentials changed. Reopen the editor.", "保存的凭据已变更，请重新打开编辑器。"))
+		return
+	}
+	m := &draft.Machine
+	if e.editingID.Peek() != uuid.Nil && !reflect.DeepEqual(e.loadedMachine, m.SyncContent()) {
+		e.editorErr.Set(e.text("This server changed. Reopen the editor.", "服务器配置已更改，请重新打开编辑器。"))
+		return
 	}
 
 	addr := strings.TrimSpace(e.address.Peek())
@@ -314,128 +363,152 @@ func (e *editorController) save(connectAfter bool) {
 		m.SetStartupSnippet(nil)
 	}
 
-	// Validate base machine fields (address, port, etc.) BEFORE creating any
-	// side-effect private password or agent identity in the vault.
+	previous, _, _ := m.AssociatedIdentityID()
 	m.AssociatedIdentity = nil
 	if err := m.Validate(); err != nil {
 		e.editorErr.Set(err.Error())
 		return
 	}
 
-	// Resolve credentials binding cleanly (fail-fast on missing password for Password mode).
-	var newPrivateID *uuid.UUID
+	var selected uuid.UUID
+	m.SetSignsInWithoutCredentials(e.cred.Peek() == credNone)
 	switch e.cred.Peek() {
-	case credNone:
-		m.SetSignsInWithoutCredentials(true)
-		m.AssociatedIdentity = nil
 	case credAgent:
-		m.SetSignsInWithoutCredentials(false)
+		if e.agent.Peek() == agentPrivate {
+			selected = e.privateAgent.Peek()
+			old, ok := e.app.IdentityByID(selected)
+			if selected == uuid.Nil || selected != previous || !ok || !old.IsPrivate || !old.UsesAgent {
+				e.editorErr.Set(e.text("Stored credentials changed. Reopen the editor.", "保存的凭据已变更，请重新打开编辑器。"))
+				return
+			}
+			break
+		}
 		sock := ""
 		if e.agent.Peek() == agent1Password {
 			sock = domain.OnePasswordAgentSocket
 		}
-		agentID, err := e.ensureAgentIdentity(sock)
-		if err != nil {
-			e.editorErr.Set(err.Error())
+		selected, draft.PendingIdentity = e.agentIdentity(sock)
+	case credPassword:
+		if pw := e.passwordInput.Peek(); pw != "" {
+			ident := domain.Identity{ID: uuid.New()}
+			if e.existingPrivateID != nil {
+				stored, err := e.app.Vault().Identity(*e.existingPrivateID)
+				if err != nil || !stored.IsPrivate() {
+					e.editorErr.Set(e.text("Stored credentials changed. Reopen the editor.", "保存的凭据已变更，请重新打开编辑器。"))
+					return
+				}
+				ident = stored
+			}
+			ident.Password = pw
+			ident.PrivateKey = ""
+			ident.PublicKey = ""
+			ident.SetAgentSocket(nil)
+			ident.SetPrivate(true)
+			ident.AuthenticAutomatically = false
+			draft.PendingIdentity = &ident
+			selected = ident.ID
+		} else if e.existingPrivateID != nil {
+			selected = *e.existingPrivateID
+		} else {
+			e.editorErr.Set(e.text("Enter a password or choose another sign-in method", "请输入密码或选择其他登录方式"))
 			return
 		}
-		sID := agentID.String()
-		m.AssociatedIdentity = &sID
-	case credPassword:
-		m.SetSignsInWithoutCredentials(false)
-		pw := e.passwordInput.Peek()
-		if pw != "" {
-			privID, err := e.upsertPrivatePasswordIdentity(pw)
-			if err != nil {
-				e.editorErr.Set(err.Error())
+	case credIdentity:
+		selected, _ = uuid.Parse(strings.TrimSpace(e.identityID.Peek()))
+		if connectAfter && selected == uuid.Nil {
+			e.editorErr.Set(e.text("Choose an identity or another sign-in method", "请选择身份或其他登录方式"))
+			return
+		}
+	}
+	if selected != uuid.Nil {
+		if draft.PendingIdentity == nil {
+			stored, ok := e.app.IdentityByID(selected)
+			if !ok || stored.IsPrivate && selected != previous {
+				e.editorErr.Set(e.text("Stored credentials changed. Reopen the editor.", "保存的凭据已变更，请重新打开编辑器。"))
 				return
 			}
-			newPrivateID = &privID
-			sID := privID.String()
-			m.AssociatedIdentity = &sID
-		} else if e.existingPrivateID != nil {
-			newPrivateID = e.existingPrivateID
-			sID := e.existingPrivateID.String()
-			m.AssociatedIdentity = &sID
-		} else {
-			e.editorErr.Set("Enter a password or choose another sign-in method")
+		}
+		id := selected.String()
+		m.AssociatedIdentity = &id
+	}
+	if !connectAfter {
+		e.persist(draft, false)
+		return
+	}
+	e.connect(draft)
+}
+
+func (e *editorController) connect(draft *state.ServerDraft) {
+	ctx, cancel := context.WithCancel(context.Background())
+	e.cancel = cancel
+	e.connecting.Set(true)
+	e.confirmDiscard.Set(false)
+	e.editorErr.Set("")
+	snapshot, pw := e.captureSnapshot(), e.passwordInput.Peek()
+	target := e.app.EditorTarget.Peek()
+	post := e.post
+	go func() {
+		err := e.app.VerifyServerDraft(ctx, draft)
+		if ctx.Err() != nil {
 			return
 		}
-	default: // credIdentity
-		m.SetSignsInWithoutCredentials(false)
-		if rawID := strings.TrimSpace(e.identityID.Peek()); rawID != "" {
-			if _, err := uuid.Parse(rawID); err == nil {
-				sID := rawID
-				m.AssociatedIdentity = &sID
-			} else {
-				m.AssociatedIdentity = nil
+		post(func() {
+			if ctx.Err() != nil {
+				return
 			}
+			e.cancelConnect()
+			if e.app.EditorTarget.Peek() != target {
+				return
+			}
+			if e.captureSnapshot() != snapshot || e.passwordInput.Peek() != pw {
+				e.editorErr.Set(e.text("Settings changed. Connect again to verify them.", "设置已更改，请重新连接以验证。"))
+				return
+			}
+			if err != nil {
+				// Transport and proxy errors may contain sensitive input.
+				switch {
+				case errors.Is(err, tssh.ErrHostKeyMismatch):
+					e.editorErr.Set(e.text("Host key changed. Verify the server fingerprint before reconnecting.", "主机密钥已更改，请核对服务器指纹后再连接。"))
+				case errors.Is(err, context.DeadlineExceeded):
+					e.editorErr.Set(e.text("Connection timed out. Nothing was saved.", "连接超时，未保存更改。"))
+				default:
+					e.editorErr.Set(e.text("Connection failed. Check the address and credentials.", "连接失败，请检查地址和凭据。"))
+				}
+				return
+			}
+			e.persist(draft, true)
+		})
+	}()
+}
+
+func (e *editorController) persist(draft *state.ServerDraft, connectAfter bool) {
+	if err := e.app.SaveServerDraft(draft); err != nil {
+		if errors.Is(err, store.ErrVaultGenerationMismatch) {
+			e.editorErr.Set(e.text("The vault changed. Review your settings and retry.", "保险库已更改，请检查设置后重试。"))
 		} else {
-			m.AssociatedIdentity = nil
+			e.editorErr.Set(err.Error())
 		}
-	}
-
-	if err := m.Validate(); err != nil {
-		e.editorErr.Set(err.Error())
 		return
 	}
-	if err := e.app.SaveMachine(m); err != nil {
-		e.editorErr.Set(err.Error())
-		return
-	}
-
-	// Clean up orphaned server-private password identity when switching away from password mode.
-	if e.existingPrivateID != nil && (newPrivateID == nil || *newPrivateID != *e.existingPrivateID) {
-		_ = e.app.DeleteIdentity(*e.existingPrivateID)
-	}
-
-	// Immediately scrub write-only password buffer and close.
-	e.passwordInput.Set("")
-	e.editorErr.Set("")
-	e.allowClose = true
-	e.app.CloseServerEditor()
-	e.app.ShowToast("Saved server "+displayMachineName(m), theme.ToneOK)
-
+	e.forceClose()
+	e.app.ShowToast(e.text("Saved server ", "已保存服务器 ")+displayMachineName(draft.Machine), theme.ToneOK)
 	if connectAfter {
-		e.app.OpenTerminalForMachine(m.ID)
+		e.app.OpenTerminalSnapshot(draft.Machine, "", false)
 	}
 }
 
-func (e *editorController) upsertPrivatePasswordIdentity(password string) (uuid.UUID, error) {
-	var ident domain.Identity
-	if e.existingPrivateID != nil {
-		if existing, err := e.app.Vault().Identity(*e.existingPrivateID); err == nil {
-			ident = existing
-		} else {
-			ident.ID = *e.existingPrivateID
-		}
-	} else {
-		ident.ID = uuid.New()
-	}
-	ident.Password = password
-	ident.PrivateKey = ""
-	ident.PublicKey = ""
-	ident.SetAgentSocket(nil)
-	ident.SetPrivate(true)
-	ident.AuthenticAutomatically = false
-	if err := e.app.SaveIdentity(ident); err != nil {
-		return uuid.Nil, fmt.Errorf("save server password: %w", err)
-	}
-	return ident.ID, nil
-}
-
-func (e *editorController) ensureAgentIdentity(socket string) (uuid.UUID, error) {
-	// Several identities can share a socket. Keep the selected one when
-	// switching to its matching preset, otherwise reuse the first match.
+func (e *editorController) agentIdentity(socket string) (uuid.UUID, *domain.Identity) {
+	// An explicit identity keeps its pin. A socket preset alone must
+	// never implicitly select another server's private or pinned key.
 	var first uuid.UUID
 	for _, existing := range e.app.Identities.Peek() {
-		if existing.AgentSocket == nil || *existing.AgentSocket != socket {
+		if existing.IsPrivate || existing.AgentSocket == nil || *existing.AgentSocket != socket {
 			continue
 		}
 		if existing.ID.String() == e.identityID.Peek() {
 			return existing.ID, nil
 		}
-		if first == uuid.Nil {
+		if first == uuid.Nil && existing.PublicKey == "" {
 			first = existing.ID
 		}
 	}
@@ -453,10 +526,7 @@ func (e *editorController) ensureAgentIdentity(socket string) (uuid.UUID, error)
 	} else {
 		ident.SetName("System SSH Agent")
 	}
-	if err := e.app.SaveIdentity(ident); err != nil {
-		return uuid.Nil, fmt.Errorf("create agent identity: %w", err)
-	}
-	return ident.ID, nil
+	return ident.ID, &ident
 }
 
 // EditorHost renders Tamigo's global ServerEditorDialog modal over a dimmed scrim
@@ -466,6 +536,8 @@ func EditorHost(app *state.AppState) ui.Element {
 		return ui.Box().Style(s.Size(0, 0))
 	}
 	ec := newEditorController(app)
+	ec.post = ui.Current().Post
+	ui.OnCleanup(ec.cancelConnect)
 	openSig := ui.NewSignal(false)
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
@@ -478,6 +550,8 @@ func EditorHost(app *state.AppState) ui.Element {
 			ec.loadRequest(req)
 			openSig.Set(true)
 		} else {
+			ec.cancelConnect()
+			ec.passwordInput.Set("")
 			openSig.Set(false)
 		}
 	})
@@ -485,6 +559,7 @@ func EditorHost(app *state.AppState) ui.Element {
 	// Sync DialogBase dismiss (Esc / backdrop click) -> discard check or CloseServerEditor.
 	ui.Watch(openSig.Get, func(open, _ bool) {
 		if !open && app.EditorTarget.Peek() != nil {
+			ec.cancelConnect()
 			if ec.isDirty() && !ec.allowClose {
 				ec.confirmDiscard.Set(true)
 				openSig.Set(true)
@@ -752,10 +827,16 @@ func (e *editorController) dialogBody() {
 							})
 						case credAgent:
 							editorRow("SSH Agent", func() {
-								theme.Picker(e.agent, []theme.Option[agentChoice]{
-									{Value: agentSystem, Label: "System agent (SSH_AUTH_SOCK)", Icon: theme.IconShieldCheck},
-									{Value: agent1Password, Label: "1Password SSH Agent", Icon: theme.IconKeyRound},
-								}).Style(s.Width(s.Fill))
+								ui.DynamicOn(e.privateAgent.Get, func(id uuid.UUID) {
+									opts := []theme.Option[agentChoice]{
+										{Value: agentSystem, Label: "System agent (SSH_AUTH_SOCK)", Icon: theme.IconShieldCheck},
+										{Value: agent1Password, Label: "1Password SSH Agent", Icon: theme.IconKeyRound},
+									}
+									if id != uuid.Nil {
+										opts = append(opts, theme.Option[agentChoice]{Value: agentPrivate, Label: e.text("Private agent for this server", "此服务器的专用 Agent"), Icon: theme.IconShieldCheck})
+									}
+									theme.Picker(e.agent, opts).Style(s.Width(s.Fill))
+								})
 							})
 							editorNote(func() {
 								theme.HelpText("Authenticates via your local SSH agent. Private keys never enter Tamigo.", false)
@@ -868,23 +949,28 @@ func (e *editorController) dialogBody() {
 		s.Gap(theme.S2),
 		s.Shrink(0),
 	).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Show(func() bool {
-				return strings.TrimSpace(e.address.Get()) != "" && isValidPortString(e.port.Get())
-			}, func() {
-				theme.Icon(theme.IconCheck, 13, theme.CSuccess)
-				ui.Text(func() string { return e.app.T(i18n.KeyCommonReady) }).Style(theme.FHelp, s.TextColor(theme.CSuccess))
-			}, func() {
-				ui.Text(func() string { return e.app.T(i18n.KeyServersEnterAddrToSave) }).Style(theme.FHelp)
+		ui.Show(e.connecting, func() {
+			ui.Text(e.text("Connecting…", "正在连接…")).Style(theme.FHelp)
+			theme.Button(func() string { return e.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, e.cancelConnect)
+		}, func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Show(func() bool {
+					return strings.TrimSpace(e.address.Get()) != "" && isValidPortString(e.port.Get())
+				}, func() {
+					theme.Icon(theme.IconCheck, 13, theme.CSuccess)
+					ui.Text(func() string { return e.app.T(i18n.KeyCommonReady) }).Style(theme.FHelp, s.TextColor(theme.CSuccess))
+				}, func() {
+					ui.Text(func() string { return e.app.T(i18n.KeyServersEnterAddrToSave) }).Style(theme.FHelp)
+				})
 			})
-		})
 
-		ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-			theme.Button(func() string { return e.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
-				e.save(false)
-			})
-			theme.Button(func() string { return e.app.T(i18n.KeyCommonConnect) }, theme.ButtonPrimary, func() {
-				e.save(true)
+			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+				theme.Button(func() string { return e.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
+					e.save(false)
+				})
+				theme.Button(func() string { return e.app.T(i18n.KeyCommonConnect) }, theme.ButtonPrimary, func() {
+					e.save(true)
+				})
 			})
 		})
 	})

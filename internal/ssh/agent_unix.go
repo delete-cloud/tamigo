@@ -4,30 +4,25 @@ package ssh
 
 import (
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
 )
 
-// connectAgent dials the requested SSH agent Unix domain socket.
+// dialAgent dials the requested SSH agent Unix domain socket.
 // An empty socketPath resolves SSH_AUTH_SOCK; leading "~/" expands to the user's home directory
 // (supporting macOS 1Password agent sockets).
-func connectAgent(socketPath string) (ssh.AuthMethod, io.Closer, error) {
+func dialAgent(socketPath string) (net.Conn, error) {
 	resolved, err := resolveAgentSocketPath(socketPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	conn, err := net.Dial("unix", resolved)
+	conn, err := net.DialTimeout("unix", resolved, agentTimeout)
 	if err != nil {
-		return nil, nil, fmt.Errorf("ssh: connect agent socket %q: %w", resolved, err)
+		return nil, fmt.Errorf("ssh: connect agent socket %q: %w", resolved, err)
 	}
-	ag := agent.NewClient(conn)
-	return ssh.PublicKeysCallback(ag.Signers), conn, nil
+	return conn, nil
 }
 
 func resolveAgentSocketPath(socketPath string) (string, error) {

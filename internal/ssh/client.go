@@ -200,12 +200,16 @@ func buildAuthMethods(machine domain.Machine, identity *domain.Identity, passphr
 	var closers []io.Closer
 
 	if sock, ok := identity.AgentSocket(); ok {
-		method, closer, err := connectAgent(sock)
+		method, closer, err := connectAgent(sock, identity.PublicKey)
 		if err != nil {
 			return nil, nil, err
 		}
 		methods = append(methods, method)
 		closers = append(closers, closer)
+		// A pinned agent identity must not fall back to other credentials.
+		if identity.PublicKey != "" {
+			return methods, closers, nil
+		}
 	}
 
 	if identity.PrivateKey != "" {
