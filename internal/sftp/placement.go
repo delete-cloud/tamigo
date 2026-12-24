@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,9 @@ const (
 	// CollisionReplace overwrites existing files and merges existing directories.
 	// When replacing a file with a directory (or vice versa), the destination entry is removed first.
 	CollisionReplace CollisionPolicy = "replace"
+	// CollisionMerge combines directories without authorizing replacement
+	// of nested files. Any remaining name conflicts keep both copies.
+	CollisionMerge CollisionPolicy = "merge"
 	// CollisionKeepBoth picks an unused Finder-style name ("notes 2.txt", "notes 3.txt").
 	CollisionKeepBoth CollisionPolicy = "keepBoth"
 	// CollisionSkip skips any source item whose name already exists at the destination.
@@ -25,7 +29,7 @@ const (
 // Validate checks that CollisionPolicy is a known value.
 func (p CollisionPolicy) Validate() error {
 	switch p {
-	case CollisionReplace, CollisionKeepBoth, CollisionSkip:
+	case CollisionReplace, CollisionKeepBoth, CollisionSkip, CollisionMerge:
 		return nil
 	default:
 		return fmt.Errorf("sftp: invalid collision policy %q", p)
@@ -116,6 +120,11 @@ func ResolvePlacement(name string, isDir bool, existing map[string]bool, policy 
 	case CollisionReplace:
 		existing[base] = isDir
 		return base, existingIsDir != isDir, false
+	case CollisionMerge:
+		if isDir && existingIsDir {
+			return base, false, false
+		}
+		fallthrough
 	case CollisionKeepBoth:
 		free := FreeName(base, isDir, existing)
 		existing[free] = isDir
@@ -123,5 +132,38 @@ func ResolvePlacement(name string, isDir bool, existing map[string]bool, policy 
 	default:
 		// Unreachable for validated policies.
 		return "", false, true
+	}
+}
+
+// resolveDestination also checks the actual filesystem. An exact directory
+// listing cannot tell whether README aliases readme, or whether the next free
+// suffix already exists in another spelling. Never infer this from case
+// folding alone: case-sensitive volumes must keep distinct names intact.
+func resolveDestination(remote *Client, dir, name string, isDir bool, existing map[string]bool, policy CollisionPolicy) (string, bool, bool, error) {
+	for {
+		candidate, clear, skip := ResolvePlacement(name, isDir, existing, policy)
+		if skip || policy == CollisionReplace {
+			return candidate, clear, skip, nil
+		}
+		if err := ValidateEntryName(candidate); err != nil {
+			return "", false, false, err
+		}
+		var info os.FileInfo
+		var err error
+		if remote == nil {
+			info, err = os.Lstat(filepath.Join(dir, candidate))
+		} else {
+			info, err = remote.raw.Lstat(path.Join(dir, candidate))
+		}
+		if os.IsNotExist(err) {
+			return candidate, false, false, nil
+		}
+		if err != nil {
+			return "", false, false, fmt.Errorf("sftp: check destination %q: %w", candidate, err)
+		}
+		if policy == CollisionMerge && candidate == name && isDir && info.IsDir() {
+			return candidate, false, false, nil
+		}
+		existing[candidate] = info.IsDir()
 	}
 }
