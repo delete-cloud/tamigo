@@ -414,7 +414,19 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("expected 2 parsed hosts in preview, got: %v", tt.Texts())
 	}
 
-	if err := tt.Click("Allow this command when connecting"); err != nil {
+	// Font metrics can put the second host's consent below the scroll viewport.
+	// Scroll from the preview action, leaving the actual checkbox click intact.
+	const consent = "Allow this command when connecting"
+	preview, ok := tt.Find("Preview Hosts")
+	if !ok {
+		t.Fatal("missing preview action")
+	}
+	checkbox, ok := tt.Find(consent)
+	if !ok {
+		t.Fatal("missing proxy consent")
+	}
+	tt.Scroll(preview.Center(), 0, checkbox.Center().Y-preview.Center().Y)
+	if err := tt.Click(consent); err != nil {
 		t.Fatalf("confirm proxy: %v", err)
 	}
 	tt.Frame()
