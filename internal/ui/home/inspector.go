@@ -314,6 +314,23 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 }
 
 func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, loc i18n.Locale) {
+	if pins := app.MenuBarPins(); pins != nil {
+		theme.ButtonWith(func() string {
+			if slices.Contains(pins.IDs(), machineID) {
+				if loc == i18n.LocaleZHCN {
+					return "从菜单栏移除"
+				}
+				return "Remove from Menu Bar"
+			}
+			if loc == i18n.LocaleZHCN {
+				return "在菜单栏监控"
+			}
+			return "Monitor in Menu Bar"
+		}, theme.IconMonitor, theme.ButtonGhost, theme.ButtonSmall, func() {
+			pins.Set(machineID, !slices.Contains(pins.IDs(), machineID))
+		})
+	}
+
 	hasMetrics := ui.NewMemo(func() bool {
 		return app.MetricsByMachine.Get()[machineID] != nil
 	})

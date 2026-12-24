@@ -126,6 +126,8 @@ type AppState struct {
 	metricsCache  map[uuid.UUID]*domain.ServerStatusInfo
 	pollingActive map[uuid.UUID]bool
 
+	menuBarPins *MenuBarPins // optional, UI thread only
+
 	monitorMu      sync.Mutex
 	monitorStarted bool
 	monitorPaused  bool

@@ -129,6 +129,9 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 				}
 			})
 		}
+		if hooks.onMenuBarMount != nil {
+			hooks.onMenuBarMount()
+		}
 		if hooks.onTraySync != nil {
 			termCtrl := terminal.Shared(st)
 			ui.Effect(func() {
@@ -149,6 +152,7 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 					updateVer = u.LatestVersion
 				}
 				hooks.onTraySync(traySnapshot{
+					Locked:        st.Locked.Get(),
 					Locale:        st.Locale.Get(),
 					MCPRunning:    st.MCPRunning.Get(),
 					UpdateVersion: updateVer,
@@ -254,7 +258,9 @@ func main() {
 			showMainWindow(mainWin)
 		}
 		onOpenServer := func(machineID uuid.UUID) {
-			st.OpenTerminalForMachine(machineID)
+			if _, ok := st.MachineByID(machineID); ok && !st.Locked.Peek() {
+				st.OpenTerminalForMachine(machineID)
+			}
 			showMainWindow(mainWin)
 		}
 
@@ -308,7 +314,7 @@ func main() {
 			// MCP, port forwards, SSH sessions, and live monitoring continue running.
 			mygo.App.OnWindowAllClosed(func() {})
 			mygo.App.OnActivate(func(hasVisibleWindows bool) {
-				if !hasVisibleWindows {
+				if !hasVisibleWindows || (runtime.GOOS == "darwin" && mainWin != nil && (!mainWin.IsVisible() || mainWin.IsMinimized())) {
 					onShow()
 				}
 			})
@@ -320,6 +326,15 @@ func main() {
 		}
 
 		hooks := rootViewHooks{}
+		if runtime.GOOS == "darwin" {
+			if pins, err := st.InstallMenuBarPins(dataDir); err != nil {
+				log.Printf("tamigo: load menu bar settings: %v", err)
+				st.ShowToast(barText(st.Locale.Peek(), "Could not load menu bar settings", "无法加载菜单栏设置"), theme.ToneWarn)
+			} else {
+				bar := &barManager{app: st, pins: pins, show: onShow, create: openBarTray}
+				hooks.onMenuBarMount = bar.mount
+			}
+		}
 		if isDesktopOS(runtime.GOOS) {
 			hooks.onApprovalWake = func() {
 				wakeMainWindowForApproval(mainWin)
@@ -364,6 +379,7 @@ func main() {
 				})
 			})
 		}
+		bindDockVisibility(mainWin, tray)
 		if keepAlive {
 			mainWin.OnClose(func(e *mygo.CloseEvent) {
 				handleMainWindowClose(e.Quitting, keepAlive, e.PreventDefault, mainWin.Hide)
