@@ -176,7 +176,7 @@ func NewAppState(opts Options) (*AppState, error) {
 	}
 	serverVer := strings.TrimSpace(opts.ServerVersion)
 	if serverVer == "" {
-		serverVer = "0.1.16"
+		serverVer = "0.1.17"
 	}
 	deviceName := strings.TrimSpace(opts.DeviceName)
 	if deviceName == "" {
