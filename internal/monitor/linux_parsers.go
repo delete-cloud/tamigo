@@ -635,6 +635,7 @@ type nvidiaGPUUnit struct {
 	ProductName  string `xml:"product_name"`
 	VBIOSVersion string `xml:"vbios_version"`
 	FanSpeed     string `xml:"fan_speed"`
+	Temperature  string `xml:"temperature>gpu_temp"`
 	FBMemory     struct {
 		Total string `xml:"total"`
 		Used  string `xml:"used"`
@@ -648,16 +649,41 @@ type nvidiaGPUUnit struct {
 	} `xml:"utilization"`
 }
 
-func parseLeadingFloat32(s string) float32 {
+func gpuValue(s string, maxValue float32) (float32, bool) {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
-		return 0
+		return 0, false
 	}
 	v, err := strconv.ParseFloat(strings.TrimSuffix(fields[0], "%"), 32)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0
+	if err != nil || math.IsNaN(v) || v < 0 || v > float64(maxValue) {
+		return 0, false
 	}
-	return float32(v)
+	return float32(v), true
+}
+
+func (g nvidiaGPUUnit) unit() domain.GPUUnit {
+	unit := domain.GPUUnit{
+		UUID:         strings.TrimSpace(g.UUID),
+		Name:         strings.TrimSpace(g.ProductName),
+		VBIOSVersion: strings.TrimSpace(g.VBIOSVersion),
+		FanSpeed:     strings.TrimSpace(g.FanSpeed),
+	}
+	if unit.FanSpeed == "N/A" || unit.FanSpeed == "[N/A]" {
+		unit.FanSpeed = ""
+	}
+	if temp, ok := gpuValue(g.Temperature, 200); ok {
+		unit.TemperatureC = &temp
+	}
+	total, okTotal := gpuValue(g.FBMemory.Total, math.MaxFloat32)
+	used, okUsed := gpuValue(g.FBMemory.Used, total)
+	unit.MemoryKnown = okTotal && total > 0 && okUsed
+	unit.Memory.Total, unit.Memory.Used = total, used
+	unit.Memory.Free, _ = gpuValue(g.FBMemory.Free, total)
+	unit.Utilization.GPUUtil, unit.UtilizationKnown = gpuValue(g.Utilization.GPUUtil, 100)
+	unit.Utilization.MemoryUtil, _ = gpuValue(g.Utilization.MemoryUtil, 100)
+	unit.Utilization.EncoderUtil, _ = gpuValue(g.Utilization.EncoderUtil, 100)
+	unit.Utilization.DecoderUtil, _ = gpuValue(g.Utilization.DecoderUtil, 100)
+	return unit
 }
 
 // ParseNvidiaSMIXML parses `nvidia-smi -q -x` XML output into domain.GraphicsInfo.
@@ -666,30 +692,13 @@ func ParseNvidiaSMIXML(raw string) (*domain.GraphicsInfo, error) {
 	if trimmed == "" || strings.Contains(trimmed, "no nvidia gpu available") {
 		return nil, fmt.Errorf("monitor: no nvidia gpu available")
 	}
-	// Strip DOCTYPE if present since encoding/xml strict mode handles standard elements directly.
 	var doc nvidiaSMILogXML
 	if err := xml.Unmarshal([]byte(trimmed), &doc); err != nil {
 		return nil, fmt.Errorf("monitor: parse nvidia-smi XML: %w", err)
 	}
 	units := make([]domain.GPUUnit, 0, len(doc.GPUs))
 	for _, g := range doc.GPUs {
-		units = append(units, domain.GPUUnit{
-			UUID:         strings.TrimSpace(g.UUID),
-			Name:         strings.TrimSpace(g.ProductName),
-			VBIOSVersion: strings.TrimSpace(g.VBIOSVersion),
-			FanSpeed:     strings.TrimSpace(g.FanSpeed),
-			Memory: domain.GPUMemory{
-				Total: parseLeadingFloat32(g.FBMemory.Total),
-				Used:  parseLeadingFloat32(g.FBMemory.Used),
-				Free:  parseLeadingFloat32(g.FBMemory.Free),
-			},
-			Utilization: domain.GPUUtilization{
-				GPUUtil:     parseLeadingFloat32(g.Utilization.GPUUtil),
-				MemoryUtil:  parseLeadingFloat32(g.Utilization.MemoryUtil),
-				EncoderUtil: parseLeadingFloat32(g.Utilization.EncoderUtil),
-				DecoderUtil: parseLeadingFloat32(g.Utilization.DecoderUtil),
-			},
-		})
+		units = append(units, g.unit())
 	}
 	return &domain.GraphicsInfo{
 		CUDAVersion: strings.TrimSpace(doc.CUDAVersion),

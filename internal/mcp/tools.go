@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -94,7 +95,9 @@ func ToolDefinitions() []ToolDefinition {
 	strType := func() map[string]any { return map[string]any{"type": "string"} }
 	intType := func() map[string]any { return map[string]any{"type": "integer"} }
 	boolType := func() map[string]any { return map[string]any{"type": "boolean"} }
-	strsType := func() map[string]any { return map[string]any{"type": "array", "items": map[string]any{"type": "string"}} }
+	strsType := func() map[string]any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+	}
 
 	desc := func(schema map[string]any, text string) map[string]any {
 		cp := maps.Clone(schema)
@@ -161,9 +164,9 @@ func ToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		tool("list_hosts", "Servers Tamigo knows: address, port, user, group, tags, how they sign in. No secrets.",
 			obj(map[string]any{"query": strType(), "group": strType(), "tag": strType()}), true),
-		tool("get_host", "One server, with its live status when Tamigo has it.",
+		tool("get_host", "One server with cached metrics, including GPU and workload snapshots when available.",
 			obj(map[string]any{"host": desc(strType(), "Id, name or address")}, "host"), true),
-		tool("get_metrics", "Live CPU, memory, disk, load, network, traffic and OS of servers.",
+		tool("get_metrics", "CPU, memory, disk, load, network, traffic, OS and optional GPU and workload metrics. Check timestamps, stale flags and explicit leases. Low utilization never implies permission to use a GPU.",
 			obj(map[string]any{"hosts": strsType()}), true),
 		tool("export_ssh_config", "ssh_config Host blocks for servers (HostName, Port, User, ProxyCommand; no keys).",
 			obj(map[string]any{"hosts": strsType()}), true),
@@ -328,15 +331,35 @@ func (s *Server) toolGetHost(ctx context.Context, args map[string]any) (AgentHos
 	if err != nil {
 		return AgentHostWithStatus{}, err
 	}
-	var status map[string]any
-	if s.backend.Metrics != nil {
-		info, err := s.backend.Metrics.GetMetrics(ctx, machine.ID)
-		if err != nil {
-			return AgentHostWithStatus{}, err
-		}
-		status = FormatAgentMetrics(info)
+	status, err := s.machineMetrics(ctx, machine)
+	if err != nil {
+		return AgentHostWithStatus{}, err
 	}
 	return AgentHostWithStatus{AgentHost: host, Status: status}, nil
+}
+
+func (s *Server) machineMetrics(ctx context.Context, m domain.Machine) (map[string]any, error) {
+	if s.backend.Metrics == nil {
+		return nil, nil
+	}
+	info, err := s.backend.Metrics.GetMetrics(ctx, m.ID)
+	if err != nil || info == nil {
+		return nil, err
+	}
+	if info.MachineID != "" && info.MachineID != m.ID.String() {
+		return nil, nil
+	}
+	// A request may race an edit while preparing samples. Never attribute the
+	// replacement destination's jobs to the originally resolved server.
+	current, found, err := s.backend.Hosts.GetMachine(ctx, m.ID)
+	if err != nil || !found || !reflect.DeepEqual(m.SyncContent(), current.SyncContent()) {
+		return nil, err
+	}
+	var secrets []string
+	if info.Graphics != nil || len(info.Workloads) > 0 {
+		secrets = s.collectTargetSecrets(ctx, []domain.Machine{m}, nil, nil)
+	}
+	return formatAgentMetrics(info, s.now(), secrets), nil
 }
 
 func (s *Server) toolGetMetrics(ctx context.Context, args map[string]any) (map[string]any, error) {
@@ -358,13 +381,9 @@ func (s *Server) toolGetMetrics(ctx context.Context, args map[string]any) (map[s
 		if _, exists := out[m.Name]; exists {
 			continue
 		}
-		var formatted map[string]any
-		if s.backend.Metrics != nil {
-			info, err := s.backend.Metrics.GetMetrics(ctx, m.ID)
-			if err != nil {
-				return nil, err
-			}
-			formatted = FormatAgentMetrics(info)
+		formatted, err := s.machineMetrics(ctx, m)
+		if err != nil {
+			return nil, err
 		}
 		if formatted == nil {
 			out[m.Name] = nil

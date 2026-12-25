@@ -171,6 +171,7 @@ func (s *AppState) SaveServerDraft(d *ServerDraft) error {
 	if err != nil {
 		return err
 	}
+	s.pruneMetrics()
 	machines, identities := s.vault.Machines(), s.RedactedIdentities()
 	s.post(func() {
 		s.Machines.Set(machines)

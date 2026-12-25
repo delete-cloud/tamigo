@@ -125,8 +125,8 @@ func TestMonitorScriptContainersKillAndConcurrentCollect(t *testing.T) {
 	var seqMu sync.Mutex
 	runner := &fakeRunner{
 		fn: func(cmd string) (string, string, int, error) {
-			if strings.Contains(cmd, "nvidia-smi") {
-				return "no nvidia gpu available", "", 0, nil
+			if !strings.Contains(cmd, "<<<TAMIO-SECTION:platform>>>") {
+				return "", "", 0, nil
 			}
 			seqMu.Lock()
 			seq++

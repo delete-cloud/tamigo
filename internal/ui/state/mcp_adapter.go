@@ -225,7 +225,8 @@ func (s *AppState) ClearActivity() error {
 
 // mcpAdapter implements all internal/mcp.Backend sub-interfaces over AppState.
 type mcpAdapter struct {
-	state *AppState
+	state     *AppState
+	preparing sync.Map // machine ID -> in-flight get_metrics refresh
 }
 
 // --- mcp.HostStore ---
@@ -408,22 +409,46 @@ func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) 
 
 func (a *mcpAdapter) PrepareMetrics(ctx context.Context, machineIDs []uuid.UUID) error {
 	for _, id := range machineIDs {
-		a.state.collectorsMu.Lock()
-		_, cached := a.state.metricsCache[id]
-		a.state.collectorsMu.Unlock()
-		if cached {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, active := a.preparing.LoadOrStore(id, struct{}{}); active {
 			continue
 		}
-		_, _ = a.state.RefreshMetricsBackground(ctx, id, domain.MonitorScopeSummary)
+		a.prepareMetrics(ctx, id)
+		a.preparing.Delete(id)
 	}
 	return nil
+}
+
+// get_host remains cache-only. get_metrics can refresh an old snapshot via
+// the existing restricted dialer. Back off after failures too, so a client
+// polling frequently cannot trigger repeated dials to an offline server.
+func (a *mcpAdapter) prepareMetrics(ctx context.Context, id uuid.UUID) {
+	const interval = 30 * time.Second
+	s := a.state
+	s.collectorsMu.Lock()
+	cached, col := s.metricsCache[id], s.collectors[id]
+	skip := s.pollingActive[id] || (cached != nil && time.Since(cached.CollectedAt) < interval) ||
+		(col != nil && time.Now().Before(col.nextMCPAttempt))
+	s.collectorsMu.Unlock()
+	if !skip {
+		if _, err := s.RefreshMetricsBackground(ctx, id, domain.MonitorScopeSummary); err != nil && ctx.Err() == nil {
+			s.collectorsMu.Lock()
+			if current := s.collectors[id]; current != nil && (current == col || col == nil) {
+				current.nextMCPAttempt = time.Now().Add(interval)
+			}
+			s.collectorsMu.Unlock()
+		}
+	}
 }
 
 func (a *mcpAdapter) GetMetrics(_ context.Context, machineID uuid.UUID) (*domain.ServerStatusInfo, error) {
 	a.state.collectorsMu.Lock()
 	defer a.state.collectorsMu.Unlock()
-	info, ok := a.state.metricsCache[machineID]
-	if !ok {
+	info := a.state.metricsCache[machineID]
+	col := a.state.collectors[machineID]
+	if info == nil || col == nil || !a.state.matchesCollector(col) {
 		return nil, nil
 	}
 	cp := *info

@@ -135,7 +135,7 @@ func inspectorDesktopWidth(pageWidth float32) float32 {
 	return avail
 }
 
-func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, compact bool) {
+func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore, clock *telemetryClock, machineID uuid.UUID, compact bool) {
 	closeInspector := func() {
 		is.confirmKillPID.Set(0)
 		app.SelectMachine(nil)
@@ -261,7 +261,7 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 						case tabActivity:
 							renderActivityTab(app, machineID)
 						default:
-							renderOverviewTab(app, is, hist, machineID, k.loc)
+							renderOverviewTab(app, is, hist, clock, machineID, k.loc)
 						}
 					})
 				})
@@ -390,7 +390,7 @@ func renderProcessRowMobile(proc domain.ProcessInfo, menu func(m *ui.Menu)) {
 // processNumWidth is the width of the CPU and memory columns on phones.
 const processNumWidth = 72
 
-func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, machineID uuid.UUID, loc i18n.Locale) {
+func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historyStore, clock *telemetryClock, machineID uuid.UUID, loc i18n.Locale) {
 	if pins := app.MenuBarPins(); pins != nil {
 		theme.ButtonWith(func() string {
 			if slices.Contains(pins.IDs(), machineID) {
@@ -885,49 +885,24 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 				})
 			})
 
-			// 5. NVIDIA GPU Box (when Graphics units are present).
+			// 5. GPU Box (every GPU: use, VRAM, temperature, trend) and
+			// 6. Workloads Box (shown when the host reports workloads, or
+			// as a one-line hint on how to when it has GPUs).
 			hasGPU := ui.NewMemo(func() bool {
-				info := app.MetricsByMachine.Get()[machineID]
-				return info != nil && info.Graphics != nil && len(info.Graphics.Units) > 0
+				return gpuCount(app.MetricsByMachine.Get()[machineID]) > 0
 			})
 			ui.Show(hasGPU, func() {
 				theme.Box(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text(func() string {
-							if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil && info.Graphics.CUDAVersion != "" {
-								return "NVIDIA GPU · CUDA " + info.Graphics.CUDAVersion
-							}
-							return "NVIDIA GPU"
-						}).Style(theme.FCaption)
-					})
-					ui.For(func() []domain.GPUUnit {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil {
-							return info.Graphics.Units
-						}
-						return nil
-					}, func(g domain.GPUUnit) string {
-						if g.UUID != "" {
-							return g.UUID
-						}
-						return g.Name
-					}, func(g domain.GPUUnit) {
-						unit := g
-						gpuPct := float64(unit.Utilization.GPUUtil)
-						vramPct := 0.0
-						if unit.Memory.Total > 0 {
-							vramPct = float64(unit.Memory.Used/unit.Memory.Total) * 100
-						}
-						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-								ui.Text(unit.Name).Style(theme.FBodyStrong)
-								if unit.FanSpeed != "" {
-									ui.Text("Fan "+unit.FanSpeed).Style(theme.FHelp, theme.FTabular)
-								}
-							})
-							renderLabeledUsageBar("GPU", gpuPct/100, fmt.Sprintf("%.0f%%", gpuPct), theme.CAccent)
-							renderLabeledUsageBar("VRAM", vramPct/100, fmt.Sprintf("%.0f/%.0f MiB", unit.Memory.Used, unit.Memory.Total), theme.CSeries2)
-						})
-					})
+					renderGPUDetail(app, clock, hist, machineID, loc, true)
+				})
+			})
+			showWorkloads := ui.NewMemo(func() bool {
+				info := app.MetricsByMachine.Get()[machineID]
+				return info != nil && (len(info.Workloads) > 0 || gpuCount(info) > 0)
+			})
+			ui.Show(showWorkloads, func() {
+				theme.Box(func() {
+					renderWorkloadsDetail(app, clock, machineID, loc, true)
 				})
 			})
 		})
@@ -1031,25 +1006,6 @@ func renderIORow(label string, rate, total, ops int64, waitMs float64) {
 		ui.Text(FormatBytes(float64(total))).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), theme.FTabular, s.TextColor(s.Palette.Text), s.TextAlign(s.End), s.Width(62), s.Shrink(0))
 		ui.Text(fmt.Sprintf("%d", ops)).Style(s.FontSize(theme.FontCode), s.FontWeight(s.Semibold), theme.FTabular, s.TextColor(s.Palette.Text), s.TextAlign(s.End), s.Width(42), s.Shrink(0))
 		ui.Text(fmt.Sprintf("%.1f ms", waitMs)).Style(s.FontSize(theme.FontCode), theme.FTabular, s.TextColor(s.Palette.TextMuted), s.TextAlign(s.End), s.Width(52), s.Shrink(0))
-	})
-}
-
-func renderLabeledUsageBar(label string, frac float64, detail string, color s.Color) {
-	f := frac
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-		ui.Box().Style(s.Width(42), s.Shrink(0)).Children(func() {
-			theme.CapsLabel(label, s.Palette.TextMuted)
-		})
-		ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-			theme.UsageBar(func() float64 { return f }, color, true, 6)
-		})
-		ui.Text(detail).Style(
-			s.FontSize(theme.FontCaption),
-			s.FontWeight(s.Semibold),
-			theme.FTabular,
-			s.TextColor(s.Palette.Text),
-			s.Shrink(0),
-		)
 	})
 }
 

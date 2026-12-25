@@ -30,6 +30,7 @@
 
 - **一套 Go 代码，五端原生体验。** 基于 Go 与 [MyGo](https://mygo.run) 原生框架构建：桌面端内置 GPU 加速的 Ghostty 终端，移动端适配 iOS 与 Android 触控交互与生物识别解锁。
 - **开箱即用的完整 SSH 运维栈。** 支持密码、Ed25519/ECDSA/RSA 密钥、SSH Agent / 1Password Agent、Tailscale SSH（`none` 认证）及 `ProxyCommand`；无需安装远端探针即可采集 CPU、内存、磁盘、流量、NVIDIA GPU、进程与 Docker/Podman 容器指标，并内置双栏 SFTP 传输队列与 `-L`/`-R` 端口转发。
+- **跟踪训练与评测。** 查看 [NVIDIA GPU 监控](docs/gpu.md)，可选开启只读 [Workloads 任务监控](docs/workloads.md) 查看进度、速度和预计剩余时间。WSL 默认仅读取 GPU 缓存，实时查询需显式开启。
 - **自带云存储，端到端加密同步。** 通过 [Apache OpenDAL](https://opendal.apache.org/) 原生接入 10 种对象存储与网盘（S3/R2、WebDAV/坚果云/Nextcloud、SFTP、阿里云 OSS、腾讯云 COS、Backblaze B2、本地/iCloud Drive 目录及 OAuth2 云盘），彻底突破 iCloud KVS 1 MB 限制，并支持一键导入旧版 macOS Tamio `v2` 加密备份。
 - **让 AI Agent 安全协同，绝不交出密钥。** 内置 MCP 服务提供 23 个工具与设备本地弹窗审批（单次 / 1 小时 / 始终允许），严格执行**凭据只写不读**不变量——Agent 永远无法读出你的密码或私钥。
 

@@ -23,6 +23,10 @@ type metricHistory struct {
 	rx  []float64
 	tx  []float64
 	at  time.Time
+	// gpu holds per-GPU utilization (keyed like gpuTiles), sampled only
+	// from fresh graphics with a known value.
+	gpu   map[string][]float64
+	gpuAt time.Time
 }
 
 // historyStore keeps bounded per-machine CPU and network throughput series for
@@ -51,6 +55,7 @@ func (h *historyStore) recordAll(metrics map[uuid.UUID]*domain.ServerStatusInfo)
 			mh = &metricHistory{}
 			h.samples[id] = mh
 		}
+		mh.recordGPU(info.Graphics)
 		if !info.CollectedAt.IsZero() && info.CollectedAt.Equal(mh.at) && len(mh.cpu) > 0 {
 			continue
 		}
@@ -150,6 +155,7 @@ func Page(app *state.AppState) ui.Element {
 	refreshingAll := ui.NewSignal(false)
 	inspector := newInspectorState()
 	hist := newHistoryStore()
+	clock := newTelemetryClock(app)
 
 	// Track live telemetry snapshots into history buffers for HistoryPills & Sparkline.
 	ui.Effect(func() {
@@ -402,7 +408,7 @@ func Page(app *state.AppState) ui.Element {
 										ui.For(filtered.Get, func(m domain.Machine) uuid.UUID {
 											return m.ID
 										}, func(m domain.Machine) {
-											renderStatusCard(cards, m, refreshingAll, true)
+											renderStatusCard(cards, clock, m, refreshingAll, true)
 										})
 									})
 									return
@@ -413,7 +419,7 @@ func Page(app *state.AppState) ui.Element {
 									ui.For(filtered.Get, func(m domain.Machine) uuid.UUID {
 										return m.ID
 									}, func(m domain.Machine) {
-										renderStatusCard(cards, m, refreshingAll, false)
+										renderStatusCard(cards, clock, m, refreshingAll, false)
 									})
 								})
 							})
@@ -461,7 +467,7 @@ func Page(app *state.AppState) ui.Element {
 				if sel.id == uuid.Nil {
 					return
 				}
-				renderInspector(app, inspector, hist, sel.id, sel.compact)
+				renderInspector(app, inspector, hist, clock, sel.id, sel.compact)
 			})
 		})
 	})
@@ -470,7 +476,7 @@ func Page(app *state.AppState) ui.Element {
 // osLogoSize is the OS logo in a status card header, in points.
 const osLogoSize = 12
 
-func renderStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.Signal[bool], compact bool) {
+func renderStatusCard(cards *cardSelection, clock *telemetryClock, m domain.Machine, refreshingAll *ui.Signal[bool], compact bool) {
 	app := cards.app
 	mid := m.ID
 	baseName := MachineBaseName(m)
@@ -760,6 +766,11 @@ func renderStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.
 				})
 			})
 		})
+
+		// GPUs side by side, then the host's workloads; each shows only
+		// when the host reports it.
+		renderCardGPU(app, clock, mid)
+		renderCardWorkloads(app, clock, mid)
 
 		// Compact bottom strip: Net Rx/Tx (tnum) when live, or endpoint address when offline + optional group Tag.
 		ui.Row().Style(

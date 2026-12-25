@@ -410,7 +410,7 @@ func TestHomeInspectorAllFourTabsAndDarkRetinaPNG(t *testing.T) {
 		"SYS", "USER", "IO WAIT", "NICE", "LOAD",
 		"ens3", "198.51.100.7", "VIRTUAL INTERFACES",
 		"nvme0n1", "SPEED", "TOTAL", "IOPS", "WAIT",
-		"NVIDIA GPU · CUDA 12.6", "NVIDIA H100",
+		"NVIDIA GPU · CUDA 12.6", "H100",
 	} {
 		if !slices.Contains(ovTexts, want) {
 			t.Fatalf("Overview tab missing %q in %v", want, ovTexts)

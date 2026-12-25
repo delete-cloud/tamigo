@@ -7,6 +7,7 @@ func (s *AppState) CommitSSHImport(generation uint64, machines []domain.Machine,
 	if err := s.vault.ImportSSH(generation, machines, created); err != nil {
 		return err
 	}
+	s.pruneMetrics()
 	all, identities := s.vault.Machines(), s.RedactedIdentities()
 	s.post(func() { s.Machines.Set(all); s.Identities.Set(identities) })
 	s.scheduleAutoSyncIfEnabled()
