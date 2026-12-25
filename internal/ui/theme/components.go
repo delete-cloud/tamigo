@@ -666,6 +666,11 @@ func ToolbarPrimary(title string, icon IconName, onClick func()) ui.Element {
 
 // Segmented renders Tamio's RXSegmented control (24pt segments inside a radius-6 track).
 func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool) ui.Element {
+	// Leave room for longer labels in four-way controls on small phones.
+	narrow := func() bool {
+		w := ui.Current().Size().Get().Width
+		return fullWidth && len(opts) >= 4 && w > 0 && w < 360
+	}
 	trackAttrs := []s.Attr{
 		s.Align(s.Center),
 		s.Padding(2),
@@ -719,7 +724,10 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 			}
 			itemAttrs = append(itemAttrs, s.When(Compact, s.Height(TouchSmallHeight), s.Radius(8), s.HitSlopY(touchSlop)))
 			if fullWidth {
-				itemAttrs = append(itemAttrs, s.Grow(1), s.When(Compact, s.MinWidth(0), s.PaddingX(S1)))
+				itemAttrs = append(itemAttrs, s.Grow(1),
+					s.When(Compact, s.MinWidth(0), s.PaddingX(S1)),
+					s.When(narrow, s.PaddingX(2)),
+				)
 			}
 			ui.ButtonBase().Style(itemAttrs...).OnClick(func() {
 				sel.Set(item.Value)
@@ -730,6 +738,7 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 				ui.Text(item.Label).Style(
 					s.FontSize(FontBody),
 					s.When(Compact, s.FontSize(14)),
+					s.When(narrow, s.FontSize(FontSM)),
 					s.FontWeight(func() s.Weight {
 						if sel.Get() == item.Value {
 							return s.Medium

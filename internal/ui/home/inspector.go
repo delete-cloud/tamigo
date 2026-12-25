@@ -233,7 +233,7 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 						{Value: tabProcesses, Label: app.TLoc(loc, i18n.KeyInspectorProcesses)},
 						{Value: tabContainers, Label: app.TLoc(loc, i18n.KeyInspectorContainers)},
 						{Value: tabActivity, Label: app.TLoc(loc, i18n.KeyInspectorActivity)},
-					}, compact)
+					}, true)
 				})
 			})
 

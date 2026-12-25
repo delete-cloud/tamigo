@@ -3,14 +3,60 @@ package home_test
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/home"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
+
+func TestInspectorTabsFillTrackAcrossLocales(t *testing.T) {
+	app := newTestAppState(t)
+	m := domain.Machine{ID: uuid.New(), Name: "Test host", RemoteAddress: "192.0.2.1", RemotePort: "22"}
+	if err := app.SaveMachine(m); err != nil {
+		t.Fatal(err)
+	}
+	app.SelectMachine(&m.ID)
+	const width = 1280
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { home.Page(app) })
+	}, width, 800)
+	defer tt.Close()
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+
+	left := width - theme.InspectorWidth + theme.S4
+	right := width - theme.S3 - theme.S4
+	keys := []i18n.Key{i18n.KeyInspectorOverview, i18n.KeyInspectorProcesses, i18n.KeyInspectorContainers, i18n.KeyInspectorActivity}
+	for _, loc := range []i18n.Locale{i18n.LocaleEN, i18n.LocaleZHCN} {
+		app.Locale.Set(loc)
+		tt.Frame()
+		if err := tt.Click(app.TLoc(loc, keys[0])); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		for i, key := range keys {
+			label := app.TLoc(loc, key)
+			r, ok := tt.Find(label)
+			want := left + (float32(i)+0.5)*(right-left)/4
+			if x := r.Center().X; !ok || x < want-2 || x > want+2 {
+				t.Fatalf("%s center = %v, want %v within 2pt", label, x, want)
+			}
+		}
+		// Click inside the track, well beyond the last label's text.
+		r, _ := tt.Find(app.TLoc(loc, i18n.KeyInspectorActivity))
+		tt.ClickAt(ui.Point{X: right - 6, Y: r.Center().Y})
+		tt.Frame()
+		if !tt.HasExactText(app.TLoc(loc, i18n.KeyInspectorNoActivity)) {
+			t.Fatalf("%s: right edge did not select Activity", loc)
+		}
+	}
+	assertNoReactiveBugs(t, tt)
+}
 
 func TestHomeDesktopCardSelection(t *testing.T) {
 	app := newTestAppState(t)
