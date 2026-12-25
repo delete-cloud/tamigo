@@ -22,9 +22,22 @@ base="$HOME/.config/tamigo"
 if [ -e "$base/gpu-disabled" ]; then exit 0; fi
 cache="$base/gpu.csv"
 if [ -f "$cache" ]; then
+    header=$(head -c 64 "$cache" | head -n 1) || exit 1
+    if [ "$header" = "` + gpuHistoryHeader + `" ] || [ "$header" = "` + gpuHistoryHeader + `$(printf "\r")" ]; then
+        printf "history\n"
+        tail -c 16385 "$cache"
+        exit $?
+    fi
     modified=$(stat -L -c %Y "$cache" 2>/dev/null || stat -L -f %m "$cache" 2>/dev/null) || exit 1
     printf "cached %s\n" "$modified"
     head -c 16385 "$cache"
+    exit $?
+fi
+if [ -e "$cache" ] || [ -L "$cache" ]; then exit 1; fi
+cache="$base/gpu.json"
+if [ -f "$cache" ]; then
+    printf "snapshot\n"
+    head -c 8193 "$cache"
     exit $?
 fi
 if [ -e "$cache" ] || [ -L "$cache" ]; then exit 1; fi

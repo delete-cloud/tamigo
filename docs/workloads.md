@@ -57,17 +57,29 @@ A single `status.json` can supply all job telemetry. Write an updated snapshot b
 {"state":"running","phase":"Indexing","done":50,"total":500,"at":1798107025,"last_progress_at":1798107020,"rate":2,"lease":"held","owner":"worker-a"}
 ```
 
+### Release receipts
+
+A run directory may also contain a `release.json` file or symlink to that run's existing receipt. Keep it separate from `status.json` so the job's own result remains visible.
+
+```json
+{"released":true,"at":1798107030.25,"lock_ok":true}
+```
+
+Tamigo accepts a JSON boolean `released: true` with a positive Unix timestamp no later than the current time. If present, `lock_ok` must also be true. A newer heartbeat, progress sample, model start or lease takes precedence. A tie with a running job or a held lease also blocks release. After five minutes the receipt's lease expires to unknown. False, missing and invalid flags cannot grant a release. A power-management release, idle GPU or process count alone carries no GPU handoff information.
+
+The receipt applies only to its own run. A newer valid receipt clears a running indication and ETA, leaving the outcome unknown unless the job reports it separately. A receipt alone, even if linked as `status.json`, never reports success or a running job. Check the next owner's assignment before starting any work.
+
 ## Field and freshness rules
 
 - Optional `metadata.json` accepts a display `name` (defaults to directory ID), `kind` (`training`, `evaluation`, `task`), fixed `phase`, and target `total`. A fixed phase overrides the dynamic phase. A separate owner can publish `lease`, `owner` and `lease_at` together in this file.
 - `status.json` accepts `state`, heartbeat `at`, `phase`, `mode`, `tag` or `model`, `model_start`, `peak_mib`, `last_progress_at`, `lease`, `owner`, and all progress fields. The optional `progress.json` takes precedence for counts. It accepts `valid` or `done`, `total`, `at`, `model`, `mode` and `rate` in units per second. Use non-negative JSON integers for `valid`, `done`, `samples_total` and `total`. Write `12` exactly. A fractional representation such as `12.0` or a quoted number invalidates that record. Totals in progress records override metadata. Units are samples, games or items according to kind.
 - States include `starting`, `waiting`, `waiting-for-20m`, `running`, `active`, `paused`, `failed` and `interrupted`. Only `done`, `complete` and `completed` explicitly declare success. A missing state with fresh progress implies running. An unrecognized state is unknown. When a configured `status.json` is empty, malformed or oversized, Tamigo can still display available progress but treats the state and lease as unknown.
 - Keep the producer and Tamigo device clocks synchronized, especially after WSL resumes from sleep. Tamigo compares timestamps with its local clock. The latest heartbeat or progress timestamp determines freshness. A running or starting job with no update for more than five minutes, or a clock more than one minute ahead, is stale. For a running job with a fresh heartbeat, ten minutes without a known count advance indicates a possible stall. ETA uses remaining units divided by current rate and requires recent progress, a positive rate and a known remaining count. Neither staleness nor a stall terminates a job.
-- Only explicit `held` or `released` declarations are recognized. A lease in status is timestamped by `at` and overrides metadata. A missing, stale or undated declaration is unknown. A release concerns that job alone. Never schedule GPU work solely from this signal.
+- Only explicit `held` or `released` declarations are recognized. A lease in status is timestamped by `at` and overrides metadata, except a metadata `held` lease whose `lease_at` is later than that `at`. A release receipt cannot override such a renewed hold unless the receipt is newer. A missing, stale or undated declaration is unknown. A release concerns that job alone. Never schedule GPU work solely from this signal.
 - Peak memory combines a reported peak with observed samples in the bounded tail and subsequent snapshots while the run remains tracked. It can miss spikes between samples. The trend contains up to 12 recent rates. No history is retained across application restarts.
 
 ## Limits and removal
 
-The read-only shell probe requires `sh`, `tail`, `base64` and `tr`. It checks at most eight non-hidden job directories in C locale order. Use 1–64 ASCII letters, digits, underscores, periods or hyphens for each ID. Each JSON document is limited to 8 KiB and the metrics tail to 64 KiB. Keep each metrics line well below this size. The reader discards a truncated leading line and skips malformed records. It never sources a file, executes a job command or writes to the monitored host.
+The read-only shell probe requires `sh`, `tail`, `base64` and `tr`. It checks at most eight non-hidden job directories in C locale order. Use 1–64 ASCII letters, digits, underscores, periods or hyphens for each ID. The release receipt is limited to 4 KiB, other JSON documents to 8 KiB each and the metrics tail to 64 KiB. The combined encoded response stays below 1 MiB. Keep each metrics line well below this size. The reader discards a truncated leading line and skips malformed records. It never sources a file, executes a job command or writes to the monitored host.
 
 To stop monitoring a job, move its entry out of the directory. This leaves the source files and the running process untouched. Newly added jobs may take a minute to appear on a previously empty host, depending on the host refresh interval.

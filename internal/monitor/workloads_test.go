@@ -293,3 +293,126 @@ func TestWorkloadsRejectedStatus(t *testing.T) {
 		t.Fatal(jobs)
 	}
 }
+
+func TestWorkloadReleaseReceipts(t *testing.T) {
+	now := time.Unix(2000, 0)
+	receipt := `{"released":true,"at":1999.25,"lock_ok":true,"status":"private exit 0","gpu":[{"util_pct":0}]}`
+	held := `{"state":"running","lease":"held","owner":"a","at":1998,"done":10,"total":20,"rate":2}`
+	for _, tt := range []struct{ name, status, receipt, state, lease string }{
+		{"receipt alone", "", receipt, "unknown", "released"},
+		{"linked as status", receipt, "", "unknown", "released"},
+		{"done", `{"state":"complete","at":1999}`, receipt, "completed", "released"},
+		{"failed", `{"state":"failed","at":1999}`, receipt, "failed", "released"},
+		{"new receipt", held, receipt, "unknown", "released"},
+		{"new heartbeat", `{"state":"running","at":2000}`, receipt, "running", "unknown"},
+		{"new model", `{"state":"starting","at":1998,"model_start":2000}`, receipt, "starting", "unknown"},
+		{"same time", held, `{"at":1998,"released":true}`, "running", "held"},
+		{"older receipt", held, `{"at":1997,"released":true}`, "running", "held"},
+		{"future", held, `{"at":2001,"released":true}`, "running", "held"},
+		{"failed check", held, `{"at":1999,"released":true,"lock_ok":false}`, "running", "held"},
+		{"bad status", "{", receipt, "unknown", "unknown"},
+		{"false release", `{"state":"done","at":1999}`, `{"at":1999,"released":false}`, "completed", "unknown"},
+		{"power only", `{"state":"done","at":1999}`, `{"at":1999,"power":"released","unit":"inactive","no_eval_process":true}`, "completed", "unknown"},
+		{"wrong type", held, `{"at":1999,"released":"true"}`, "running", "held"},
+		{"undated", held, `{"released":true}`, "running", "held"},
+		{"oversized", held, strings.Repeat(" ", 4096) + receipt, "running", "held"},
+		{"stale", "", `{"at":1699,"released":true}`, "unknown", "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			progress := ""
+			if tt.name == "bad status" {
+				progress = `{"valid":3,"at":1998}`
+			}
+			wire := strings.TrimSuffix(jobWire("job", "", tt.status, progress, ""), "\n") + ":" + base64.StdEncoding.EncodeToString([]byte(tt.receipt)) + "\n"
+			jobs := parseWorkloads(wire, now)
+			if len(jobs) != 1 || jobs[0].State != tt.state || jobs[0].Lease != tt.lease {
+				t.Fatalf("got %+v", jobs)
+			}
+			w := jobs[0]
+			if (tt.name == "receipt alone" || tt.name == "linked as status") && !w.UpdatedAt.IsZero() {
+				t.Fatal("release time became a heartbeat", w)
+			}
+			if tt.name == "new receipt" && !w.UpdatedAt.Equal(time.Unix(1998, 0)) {
+				t.Fatal("receipt changed the last heartbeat", w)
+			}
+			if w.Lease == "released" && (w.Owner != "" || w.Rate != 0 || w.ETASeconds != 0 || w.AsOf(time.Unix(2299, 250000000)).Lease != "released" || w.AsOf(time.Unix(2299, 250000001)).Lease != "unknown") {
+				t.Fatal(w)
+			}
+			encoded, _ := json.Marshal(w)
+			if strings.Contains(string(encoded), "private") {
+				t.Fatal("raw receipt exposed")
+			}
+		})
+	}
+	if jobs := parseWorkloads(jobWire("power", "", `{"at":1999,"power":"released","no_eval_process":true}`, "", ""), now); len(jobs) != 0 {
+		t.Fatal("power release appeared as a job", jobs)
+	}
+	for _, wire := range []string{
+		jobWire("job", "", receipt, `{"at":2000,"valid":3}`, ""),
+		jobWire("job", "", receipt, "", `{"wall_ts":2000,"samples_total":5}`),
+	} {
+		if jobs := parseWorkloads(wire, now); len(jobs) != 1 || jobs[0].State != "running" || jobs[0].Lease != "unknown" {
+			t.Fatal(jobs)
+		}
+	}
+}
+
+func TestWorkloadLeaseHandoff(t *testing.T) {
+	old := `{"state":"running","at":1998,"lease":"held","owner":"old"}`
+	release := `{"released":true,"at":1999}`
+	for _, tt := range []struct{ name, meta, status, receipt, lease, owner string }{
+		// A hold renewed after the status heartbeat cannot be released by an earlier or same-time receipt.
+		{"renewed after receipt", `{"lease":"held","owner":"new","lease_at":2000}`, old, release, "held", "new"},
+		{"renewed with receipt", `{"lease":"held","owner":"new","lease_at":1999}`, old, release, "held", "new"},
+		{"renewed without status lease", `{"lease":"held","owner":"new","lease_at":1999}`, `{"state":"running","at":1998}`, release, "held", "new"},
+		// Otherwise status keeps precedence, including ties.
+		{"tie keeps status", `{"lease":"held","owner":"new","lease_at":1998}`, old, release, "released", ""},
+		{"older metadata", `{"lease":"held","owner":"new","lease_at":1997}`, old, "", "held", "old"},
+		{"newer metadata release", `{"lease":"released","owner":"x","lease_at":2000}`, old, "", "held", "old"},
+		{"null lock check", "", old, `{"released":true,"at":1999,"lock_ok":null}`, "held", "old"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := strings.TrimSuffix(jobWire("run", tt.meta, tt.status, "", ""), "\n") + ":" + base64.StdEncoding.EncodeToString([]byte(tt.receipt)) + "\n"
+			jobs := parseWorkloads(wire, time.Unix(2001, 0))
+			if len(jobs) != 1 || jobs[0].Lease != tt.lease || jobs[0].Owner != tt.owner || !jobs[0].UpdatedAt.Equal(time.Unix(1998, 0)) {
+				t.Fatalf("got %+v", jobs)
+			}
+			if want := map[bool]string{true: "unknown", false: "running"}[tt.lease == "released"]; jobs[0].State != want {
+				t.Fatalf("state %q, want %q", jobs[0].State, want)
+			}
+		})
+	}
+}
+
+func TestWorkloadReceiptShellBudget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+	r := workloadLocalRunner{t.TempDir()}
+	root := filepath.Join(r.home, ".config", "tamigo", "workloads")
+	for i := range 8 {
+		dir := filepath.Join(root, strings.Repeat("a", 63)+fmt.Sprint(i))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, size := range map[string]int{"metadata.json": 8193, "status.json": 8193, "progress.json": 8193, "metrics.jsonl": 65537, "release.json": 4097} {
+			data := strings.Repeat(" ", size)
+			if i == 0 && name == "status.json" {
+				data = `{"at":1998,"state":"complete"}`
+			}
+			if i == 0 && name == "release.json" {
+				data = `{"at":1999,"released":true}`
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	out, _, _, err := r.RunCommand(t.Context(), workloadScript)
+	if err != nil || len(out) > 1<<20 || len(out) < 900000 {
+		t.Fatalf("wire %d %v", len(out), err)
+	}
+	if jobs := parseWorkloads(out, time.Unix(2000, 0)); len(jobs) != 1 || jobs[0].State != "completed" || jobs[0].Lease != "released" {
+		t.Fatal(jobs)
+	}
+}

@@ -184,7 +184,7 @@ func TestGraphicsScriptWSLAndCachePriority(t *testing.T) {
 		}
 	}
 	// A private PATH ensures there is no actual driver access on any machine.
-	for _, bin := range []string{"sh", "stat", "head"} {
+	for _, bin := range []string{"sh", "stat", "head", "tail"} {
 		path, err := exec.LookPath(bin)
 		if errors.Is(err, exec.ErrNotFound) {
 			t.Skipf("%s unavailable", bin)
@@ -218,6 +218,30 @@ func TestGraphicsScriptWSLAndCachePriority(t *testing.T) {
 	write(filepath.Join(dir, "gpu.csv"), gpuCSV)
 	if out := run(graphicsSummaryScript); !strings.HasPrefix(out, "cached ") || !strings.HasSuffix(out, gpuCSV) {
 		t.Fatalf("cache priority: %q", out)
+	}
+	snapshot := `{"at":100,"gpu":{"used":20,"total":100,"util":0}}`
+	write(filepath.Join(dir, "gpu.json"), snapshot)
+	row := "v22,100,20,80,2,18\r\n"
+	write(filepath.Join(dir, "gpu.csv"), gpuHistoryHeader+"\r\n"+strings.Repeat(row, 2000))
+	for _, script := range []string{GraphicsScript, graphicsSummaryScript} {
+		out := run(script)
+		if !strings.HasPrefix(out, "history\n") || len(out) > len("history\n")+16385 || !strings.HasSuffix(out, strings.TrimSpace(row)) {
+			t.Fatal("unbounded history or incorrect priority", len(out))
+		}
+	}
+	write(filepath.Join(dir, "gpu.csv"), "bad")
+	if !strings.HasPrefix(run(GraphicsScript), "cached ") {
+		t.Fatal("malformed CSV fell through")
+	}
+	if err := os.Remove(filepath.Join(dir, "gpu.csv")); err != nil {
+		t.Fatal(err)
+	}
+	if run(GraphicsScript) != "snapshot\n"+snapshot {
+		t.Fatal("missing JSON cache")
+	}
+	write(filepath.Join(dir, "gpu.json"), strings.Repeat("x", 9000))
+	if out := run(graphicsSummaryScript); len(out) != len("snapshot\n")+8193 || !strings.HasPrefix(out, "snapshot\n") {
+		t.Fatal("oversized cache fell through")
 	}
 	write(filepath.Join(dir, "gpu-disabled"), "")
 	if run(GraphicsScript) != "" {

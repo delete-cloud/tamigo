@@ -33,13 +33,14 @@ for d in "$root"/*; do
     [ "${#id}" -le 64 ] || continue
     n=$((n+1))
     printf "%s" "$id"
-    for file in metadata.json status.json progress.json metrics.jsonl; do
+    for file in metadata.json status.json progress.json metrics.jsonl release.json; do
         printf ":"
         # Mark even empty or temporarily unreadable status files as configured.
         if [ "$file" = status.json ] && { [ -e "$d/$file" ] || [ -L "$d/$file" ]; }; then printf "."; fi
         [ -f "$d/$file" ] && [ -r "$d/$file" ] || continue
         limit=8193
         [ "$file" = metrics.jsonl ] && limit=65537
+        [ "$file" = release.json ] && limit=4097
         tail -c "$limit" "$d/$file" 2>/dev/null | base64 | tr -d "\r\n"
     done
     printf "\n"
@@ -67,11 +68,11 @@ func parseWorkloads(out string, now time.Time) []domain.Workload {
 		if len(jobs) == 8 {
 			break
 		}
-		parts := strings.SplitN(line, ":", 6)
-		if len(parts) != 5 || !workloadID.MatchString(parts[0]) {
+		parts := strings.SplitN(line, ":", 7)
+		if (len(parts) != 5 && len(parts) != 6) || !workloadID.MatchString(parts[0]) {
 			continue
 		}
-		var files [4][]byte
+		var files [5][]byte
 		for i, field := range parts[1:] {
 			if field == "" {
 				continue
@@ -88,11 +89,11 @@ func parseWorkloads(out string, now time.Time) []domain.Workload {
 			if i == 3 && len(data) == 65537 {
 				_, data, _ = bytes.Cut(data, []byte("\n"))
 			}
-			if len(data) <= 8192 || (i == 3 && len(data) <= 65536) {
+			if len(data) <= [...]int{8192, 8192, 8192, 65536, 4096}[i] {
 				files[i] = data
 			}
 		}
-		if w, ok := readJob(parts[0], files); ok {
+		if w, ok := readJob(parts[0], files, now); ok {
 			jobs = append(jobs, w.AsOf(now))
 		}
 	}
@@ -109,6 +110,8 @@ type metadata struct {
 
 type status struct {
 	State, Tag, Phase, Owner, Lease string
+	Released                        json.RawMessage
+	Power                           json.RawMessage
 	ModelStart                      float64 `json:"model_start"`
 	LastProgress                    float64 `json:"last_progress_at"`
 	Peak                            float64 `json:"peak_mib"`
@@ -149,7 +152,7 @@ func display(s string) string {
 	return string(r[:min(64, len(r))])
 }
 
-func readJob(id string, files [4][]byte) (domain.Workload, bool) {
+func readJob(id string, files [5][]byte, now time.Time) (domain.Workload, bool) {
 	var m metadata
 	if json.Unmarshal(files[0], &m) != nil {
 		m = metadata{}
@@ -157,6 +160,15 @@ func readJob(id string, files [4][]byte) (domain.Workload, bool) {
 	var s status
 	rejected := files[1] != nil && (json.Unmarshal(files[1], &s) != nil || bytes.Equal(bytes.TrimSpace(files[1]), []byte("null")))
 	if rejected {
+		s = status{}
+	}
+	// Older setups may point status.json at a receipt. Its timestamp must
+	// never masquerade as a running job's heartbeat.
+	receipt := files[4]
+	if (s.Released != nil || string(s.Power) == `"released"`) && s.State == "" && s.Lease == "" {
+		if receipt == nil {
+			receipt = files[1]
+		}
 		s = status{}
 	}
 	w := domain.Workload{
@@ -171,7 +183,10 @@ func readJob(id string, files [4][]byte) (domain.Workload, bool) {
 	if w.LeaseAt.IsZero() {
 		w.Lease = "unknown"
 	}
-	if s.Lease != "" {
+	// Status normally wins, but not over a hold that metadata renewed after the
+	// status heartbeat: that is newer occupation evidence, possibly by a new owner.
+	renewed := m.Lease == "held" && w.LeaseAt.After(timestamp(s.At))
+	if s.Lease != "" && !renewed {
 		w.Owner, w.Lease, w.LeaseAt = display(s.Owner), s.Lease, timestamp(s.At)
 		if w.LeaseAt.IsZero() {
 			w.Lease = "unknown"
@@ -193,9 +208,6 @@ func readJob(id string, files [4][]byte) (domain.Workload, bool) {
 	if w.LastProgressAt.After(w.UpdatedAt) {
 		w.UpdatedAt = w.LastProgressAt
 	}
-	if w.UpdatedAt.IsZero() && s.State == "" {
-		return domain.Workload{}, false
-	}
 	switch s.State {
 	case "done", "complete", "completed":
 		w.State = "completed"
@@ -206,16 +218,52 @@ func readJob(id string, files [4][]byte) (domain.Workload, bool) {
 	case "waiting", "waiting-for-20m":
 		w.State = "waiting"
 	case "":
-		w.State = "running"
+		w.State = "unknown"
+		if !w.UpdatedAt.IsZero() {
+			w.State = "running"
+		}
 	default:
 		w.State = "unknown"
 	}
+	visible := !w.UpdatedAt.IsZero() || s.State != ""
 	if rejected {
 		// A rejected status may override both progress and a metadata lease.
 		w.State, w.Lease, w.Owner = "unknown", "unknown", ""
+	} else if receipt != nil && applyRelease(&w, receipt, now) {
+		visible = true
 	}
 	estimate(&w)
-	return w, true
+	return w, visible
+}
+
+// A receipt only describes this run's lease. Never infer success from a
+// release, or GPU ownership from power, process or utilization diagnostics.
+func applyRelease(w *domain.Workload, raw []byte, now time.Time) bool {
+	var r struct {
+		At       float64
+		Released *bool
+		LockOK   json.RawMessage `json:"lock_ok"`
+	}
+	if len(raw) > 4096 || json.Unmarshal(raw, &r) != nil || r.Released == nil || !*r.Released {
+		return false
+	}
+	if r.LockOK != nil && string(r.LockOK) != "true" {
+		return false
+	}
+	at := timestamp(r.At)
+	if at.IsZero() || at.After(now) || at.Before(w.StartedAt) || at.Before(w.UpdatedAt) || at.Before(w.LeaseAt) {
+		return false
+	}
+	active := w.State == "running" || w.State == "starting"
+	if (w.Lease == "held" && at.Equal(w.LeaseAt)) || (active && (w.UpdatedAt.IsZero() || at.Equal(w.UpdatedAt))) {
+		return false
+	}
+	// UpdatedAt drives the heartbeat label. A receipt has its own clock.
+	w.Lease, w.LeaseAt, w.Owner = "released", at, ""
+	if active {
+		w.State = "unknown"
+	}
+	return true
 }
 
 func readProgress(w *domain.Workload, s status, raw []byte) {

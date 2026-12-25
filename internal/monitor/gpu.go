@@ -63,6 +63,12 @@ func collectGraphics(ctx context.Context, runner CommandRunner, scope domain.Mon
 		return nil, fmt.Errorf("GPU probe exited with status %d", code)
 	}
 	now := time.Now().UTC()
+	if data, ok := strings.CutPrefix(out, "history\n"); ok {
+		return parseGPUHistory(data, now)
+	}
+	if data, ok := strings.CutPrefix(out, "snapshot\n"); ok {
+		return parseGPUSnapshot(data, now)
+	}
 	if strings.HasPrefix(out, "cached ") {
 		stamp, data, ok := strings.Cut(out[len("cached "):], "\n")
 		sec, err := strconv.ParseInt(strings.TrimSpace(stamp), 10, 64)
@@ -98,6 +104,9 @@ func parseGraphicsCSV(data string, at time.Time) (*domain.GraphicsInfo, error) {
 	}
 	g := &domain.GraphicsInfo{CollectedAt: at}
 	for _, row := range rows {
+		if row[0] == "stage" && row[1] == "ts" {
+			return nil, errors.New("unexpected GPU history header")
+		}
 		if name := strings.TrimSpace(row[1]); name == "" || len(name) > 160 || len(row[0]) > 128 || strings.ContainsAny(name+row[0], "\r\n\x00") {
 			return nil, errors.New("invalid GPU identity")
 		}
