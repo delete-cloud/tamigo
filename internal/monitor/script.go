@@ -13,9 +13,32 @@ const (
 	SectionMarkerPrefix = "<<<TAMIO-SECTION:"
 	SectionMarkerSuffix = ">>>"
 
-	// GraphicsScript queries NVIDIA GPU telemetry as XML on a separate channel
-	// so a slow or absent nvidia-smi never blocks core system metrics.
-	GraphicsScript = `nvidia-smi -q -x | tr -d '\t\n' || echo "no nvidia gpu available"`
+	// Prefer the host's existing cache. Never fall through to a live query if
+	// that cache is malformed, stale or unreadable (especially on WSL).
+	graphicsPrelude = `sh -c '
+export LC_ALL=C
+case "$HOME" in /*) ;; *) exit 0;; esac
+base="$HOME/.config/tamigo"
+if [ -e "$base/gpu-disabled" ]; then exit 0; fi
+cache="$base/gpu.csv"
+if [ -f "$cache" ]; then
+    modified=$(stat -L -c %Y "$cache" 2>/dev/null || stat -L -f %m "$cache" 2>/dev/null) || exit 1
+    printf "cached %s\n" "$modified"
+    head -c 16385 "$cache"
+    exit $?
+fi
+if [ -e "$cache" ] || [ -L "$cache" ]; then exit 1; fi
+if [ ! -f "$base/gpu-live" ]; then
+    if [ -n "$WSL_INTEROP$WSL_DISTRO_NAME" ] || [ -e /dev/dxg ] || [ -d /usr/lib/wsl ]; then exit 0; fi
+    kernel=
+    if [ -r /proc/sys/kernel/osrelease ]; then read -r kernel < /proc/sys/kernel/osrelease; fi
+    case "$kernel" in *[Mm]icrosoft*|*[Ww][Ss][Ll]*) exit 0;; esac
+fi
+command -v nvidia-smi >/dev/null 2>&1 || exit 0
+command -v timeout >/dev/null 2>&1 || exit 0
+exec timeout -k 1 1 nvidia-smi `
+	GraphicsScript        = graphicsPrelude + "-q -x'"
+	graphicsSummaryScript = graphicsPrelude + "--query-gpu=uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits'"
 )
 
 type scriptSection struct {

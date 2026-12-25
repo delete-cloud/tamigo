@@ -222,6 +222,10 @@ func ParseExitMarker(raw string) (string, *int) {
 // FormatAgentMetrics converts domain.ServerStatusInfo to Tamigo's MCP metrics JSON shape
 // (compatible with AgentBridge.metrics in legacy macOS Tamio).
 func FormatAgentMetrics(status *domain.ServerStatusInfo) map[string]any {
+	return formatAgentMetrics(status, time.Now(), nil)
+}
+
+func formatAgentMetrics(status *domain.ServerStatusInfo, now time.Time, secrets []string) map[string]any {
 	if status == nil {
 		return nil
 	}
@@ -265,7 +269,7 @@ func FormatAgentMetrics(status *domain.ServerStatusInfo) map[string]any {
 		updated = status.CollectedAt.UTC().Format(time.RFC3339)
 	}
 
-	return map[string]any{
+	metrics := map[string]any{
 		"os":                        status.System.ReleaseName,
 		"hostname":                  status.System.Hostname,
 		"uptimeSeconds":             round1(status.System.UptimeSec),
@@ -284,6 +288,8 @@ func FormatAgentMetrics(status *domain.ServerStatusInfo) map[string]any {
 		"trafficSinceBootDownBytes": round1(float64(rxTotal)),
 		"updated":                   updated,
 	}
+	addComputeMetrics(metrics, status, now, secrets)
+	return metrics
 }
 
 func isVirtualInterface(dev string) bool {

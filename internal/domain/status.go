@@ -25,6 +25,7 @@ type ServerStatusInfo struct {
 	CPUCount    int               `json:"cpuCount"`
 	Addresses   map[string]string `json:"addresses,omitempty"`
 	Graphics    *GraphicsInfo     `json:"graphics,omitempty"`
+	Workloads   []Workload        `json:"workloads,omitempty"`
 	Processes   []ProcessInfo     `json:"processes,omitempty"`
 	Containers  []ContainerInfo   `json:"containers,omitempty"`
 }
@@ -86,11 +87,11 @@ type NetworkInfo struct {
 
 // NetworkInterface represents one network device's traffic metrics.
 type NetworkInterface struct {
-	Device       string `json:"device"`
-	RxBytesPerSec int64 `json:"rxBytesPerSec"`
-	TxBytesPerSec int64 `json:"txBytesPerSec"`
-	RxBytesTotal  int64 `json:"rxBytesTotal"`
-	TxBytesTotal  int64 `json:"txBytesTotal"`
+	Device        string `json:"device"`
+	RxBytesPerSec int64  `json:"rxBytesPerSec"`
+	TxBytesPerSec int64  `json:"txBytesPerSec"`
+	RxBytesTotal  int64  `json:"rxBytesTotal"`
+	TxBytesTotal  int64  `json:"txBytesTotal"`
 }
 
 // DiskIOInfo holds per-block-device I/O throughput and latency (Linux).
@@ -118,15 +119,15 @@ func (d DiskIOInfo) TotalWriteBytesPerSec() int64 {
 
 // DiskIODevice represents one block device's I/O metrics.
 type DiskIODevice struct {
-	Name            string  `json:"name"`
-	ReadBytesPerSec int64   `json:"readBytesPerSec"`
-	WriteBytesPerSec int64  `json:"writeBytesPerSec"`
-	ReadOpsPerSec   int64   `json:"readOpsPerSec"`
-	WriteOpsPerSec  int64   `json:"writeOpsPerSec"`
-	ReadBytesTotal  int64   `json:"readBytesTotal"`
-	WriteBytesTotal int64   `json:"writeBytesTotal"`
-	ReadWaitMs      float64 `json:"readWaitMs"`
-	WriteWaitMs     float64 `json:"writeWaitMs"`
+	Name             string  `json:"name"`
+	ReadBytesPerSec  int64   `json:"readBytesPerSec"`
+	WriteBytesPerSec int64   `json:"writeBytesPerSec"`
+	ReadOpsPerSec    int64   `json:"readOpsPerSec"`
+	WriteOpsPerSec   int64   `json:"writeOpsPerSec"`
+	ReadBytesTotal   int64   `json:"readBytesTotal"`
+	WriteBytesTotal  int64   `json:"writeBytesTotal"`
+	ReadWaitMs       float64 `json:"readWaitMs"`
+	WriteWaitMs      float64 `json:"writeWaitMs"`
 }
 
 // TCPInfo holds kernel TCP counters from /proc/net/snmp (Linux).
@@ -158,20 +159,30 @@ type SystemInfo struct {
 	Load15       float32 `json:"load15"`
 }
 
-// GraphicsInfo holds NVIDIA GPU metrics parsed from `nvidia-smi -q -x`.
+// GraphicsInfo holds NVIDIA telemetry with a timestamp independent of the host sample.
 type GraphicsInfo struct {
+	CollectedAt time.Time `json:"collectedAt"`
+	Stale       bool      `json:"stale,omitempty"`
 	CUDAVersion string    `json:"cudaVersion"`
 	Units       []GPUUnit `json:"units,omitempty"`
 }
 
+// IsStale includes age so old, retained snapshots never imply a live measurement.
+func (g *GraphicsInfo) IsStale(now time.Time) bool {
+	return g == nil || g.Stale || g.CollectedAt.IsZero() || now.Sub(g.CollectedAt) > 45*time.Second
+}
+
 // GPUUnit holds metrics for a single GPU device.
 type GPUUnit struct {
-	UUID         string         `json:"uuid"`
-	Name         string         `json:"name"`
-	Memory       GPUMemory      `json:"memory"`
-	VBIOSVersion string         `json:"vbiosVersion"`
-	FanSpeed     string         `json:"fanSpeed"`
-	Utilization  GPUUtilization `json:"utilization"`
+	TemperatureC     *float32       `json:"temperatureC,omitempty"`
+	UtilizationKnown bool           `json:"utilizationKnown"`
+	MemoryKnown      bool           `json:"memoryKnown"`
+	UUID             string         `json:"uuid"`
+	Name             string         `json:"name"`
+	Memory           GPUMemory      `json:"memory"`
+	VBIOSVersion     string         `json:"vbiosVersion"`
+	FanSpeed         string         `json:"fanSpeed"`
+	Utilization      GPUUtilization `json:"utilization"`
 }
 
 // GPUMemory holds GPU VRAM usage in MiB.

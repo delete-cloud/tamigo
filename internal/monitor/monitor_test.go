@@ -337,8 +337,8 @@ func TestCollectorSummaryFullAndDeltaSampling(t *testing.T) {
 	round := 0
 	runner := &fakeRunner{
 		fn: func(cmd string) (string, string, int, error) {
-			if strings.Contains(cmd, "nvidia-smi") {
-				return "no nvidia gpu available", "", 0, nil
+			if !strings.Contains(cmd, "<<<TAMIO-SECTION:platform>>>") {
+				return "", "", 0, nil
 			}
 			round++
 			if round == 1 {
@@ -412,8 +412,8 @@ func TestCollectorSummaryFullAndDeltaSampling(t *testing.T) {
 	col.Reset()
 	darwinRunner := &fakeRunner{
 		fn: func(cmd string) (string, string, int, error) {
-			if strings.Contains(cmd, "nvidia-smi") {
-				return "no nvidia gpu available", "", 0, nil
+			if !strings.Contains(cmd, "<<<TAMIO-SECTION:platform>>>") {
+				return "", "", 0, nil
 			}
 			return strings.Join([]string{
 				"<<<TAMIO-SECTION:platform>>>", "Darwin",

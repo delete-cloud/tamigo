@@ -125,7 +125,7 @@ type AppState struct {
 	pendingSFTPReqs []SFTPRequest
 
 	collectorsMu  sync.Mutex
-	collectors    map[uuid.UUID]*monitor.Collector
+	collectors    map[uuid.UUID]*metricsCollector
 	metricsCache  map[uuid.UUID]*domain.ServerStatusInfo
 	pollingActive map[uuid.UUID]bool
 
@@ -239,7 +239,7 @@ func NewAppState(opts Options) (*AppState, error) {
 		deviceName:    deviceName,
 		approvalTO:    approvalTO,
 		syncEngines:   make(map[uuid.UUID]*syncengine.Engine),
-		collectors:    make(map[uuid.UUID]*monitor.Collector),
+		collectors:    make(map[uuid.UUID]*metricsCollector),
 		metricsCache:  make(map[uuid.UUID]*domain.ServerStatusInfo),
 		pollingActive: make(map[uuid.UUID]bool),
 		pendingWait:   make(map[uuid.UUID]chan domain.MCPApprovalDecision),
@@ -492,6 +492,7 @@ func (s *AppState) DismissToast() {
 }
 
 func (s *AppState) reloadAllSignals() {
+	s.pruneMetrics()
 	machines := s.vault.Machines()
 	identities := s.RedactedIdentities()
 	snippets := s.vault.Snippets()
@@ -593,6 +594,7 @@ func (s *AppState) SaveMachine(m domain.Machine) error {
 	if err := s.vault.UpsertMachine(m); err != nil {
 		return err
 	}
+	s.pruneMetrics()
 	machines := s.vault.Machines()
 	s.post(func() { s.Machines.Set(machines) })
 	s.scheduleAutoSyncIfEnabled()
@@ -804,10 +806,12 @@ func (s *AppState) ImportMachines(machines []domain.Machine) (int, error) {
 			m.ID = uuid.New()
 		}
 		if err := s.vault.UpsertMachine(m); err != nil {
+			s.pruneMetrics()
 			return imported, err
 		}
 		imported++
 	}
+	s.pruneMetrics()
 	all := s.vault.Machines()
 	s.post(func() { s.Machines.Set(all) })
 	if imported > 0 {
@@ -948,64 +952,112 @@ func (s *AppState) OpenSFTPClient(ctx context.Context, machineID uuid.UUID) (*sf
 	return client, err
 }
 
+// A saved server can be retargeted without changing its UUID. Keep both
+// the SSH destination and effective user bound to the per-host sample cache.
+// An identity can supply the username even when Machine itself is unchanged.
+type metricsCollector struct {
+	*monitor.Collector
+	machine        domain.Machine
+	login          string
+	nextMCPAttempt time.Time // collectorsMu
+}
+
+func (s *AppState) metricsLogin(m domain.Machine) string {
+	if id, ok, _ := m.AssociatedIdentityID(); ok && !m.SignsInWithoutCredentials() {
+		identity, err := s.vault.Identity(id)
+		if err != nil {
+			return ""
+		}
+		return m.LoginUsername(&identity)
+	}
+	return m.LoginUsername(nil)
+}
+
+func (s *AppState) matchesCollector(col *metricsCollector) bool {
+	return col.login != "" && s.MatchesMachine(col.machine) && s.metricsLogin(col.machine) == col.login
+}
+
+// Invalidate both the displayed sample and the collector's throttled probes
+// on edits, identity changes, imports and sync. No SSH work is scheduled.
+func (s *AppState) pruneMetrics() {
+	s.collectorsMu.Lock()
+	changed := false
+	for id, col := range s.collectors {
+		if !s.matchesCollector(col) {
+			delete(s.collectors, id)
+			delete(s.metricsCache, id)
+			changed = true
+		}
+	}
+	s.collectorsMu.Unlock()
+	if changed {
+		s.post(s.publishMetricsSnapshotLocked)
+	}
+}
+
 // RefreshMetrics collects live telemetry for machineID at scope and updates MetricsByMachine.
 func (s *AppState) RefreshMetrics(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
-	return s.refreshMetricsWithDial(ctx, machineID, scope, s.DialMachine)
+	return s.refreshMetrics(ctx, machineID, scope, false)
 }
 
-// RefreshMetricsBackground collects live telemetry for machineID at scope using the
-// restricted background dialer (trustOnFirstUse=false and refusing ProxyCommand), so
-// background polling, automatic mount refreshes, and MCP metrics preparation never
-// silently trust unknown host keys or execute untrusted ProxyCommands.
+// RefreshMetricsBackground collects live telemetry using the restricted
+// background dialer (no TOFU or ProxyCommand).
 func (s *AppState) RefreshMetricsBackground(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope) (*domain.ServerStatusInfo, error) {
-	return s.refreshMetricsWithDial(ctx, machineID, scope, s.DialMachineBackground)
+	return s.refreshMetrics(ctx, machineID, scope, true)
 }
 
-func (s *AppState) refreshMetricsWithDial(
-	ctx context.Context,
-	machineID uuid.UUID,
-	scope domain.MonitorScope,
-	dial func(context.Context, uuid.UUID) (*tssh.Client, error),
-) (*domain.ServerStatusInfo, error) {
+func (s *AppState) refreshMetrics(ctx context.Context, machineID uuid.UUID, scope domain.MonitorScope, background bool) (*domain.ServerStatusInfo, error) {
 	s.setMachinePolling(machineID, true)
 	defer s.setMachinePolling(machineID, false)
 
-	client, err := dial(ctx, machineID)
+	s.collectorsMu.Lock()
+	m, err := s.vault.Machine(machineID)
+	if err != nil {
+		s.collectorsMu.Unlock()
+		return nil, err
+	}
+	col := s.collectors[machineID]
+	replaced := col != nil && !s.matchesCollector(col)
+	if col == nil || replaced {
+		if replaced {
+			delete(s.metricsCache, machineID)
+		}
+		col = &metricsCollector{Collector: monitor.NewCollector(machineID.String()), machine: m, login: s.metricsLogin(m)}
+		s.collectors[machineID] = col
+	}
+	s.collectorsMu.Unlock()
+
+	if replaced {
+		s.post(s.publishMetricsSnapshotLocked)
+	}
+	client, err := s.DialTerminalSnapshot(ctx, col.machine, background)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = client.Close() }()
 
-	s.collectorsMu.Lock()
-	col, ok := s.collectors[machineID]
-	if !ok {
-		col = monitor.NewCollector(machineID.String())
-		s.collectors[machineID] = col
-	}
-	s.collectorsMu.Unlock()
-
 	info, err := col.Collect(ctx, client, scope)
 	if err != nil {
 		return nil, err
 	}
-	infoPtr := &info
+	return s.commitMetrics(col, &info)
+}
 
-	// Guard against committing stale telemetry if the server was deleted while
-	// this collection was in flight. Holding collectorsMu across the vault
-	// existence check and cache write eliminates the TOCTOU window with
-	// DeleteMachine (which deletes from vault before locking collectorsMu).
+func (s *AppState) commitMetrics(col *metricsCollector, info *domain.ServerStatusInfo) (*domain.ServerStatusInfo, error) {
+	machineID := col.machine.ID
 	s.collectorsMu.Lock()
-	if _, stillExists := s.MachineByID(machineID); !stillExists {
-		delete(s.collectors, machineID)
-		delete(s.metricsCache, machineID)
+	// Reject in-flight work from an old configuration, including delete and
+	// recreate of the same UUID. Never delete a newer collector's reading.
+	if s.collectors[machineID] != col || !s.matchesCollector(col) {
 		s.collectorsMu.Unlock()
 		return nil, store.ErrNotFound
 	}
-	s.metricsCache[machineID] = infoPtr
+	col.nextMCPAttempt = time.Time{}
+	s.metricsCache[machineID] = info
 	s.collectorsMu.Unlock()
 
-	s.post(func() { s.publishMetricsSnapshotLocked() })
-	return infoPtr, nil
+	s.post(s.publishMetricsSnapshotLocked)
+	return info, nil
 }
 
 // publishMetricsSnapshotLocked reads the latest canonical metricsCache under
@@ -1116,6 +1168,7 @@ func (s *AppState) SaveIdentity(id domain.Identity) error {
 	if err := s.vault.UpsertIdentity(id); err != nil {
 		return err
 	}
+	s.pruneMetrics()
 	redacted := s.RedactedIdentities()
 	s.post(func() { s.Identities.Set(redacted) })
 	s.scheduleAutoSyncIfEnabled()
@@ -1127,6 +1180,7 @@ func (s *AppState) DeleteIdentity(id uuid.UUID) error {
 	if err := s.vault.DeleteIdentity(id); err != nil {
 		return err
 	}
+	s.pruneMetrics()
 	redacted := s.RedactedIdentities()
 	s.post(func() { s.Identities.Set(redacted) })
 	s.scheduleAutoSyncIfEnabled()

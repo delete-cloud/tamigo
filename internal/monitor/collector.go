@@ -2,14 +2,17 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
+	"golang.org/x/crypto/ssh"
 )
 
 // CommandRunner executes a command over SSH (satisfied directly by *ssh.Client).
@@ -32,7 +35,9 @@ type Collector struct {
 	machineID string
 
 	collectMu   sync.Mutex
-	mu          sync.Mutex
+	gpu         probeCache[*domain.GraphicsInfo]
+	nextFullGPU time.Time
+	jobs        probeCache[[]domain.Workload]
 	hostname    string
 	releaseName string
 	prev        *priorSample
@@ -45,8 +50,11 @@ func NewCollector(machineID string) *Collector {
 
 // Reset clears cached static host info and previous delta samples (call on reconnect).
 func (c *Collector) Reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
+	c.gpu = probeCache[*domain.GraphicsInfo]{}
+	c.nextFullGPU = time.Time{}
+	c.jobs = probeCache[[]domain.Workload]{}
 	c.hostname = ""
 	c.releaseName = ""
 	c.prev = nil
@@ -68,48 +76,35 @@ func (c *Collector) Collect(ctx context.Context, runner CommandRunner, scope dom
 	c.collectMu.Lock()
 	defer c.collectMu.Unlock()
 
-	c.mu.Lock()
 	includeStatic := c.hostname == "" || c.releaseName == ""
 	prev := c.prev
-	c.mu.Unlock()
 
 	sampled := prev != nil && (prev.scope == domain.MonitorScopeFull || scope == domain.MonitorScopeSummary)
 	script := MonitorScript(includeStatic, scope, sampled)
 
-	var (
-		mainOut    string
-		mainErr    error
-		readAt     time.Time
-		graphics   *domain.GraphicsInfo
-		wg         sync.WaitGroup
-	)
+	probes, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	finishGPU := c.startGraphics(probes, runner, scope)
+	previousJobs := c.jobs.value
+	finishJobs := c.jobs.start(probes, func() ([]domain.Workload, error) {
+		jobs, err := collectWorkloads(probes, runner)
+		if err == nil {
+			updateWorkloadRates(jobs, previousJobs, time.Now().UTC())
+		}
+		return jobs, err
+	}, func(jobs []domain.Workload) bool { return len(jobs) == 0 }, 5*time.Second, time.Minute)
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		var stdout string
-		stdout, _, _, mainErr = runner.RunCommand(ctx, script)
-		mainOut = stdout
+	mainOut, _, _, mainErr := runner.RunCommand(ctx, script)
+	readAt := time.Now().UTC()
+	finishGPU()
+	finishJobs()
+	// A server with a small MaxSessions can reject the main channel if a
+	// probe wins the race. Retry only if the command never started.
+	var refused *ssh.OpenChannelError
+	if errors.As(mainErr, &refused) && ctx.Err() == nil {
+		mainOut, _, _, mainErr = runner.RunCommand(ctx, script)
 		readAt = time.Now().UTC()
-	}()
-
-	if scope == domain.MonitorScopeFull {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			// Optional GPU probe: absence of nvidia-smi leaves Graphics nil without
-			// aborting core telemetry.
-			out, _, _, err := runner.RunCommand(ctx, GraphicsScript)
-			if err != nil {
-				return
-			}
-			if g, parseErr := ParseNvidiaSMIXML(out); parseErr == nil {
-				graphics = g
-			}
-		}()
 	}
-
-	wg.Wait()
 
 	if mainErr != nil {
 		return domain.ServerStatusInfo{}, fmt.Errorf("monitor: execute compound script: %w", mainErr)
@@ -132,7 +127,6 @@ func (c *Collector) Collect(ctx context.Context, runner CommandRunner, scope dom
 		interval = math.Max(0.5, readAt.Sub(prev.at).Seconds())
 	}
 
-	c.mu.Lock()
 	c.prev = &priorSample{
 		scope: scope,
 		cpu:   sections["cpu-b"],
@@ -154,7 +148,6 @@ func (c *Collector) Collect(ctx context.Context, runner CommandRunner, scope dom
 	}
 	hostname := c.hostname
 	releaseName := c.releaseName
-	c.mu.Unlock()
 
 	var (
 		processor domain.ProcessorInfo
@@ -223,8 +216,77 @@ func (c *Collector) Collect(ctx context.Context, runner CommandRunner, scope dom
 		},
 		CPUCount:  cpuCount,
 		Addresses: addresses,
-		Graphics:  graphics,
+		Graphics:  graphicsSnapshot(c.gpu.value, c.gpu.failed, time.Now()),
+		Workloads: c.workloadSnapshot(),
 	}, nil
+}
+
+// probeCache is owned by Collect under collectMu. Workers only send one
+// result and never retain the collector or write to its cache after a timeout.
+type probeCache[T any] struct {
+	value  T
+	next   time.Time
+	failed bool
+}
+
+func (p *probeCache[T]) start(ctx context.Context, run func() (T, error), empty func(T) bool, interval, absent time.Duration) func() {
+	if time.Now().Before(p.next) || ctx.Err() != nil {
+		return func() {}
+	}
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := run()
+		if err == nil {
+			err = ctx.Err()
+		}
+		done <- result{v, err}
+	}()
+	return func() {
+		var r result
+		select {
+		case r = <-done:
+		case <-ctx.Done():
+			// A slow core command or a sibling probe may have used up the
+			// shared time budget after this probe already finished.
+			select {
+			case r = <-done:
+			default:
+				r.err = ctx.Err()
+			}
+		}
+		p.failed = r.err != nil
+		if p.failed {
+			p.next = time.Now().Add(30 * time.Second)
+			return
+		}
+		p.value = r.value
+		if empty(p.value) {
+			interval = absent
+		}
+		p.next = time.Now().Add(interval)
+	}
+}
+
+func (c *Collector) workloadSnapshot() []domain.Workload {
+	now := time.Now().UTC()
+	out := slices.Clone(c.jobs.value)
+	for i, job := range out {
+		out[i].Trend = slices.Clone(job.Trend)
+		if c.jobs.failed {
+			switch job.State {
+			case "completed", "failed", "interrupted":
+			default:
+				out[i].State = "stale"
+			}
+			out[i].Lease = "unknown"
+		}
+		out[i] = out[i].AsOf(now)
+	}
+	return out
 }
 
 // FetchProcesses runs ProcessesScript over SSH and parses the resulting process list.

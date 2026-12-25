@@ -72,6 +72,7 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 	refreshOnMount := needsMonitorRefresh(app, machineID)
 	refreshing := ui.NewSignal(refreshOnMount)
 	hist := newHistoryStore()
+	clock := newTelemetryClock(app)
 
 	ui.Effect(func() {
 		hist.recordAll(app.MetricsByMachine.Get())
@@ -302,12 +303,27 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 				// 6. Network Card (TCP + per-interface throughput bars).
 				renderMonitorNetworkCard(app, machineID)
 
-				// 7. Graphics Card (shown only when NVIDIA GPU units are present).
+				// 7. GPU Card and 8. Workloads Card (shown only when the host
+				// reports GPUs or workloads; with GPUs and no workloads the
+				// Workloads card is a one-line hint on how to report one).
+				ui.Show(func() bool {
+					return gpuCount(app.MetricsByMachine.Get()[machineID]) > 0
+				}, func() {
+					theme.Card(func() {
+						ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+							renderGPUDetail(app, clock, hist, machineID, loc, false)
+						})
+					})
+				})
 				ui.Show(func() bool {
 					info := app.MetricsByMachine.Get()[machineID]
-					return info != nil && info.Graphics != nil && len(info.Graphics.Units) > 0
+					return info != nil && (len(info.Workloads) > 0 || gpuCount(info) > 0)
 				}, func() {
-					renderMonitorGraphicsCard(app, machineID)
+					theme.Card(func() {
+						ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+							renderWorkloadsDetail(app, clock, machineID, loc, false)
+						})
+					})
 				})
 			})
 		}, func() {
@@ -726,49 +742,6 @@ func renderMonitorNetworkCard(app *state.AppState, machineID uuid.UUID) {
 			})
 		}, func() {
 			theme.HelpText("No network interface data.", false)
-		})
-	})
-}
-
-func renderMonitorGraphicsCard(app *state.AppState, machineID uuid.UUID) {
-	theme.Card(func() {
-		theme.CardHead("Graphics", func() {
-			ui.Text(func() string {
-				if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil && info.Graphics.CUDAVersion != "" {
-					return "CUDA " + info.Graphics.CUDAVersion
-				}
-				return ""
-			}).Style(theme.FHelp)
-		})
-		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S4)).Children(func() {
-			ui.For(func() []domain.GPUUnit {
-				if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Graphics != nil {
-					return info.Graphics.Units
-				}
-				return nil
-			}, func(g domain.GPUUnit) string {
-				if g.UUID != "" {
-					return g.UUID
-				}
-				return g.Name
-			}, func(g domain.GPUUnit) {
-				unit := g
-				gpuPct := float64(unit.Utilization.GPUUtil)
-				vramPct := 0.0
-				if unit.Memory.Total > 0 {
-					vramPct = float64(unit.Memory.Used/unit.Memory.Total) * 100
-				}
-				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text(unit.Name).Style(theme.FBodyStrong)
-						if unit.FanSpeed != "" {
-							ui.Text("Fan "+unit.FanSpeed).Style(theme.FHelp, theme.FTabular)
-						}
-					})
-					renderLabeledUsageBar("GPU", gpuPct/100, fmt.Sprintf("%.0f%%", gpuPct), theme.CAccent)
-					renderLabeledUsageBar("VRAM", vramPct/100, fmt.Sprintf("%.0f/%.0f MiB", unit.Memory.Used, unit.Memory.Total), theme.CSeries2)
-				})
-			})
 		})
 	})
 }
