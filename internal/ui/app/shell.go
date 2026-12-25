@@ -79,6 +79,17 @@ type sidebarItemSpec struct {
 	badge func(*state.AppState) int
 }
 
+// The Identities page excludes credentials owned by individual servers.
+func sharedIdentityCount(app *state.AppState) int {
+	n := 0
+	for _, id := range app.Identities.Get() {
+		if !id.IsPrivate {
+			n++
+		}
+	}
+	return n
+}
+
 var manageNavItems = []sidebarItemSpec{
 	{
 		route: state.RouteServers,
@@ -90,7 +101,7 @@ var manageNavItems = []sidebarItemSpec{
 		route: state.RouteIdentities,
 		icon:  theme.IconKeyRound,
 		label: func(a *state.AppState) string { return a.T(i18n.KeyNavIdentities) },
-		badge: func(a *state.AppState) int { return len(a.Identities.Get()) },
+		badge: sharedIdentityCount,
 	},
 	{
 		route: state.RouteSnippets,

@@ -190,6 +190,45 @@ func TestShellDesktopRouteSwitchingSessionsAndToast(t *testing.T) {
 	}
 }
 
+func TestIdentityBadgesCountOnlySharedIdentities(t *testing.T) {
+	for _, mode := range []string{"mobile", "desktop"} {
+		t.Run(mode, func(t *testing.T) {
+			st := newTestAppState(t)
+			tt, click := mobileShell(t, st, stubPages())
+			if mode == "mobile" {
+				click("More")
+			} else {
+				tt.Resize(1280, 820)
+				tt.Frame()
+			}
+			empty := tt.Texts()
+			i := slices.Index(empty, "Identities")
+			if i < 0 {
+				t.Fatalf("missing Identities entry: %v", empty)
+			}
+			private := domain.RedactedIdentity{ID: uuid.New(), IsPrivate: true}
+			shared := domain.RedactedIdentity{ID: uuid.New()}
+			check := func(want string, ids ...domain.RedactedIdentity) {
+				t.Helper()
+				st.Identities.Set(ids)
+				tt.Frame()
+				expected := empty
+				if want != "" {
+					expected = slices.Insert(slices.Clone(empty), i+1, want)
+				}
+				if got := tt.Texts(); !slices.Equal(got, expected) {
+					t.Errorf("expected identity badge %q, got %v", want, got)
+				}
+			}
+			check("", private)
+			check("1", private, shared)
+			check("2", shared, private, domain.RedactedIdentity{ID: uuid.New()})
+			check("1", shared)
+			check("", private)
+		})
+	}
+}
+
 func TestMobileKeyboardToastPlacement(t *testing.T) {
 	st := newTestAppState(t)
 	st.Navigate(state.RouteServers)

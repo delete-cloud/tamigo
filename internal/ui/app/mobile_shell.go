@@ -321,7 +321,7 @@ func renderMobileMoreHub(app *state.AppState, open func(state.Route)) {
 						theme.MobileNavRow(theme.MobileRow{
 							Icon:    theme.IconKeyRound,
 							Title:   func() string { return app.T(i18n.KeyNavIdentities) },
-							Detail:  func() string { return count(len(app.Identities.Get())) },
+							Detail:  func() string { return count(sharedIdentityCount(app)) },
 							OnClick: func() { open(state.RouteIdentities) },
 						})
 					},
