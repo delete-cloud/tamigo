@@ -177,6 +177,7 @@ func Page(app *state.AppState) ui.Element {
 		applyRequestedTab := func(req string) {
 			switch req {
 			case tabBackup, tabAppearance, tabSSH, tabMCP, tabAbout:
+				searchQuery.Set("")
 				selectCategory(req)
 				openedDirectly.Set(true)
 				app.SettingsTabRequest.Set("")

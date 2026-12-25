@@ -2,6 +2,8 @@ package state
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"time"
 
@@ -22,16 +24,17 @@ const (
 // navigating away from Settings -> About preserves progress, enforces single-
 // flight installation, and keeps all locale translation on the UI thread.
 type UpdateState struct {
-	Checking       bool
-	Installing     bool
-	Checked        bool
-	RestartPending bool
-	Stage          updater.ProgressStage
-	Downloaded     int64
-	Total          int64
-	Error          string
-	ErrorAction    UpdateAction
-	Info           *updater.ReleaseInfo
+	Checking          bool
+	Installing        bool
+	CheckedAt         time.Time
+	RestartPending    bool
+	Stage             updater.ProgressStage
+	Downloaded        int64
+	Total             int64
+	Error             string
+	ErrorAction       UpdateAction
+	CheckNetworkError bool
+	Info              *updater.ReleaseInfo
 }
 
 // CheckForUpdates queries GitHub Releases asynchronously (no-op if an
@@ -78,6 +81,7 @@ func (s *AppState) CheckForUpdatesWith(
 				cur.Checking = true
 				cur.Error = ""
 				cur.ErrorAction = UpdateActionNone
+				cur.CheckNetworkError = false
 				s.UpdateState.Set(cur)
 			})
 		}
@@ -101,6 +105,7 @@ func (s *AppState) CheckForUpdatesWith(
 			cur.Checking = true
 			cur.Error = ""
 			cur.ErrorAction = UpdateActionNone
+			cur.CheckNetworkError = false
 			s.UpdateState.Set(cur)
 		})
 	}
@@ -128,14 +133,17 @@ func (s *AppState) CheckForUpdatesWith(
 				if visible {
 					cur.Error = err.Error()
 					cur.ErrorAction = UpdateActionCheck
+					var networkErr net.Error
+					cur.CheckNetworkError = errors.As(err, &networkErr)
 					s.UpdateState.Set(cur)
 				}
 				return
 			}
 			resCopy := res
-			cur.Checked = true
+			cur.CheckedAt = time.Now()
 			cur.Error = ""
 			cur.ErrorAction = UpdateActionNone
+			cur.CheckNetworkError = false
 			cur.Info = &resCopy
 			s.UpdateState.Set(cur)
 			if res.UpdateAvailable {
@@ -181,6 +189,7 @@ func (s *AppState) StartUpdateInstallWith(
 		cur.RestartPending = false
 		cur.Error = ""
 		cur.ErrorAction = UpdateActionNone
+		cur.CheckNetworkError = false
 		cur.Stage = updater.StageChecksums
 		cur.Downloaded = 0
 		cur.Total = infoCopy.AssetSize

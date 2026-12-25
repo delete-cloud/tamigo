@@ -548,9 +548,7 @@ func (s *AppState) SetAvailableUpdate(info *updater.ReleaseInfo) {
 		s.AvailableUpdate.Set(cp)
 		cur := s.UpdateState.Peek()
 		cur.Info = cp
-		if cp != nil {
-			cur.Checked = true
-		}
+		cur.CheckedAt = time.Time{}
 		s.UpdateState.Set(cur)
 	})
 }

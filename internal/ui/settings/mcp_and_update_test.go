@@ -3,14 +3,21 @@ package settings
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/delete-cloud/tamigo/internal/i18n"
+	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/skills"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestMCPSetupHelpersAndSkillInstall(t *testing.T) {
@@ -122,4 +129,158 @@ func TestCompareSemverAndCheckLatestRelease(t *testing.T) {
 	if _, err := CheckLatestRelease(context.Background(), srvErr.Client(), srvErr.URL, "0.1.8"); err == nil {
 		t.Fatal("expected error on HTTP 500")
 	}
+}
+
+func TestUpdateMenuLeavesSettingsSearch(t *testing.T) {
+	app := newTestApp(t, nil)
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Children(func() { Page(app) })
+	}, 1060, 640)
+	defer tt.Close()
+	tt.Frame()
+	if err := tt.Focus("Search settings"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("ssh")
+	tt.Frame()
+	if !tt.HasText("Search Results") {
+		t.Fatal("expected active search")
+	}
+	app.OpenSettingsTab(tabAbout)
+	tt.Frame()
+	if tt.HasText("Search Results") || !tt.HasText("Check for Updates") {
+		t.Fatal("menu request did not reveal the update controls")
+	}
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestUpdateActionsFitSettings(t *testing.T) {
+	for _, width := range []float32{320, 390, 820, 1060} {
+		app := newTestApp(t, nil)
+		app.OpenSettingsTab(tabAbout)
+		tt := ui.NewTester(func() {
+			ui.Themed(theme.Light()).Children(func() { Page(app) })
+		}, width, 720)
+		tt.Frame()
+		app.SetAvailableUpdate(&UpdateCheckResult{
+			UpdateAvailable: true, LatestVersion: "0.2.0",
+			ReleaseURL: "https://github.com/delete-cloud/tamigo/releases/tag/v0.2.0",
+		})
+		us := app.UpdateState.Peek()
+		us.CheckedAt = time.Date(2026, 12, 25, 15, 4, 5, 0, time.Local)
+		app.UpdateState.Set(us)
+		tt.Frame()
+		for _, label := range []string{"Update available: v0.2.0", "Checked at 2026-12-25 15:04", "Download and install this update manually", "Open Release", "Check for Updates"} {
+			r, ok := tt.Find(label)
+			if !ok || r.X < 0 || r.X+r.W > width || r.Y < 0 || r.Y+r.H > 720 {
+				t.Errorf("%vpt: %q outside viewport: %v", width, label, r)
+			}
+		}
+		assertNoReactiveBugs(t, tt)
+		tt.Close()
+	}
+}
+
+func TestCheckButtonShowsFreshResult(t *testing.T) {
+	app := newTestApp(t, nil)
+	app.OpenSettingsTab(tabAbout)
+	tt := ui.NewTester(func() {
+		ui.Themed(theme.Light()).Children(func() { Page(app) })
+	}, 1060, 640)
+	defer tt.Close()
+	tt.Frame()
+	// Click during the background check so the real button promotes it
+	// without making a network request.
+	queue := make(chan func(), 8)
+	app.SetPostFn(func(fn func()) { queue <- fn })
+	defer app.SetPostFn(nil)
+	dispatch := func() {
+		t.Helper()
+		select {
+		case fn := <-queue:
+			fn()
+			tt.Frame()
+		case <-time.After(2 * time.Second):
+			t.Fatal("no update callback")
+		}
+	}
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	app.CheckForUpdatesWith(true, nil, func(ctx context.Context, _ *http.Client, _, current string) (UpdateCheckResult, error) {
+		select {
+		case <-release:
+			return UpdateCheckResult{LatestVersion: current}, nil
+		case <-ctx.Done():
+			return UpdateCheckResult{}, ctx.Err()
+		}
+	})
+	if err := tt.Click("Check for Updates"); err != nil {
+		t.Fatal(err)
+	}
+	dispatch()
+	if !tt.HasText("Checking…") || tt.HasText("Contacting GitHub…") || hasTextContaining(tt.Texts(), "Checked at ") {
+		t.Fatal(tt.Texts())
+	}
+	unblock()
+	dispatch()
+	checked := app.UpdateState.Peek().CheckedAt
+	if checked.IsZero() || !tt.HasText("Checked at "+checked.Format("2006-01-02 15:04")) || !hasTextContaining(tt.Texts(), "Up to date (v") {
+		t.Fatal(tt.Texts())
+	}
+	app.Locale.Set(i18n.LocaleZHCN)
+	tt.Frame()
+	if !tt.HasText("检查时间 "+checked.Format("2006-01-02 15:04")) || !hasTextContaining(tt.Texts(), "已是最新版本") {
+		t.Fatal(tt.Texts())
+	}
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestFailedRecheckKeepsVersionAndDetails(t *testing.T) {
+	app := newTestApp(t, nil)
+	app.OpenSettingsTab(tabAbout)
+	app.Locale.Set(i18n.LocaleZHCN)
+	tt := ui.NewTester(func() { ui.Themed(theme.Dark()).Children(func() { Page(app) }) }, 320, 640)
+	defer tt.Close()
+	tt.Frame()
+	app.SetAvailableUpdate(&UpdateCheckResult{UpdateAvailable: true, LatestVersion: "0.2.0", ReleaseURL: "https://github.com/delete-cloud/tamigo/releases/tag/v0.2.0", ReleaseNotes: "Fixes"})
+	tt.Frame()
+	// Run a failed manual check after a successful one, keeping all UI work on this thread.
+	queue := make(chan func(), 4)
+	app.SetPostFn(func(fn func()) { queue <- fn })
+	defer app.SetPostFn(nil)
+	failure := &net.DNSError{Err: "no such host", Name: "api.github.com"}
+	app.CheckForUpdatesWith(false, nil, func(context.Context, *http.Client, string, string) (UpdateCheckResult, error) {
+		return UpdateCheckResult{}, failure
+	})
+	for range 2 {
+		select {
+		case fn := <-queue:
+			fn()
+			tt.Frame()
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing callback")
+		}
+	}
+	for _, label := range []string{"发现新版本：v0.2.0", "无法连接 GitHub", "查看详情", "打开下载页", "Fixes"} {
+		if !tt.HasText(label) {
+			t.Errorf("missing %q in %v", label, tt.Texts())
+		}
+	}
+	if tt.HasText(failure.Error()) {
+		t.Fatal("raw error initially exposed")
+	}
+	if err := tt.Click("查看详情"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText(failure.Error()) {
+		t.Fatal("missing diagnostic")
+	}
+	app.UpdateState.Set(state.UpdateState{Info: &UpdateCheckResult{}, Error: "HTTP 403", ErrorAction: state.UpdateActionCheck})
+	tt.Frame()
+	if hasTextContaining(tt.Texts(), "已是最新版本") || tt.HasText("HTTP 403") || tt.HasText("打开下载页") {
+		t.Fatal(tt.Texts())
+	}
+	assertNoReactiveBugs(t, tt)
 }
