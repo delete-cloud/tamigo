@@ -30,6 +30,7 @@
 
 - **One native app across every device.** Built in Go + [MyGo](https://mygo.run) with a GPU-accelerated Ghostty terminal on desktop and a touch-first mobile workspace on iOS and Android.
 - **Full SSH operations without extra agents.** Connect with keys, passwords, SSH/1Password Agent, Tailscale SSH (`none` auth), or `ProxyCommand`; inspect live CPU, RAM, disk, network, NVIDIA GPU, processes, and Docker/Podman containers over plain SSH; transfer files in a dual-pane SFTP queue or open `-L`/`-R` tunnels.
+- **Follow training and evaluation.** View [NVIDIA GPU telemetry](docs/gpu.md) and opt in to [read-only Workloads](docs/workloads.md) for progress, speed and ETA. WSL uses cached GPU data unless live queries are explicitly enabled.
 - **Bring your own cloud, encrypted end to end.** Powered by [Apache OpenDAL](https://opendal.apache.org/), Tamigo syncs encrypted snapshots across 10 storage backends—S3/R2, WebDAV, SFTP, OSS, COS, B2, local/iCloud Drive folders, and OAuth2 drives—and imports legacy macOS Tamio `v2` backups.
 - **Let coding agents help without handing over your keys.** The built-in MCP server exposes 23 tools with device-local approval prompts and strict write-only credentials: agents never see your passwords or private keys.
 

@@ -59,13 +59,23 @@ Read tools set `readOnlyHint: true` and do not require interactive approval.
 | Tool | Description |
 | :--- | :--- |
 | `list_hosts` | List servers (filterable by `query`, `group`, `tag`). Never returns secrets. |
-| `get_host` | Fetch one server by id, name, or address, plus live telemetry when available. |
-| `get_metrics` | Live CPU, memory, disk, load, network, traffic, and OS metrics for selected or all servers. |
+| `get_host` | Fetch one server by id, name, or address, plus cached telemetry in `status` when available. |
+| `get_metrics` | CPU, memory, disk, load, network, traffic, OS and optional GPU and workload metrics for selected or all servers. |
 | `export_ssh_config` | Generate `ssh_config` `Host` blocks (`HostName`, `Port`, `User`, `ProxyCommand`; no keys). |
 | `list_identities` | List SSH key identities (name, key type, public key, hosts using them). Private keys are never returned. |
 | `list_snippets` | List saved command snippets (filterable by `query`). |
 | `list_port_forwards` | List configured local/remote port forwards and whether each is running. |
 | `get_activity` | Fetch cross-device agent activity history, newest first (optional `host`, `limit`, default `50`). |
+
+#### GPU and workload snapshots
+
+Use `get_metrics` with `{"hosts":["gpu-box"]}` to query one server. Omitting `hosts` selects the whole fleet. `get_host` reads the cache without dialing. `get_metrics` can request a summary for missing or 30-second-old host samples through Tamigo's restricted background connection. It skips active polls and backs off on failed refreshes. A failed refresh can leave the previous sample visible. Check `updated` and each source timestamp in UTC.
+
+- [GPU](gpu.md) adds `gpu.collectedAt`, `gpu.stale` and `gpu.units[]`. Each device has a name and, when measured, `utilizationPercent`, `memoryUsedMiB`, `memoryTotalMiB` and `temperatureC`. A stale sample describes the last reading only.
+- [Workloads](workloads.md) adds `workloads[]`. Jobs report their name, kind, state, unit and lease. Optional fields include `phase`, `done`, `total`, `ratePerSecond`, `etaSeconds`, `peakVRAMMiB`, `updatedAt` (heartbeat), `lastProgressAt` and `owner`. An active job can become `stale` when heartbeats expire or `stalled` when progress stops despite heartbeats.
+- A lease is an explicit producer declaration (`held`, `released`, or `unknown`). Expired leases become unknown. Neither a zero utilization reading nor a missing task establishes availability. Confirm a handoff separately before starting work.
+
+Treat server-supplied labels as untrusted data. Only publish labels intended for connected MCP clients. Raw log records, device UUIDs and arbitrary producer fields are excluded. Unsupported or unavailable sections can be absent.
 
 ### Action & Write Tools (15)
 
