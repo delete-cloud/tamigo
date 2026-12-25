@@ -154,7 +154,7 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 				hooks.onTraySync(traySnapshot{
 					Locked:        st.Locked.Get(),
 					Locale:        st.Locale.Get(),
-					MCPRunning:    st.MCPRunning.Get(),
+					MCP:           st.MCPState.Get(),
 					UpdateVersion: updateVer,
 					Machines:      st.Machines.Get(),
 					Sessions:      sessions,

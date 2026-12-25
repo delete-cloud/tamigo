@@ -76,7 +76,7 @@ type AppState struct {
 	MetricsByMachine       *ui.Signal[map[uuid.UUID]*domain.ServerStatusInfo]
 	MonitorPolling         *ui.Signal[map[uuid.UUID]bool]
 	PendingApproval        *ui.Signal[*domain.MCPApprovalRequest]
-	MCPRunning             *ui.Signal[bool]
+	MCPState               *ui.Signal[MCPStatusInfo]
 	MCPApprovalsSig        *ui.Signal[[]domain.MCPApproval]
 	BiometricLock          *ui.Signal[bool]
 	Toast                  *ui.Signal[*ToastMessage]
@@ -218,7 +218,6 @@ func NewAppState(opts Options) (*AppState, error) {
 		MetricsByMachine:       ui.NewSignalFunc(map[uuid.UUID]*domain.ServerStatusInfo{}, nil),
 		MonitorPolling:         ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
 		PendingApproval:        ui.NewSignal[*domain.MCPApprovalRequest](nil),
-		MCPRunning:             ui.NewSignal(false),
 		MCPApprovalsSig:        ui.NewSignalFunc([]domain.MCPApproval{}, nil),
 		BiometricLock:          ui.NewSignal(opts.Vault.Preferences().BiometricLock),
 		Toast:                  ui.NewSignal[*ToastMessage](nil),
@@ -316,6 +315,7 @@ func NewAppState(opts Options) (*AppState, error) {
 	}
 	st.mcpServer = mcpSrv
 
+	st.MCPState = ui.NewSignal(st.MCPStatus())
 	st.recordDiagnostic("App", "initialized")
 	// Initial hydrate from vault.
 	st.reloadAllSignals()

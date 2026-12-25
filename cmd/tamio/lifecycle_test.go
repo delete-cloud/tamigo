@@ -123,6 +123,15 @@ func TestTrayIconPNG(t *testing.T) {
 	}
 }
 
+func TestTrayMCPStartFailure(t *testing.T) {
+	for loc, want := range map[i18n.Locale]string{i18n.LocaleEN: "MCP Server: Failed to start", i18n.LocaleZHCN: "MCP 服务：启动失败"} {
+		items := buildTrayMenuItems(traySnapshot{Locale: loc, MCP: state.MCPStatusInfo{Error: "private endpoint details"}}, trayCallbacks{})
+		if items[3].Label != want {
+			t.Fatalf("got %q, want %q", items[3].Label, want)
+		}
+	}
+}
+
 func TestBuildTrayMenuItems(t *testing.T) {
 	var showed, openedLocal, openedSettings, checkedUpdates int
 	var selectedTab string
@@ -132,7 +141,7 @@ func TestBuildTrayMenuItems(t *testing.T) {
 	itemsEN := buildTrayMenuItems(
 		traySnapshot{
 			Locale:        i18n.LocaleEN,
-			MCPRunning:    true,
+			MCP:           state.MCPStatusInfo{Running: true},
 			UpdateVersion: "0.2.0",
 			Machines: []domain.Machine{
 				{ID: srvID, Name: "prod-sg", RemoteAddress: "10.0.0.1", RemotePort: "22"},
@@ -189,8 +198,7 @@ func TestBuildTrayMenuItems(t *testing.T) {
 	}
 
 	itemsZH := buildTrayMenuItems(traySnapshot{
-		Locale:     i18n.LocaleZHCN,
-		MCPRunning: false,
+		Locale: i18n.LocaleZHCN,
 	}, trayCallbacks{})
 	if len(itemsZH) != 8 {
 		t.Fatalf("len(itemsZH) without sessions/servers = %d, want 8", len(itemsZH))
@@ -343,7 +351,7 @@ func TestBackgroundApprovalWakeAndTrayRefreshHooks(t *testing.T) {
 		t.Fatalf("wakeCalls after approval cleared = %d, want 1", wakeCalls)
 	}
 
-	// Changing locale or MCPRunning should notify onTraySync.
+	// Changing locale or MCPState should notify onTraySync.
 	prevCount := len(trayUpdates)
 	if err := st.SetLocale(i18n.LocaleZHCN); err != nil {
 		t.Fatalf("SetLocale: %v", err)

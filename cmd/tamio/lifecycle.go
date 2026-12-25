@@ -31,7 +31,7 @@ type traySessionEntry struct {
 type traySnapshot struct {
 	Locked        bool
 	Locale        i18n.Locale
-	MCPRunning    bool
+	MCP           state.MCPStatusInfo
 	UpdateVersion string
 	Machines      []domain.Machine
 	Sessions      []traySessionEntry
@@ -211,7 +211,9 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 		checkUpdateLabel = fmt.Sprintf("Update Available (v%s)…", strings.TrimPrefix(v, "v"))
 	}
 	mcpStatus := "MCP Server: Stopped"
-	if snap.MCPRunning {
+	if snap.MCP.Error != "" {
+		mcpStatus = "MCP Server: Failed to start"
+	} else if snap.MCP.Running {
 		mcpStatus = "MCP Server: Running"
 	}
 	if snap.Locale == i18n.LocaleZHCN {
@@ -225,7 +227,9 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 			checkUpdateLabel = fmt.Sprintf("发现新版本 (v%s)…", strings.TrimPrefix(v, "v"))
 		}
 		mcpStatus = "MCP 服务：已停止"
-		if snap.MCPRunning {
+		if snap.MCP.Error != "" {
+			mcpStatus = "MCP 服务：启动失败"
+		} else if snap.MCP.Running {
 			mcpStatus = "MCP 服务：运行中"
 		}
 	}
@@ -452,10 +456,10 @@ func setupDesktopTray(st *state.AppState, cb trayCallbacks) *mygo.Tray {
 		return nil
 	}
 	snap := traySnapshot{
-		Locked:     st.Locked.Peek(),
-		Locale:     st.Locale.Peek(),
-		MCPRunning: st.MCPRunning.Peek(),
-		Machines:   st.Machines.Peek(),
+		Locked:   st.Locked.Peek(),
+		Locale:   st.Locale.Peek(),
+		MCP:      st.MCPState.Peek(),
+		Machines: st.Machines.Peek(),
 	}
 	menu := mygo.NewMenu(buildTrayMenuItems(snap, cb))
 	tray, err := mygo.NewTray(mygo.TrayOptions{

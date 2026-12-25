@@ -54,28 +54,28 @@ func (s *AppState) StartMCPServer() error {
 	s.mcpMu.Lock()
 	if s.mcpTransport != nil && s.mcpTransport.IsRunning() {
 		s.mcpMu.Unlock()
-		s.post(func() { s.MCPRunning.Set(true) })
+		s.publishMCPStatus("")
 		return nil
 	}
 	endpoint, err := mcp.DefaultEndpointPath()
 	if err != nil {
 		s.mcpLastErr = err.Error()
 		s.mcpMu.Unlock()
-		s.post(func() { s.MCPRunning.Set(false); s.recordDiagnostic("MCP", "start failed") })
+		s.publishMCPStatus("start failed")
 		return err
 	}
 	tr, err := mcp.StartTransport(s.mcpServer, endpoint)
 	if err != nil {
 		s.mcpLastErr = err.Error()
 		s.mcpMu.Unlock()
-		s.post(func() { s.MCPRunning.Set(false); s.recordDiagnostic("MCP", "start failed") })
+		s.publishMCPStatus("start failed")
 		return err
 	}
 	s.mcpTransport = tr
 	s.mcpEndpoint = tr.Endpoint()
 	s.mcpLastErr = ""
 	s.mcpMu.Unlock()
-	s.post(func() { s.MCPRunning.Set(true); s.recordDiagnostic("MCP", "started") })
+	s.publishMCPStatus("started")
 	return nil
 }
 
@@ -84,12 +84,24 @@ func (s *AppState) StopMCPServer() error {
 	s.mcpMu.Lock()
 	tr := s.mcpTransport
 	s.mcpTransport = nil
+	s.mcpLastErr = ""
 	s.mcpMu.Unlock()
-	s.post(func() { s.MCPRunning.Set(false) })
+	s.publishMCPStatus("")
 	if tr == nil {
 		return nil
 	}
 	return tr.Close()
+}
+
+// Read the current transport on the UI dispatcher, so delayed callbacks
+// cannot restore a stale failure after a successful retry.
+func (s *AppState) publishMCPStatus(event string) {
+	s.post(func() {
+		s.MCPState.Set(s.MCPStatus())
+		if event != "" {
+			s.recordDiagnostic("MCP", event)
+		}
+	})
 }
 
 // MCPStatus reports whether the local MCP server is supported and running.

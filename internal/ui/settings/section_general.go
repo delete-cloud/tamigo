@@ -583,13 +583,9 @@ func renderKnownHostRow(app *state.AppState, host domain.KnownHost, loc i18n.Loc
 
 func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n.Locale) {
 	// Group 1: Local MCP Server (tamigo-mcp)
-	mcpKey := ui.NewMemo(func() string {
-		return fmt.Sprintf("%t:%d", app.MCPRunning.Get(), refreshTick.Get())
-	})
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 		theme.SectionTitle(tLoc(app, loc, i18n.KeyMCPTitle), func() {
-			ui.DynamicOn(mcpKey.Get, func(_ string) {
-				st := app.MCPStatus()
+			ui.DynamicOn(app.MCPState.Get, func(st state.MCPStatusInfo) {
 				if !st.Supported {
 					theme.Tag(trLoc(loc, "Desktop Only", "仅桌面端支持"), theme.IconSmartphone, theme.TagNeutral)
 					return
@@ -598,13 +594,16 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 					theme.Tag(trLoc(loc, "Running", "运行中"), theme.IconCircleCheck, theme.TagSuccess)
 					return
 				}
+				if st.Error != "" {
+					theme.Tag(trLoc(loc, "Failed to start", "启动失败"), theme.IconTriangleAlert, theme.TagDanger)
+					return
+				}
 				theme.Tag(trLoc(loc, "Stopped", "已停止"), theme.IconCircleDot, theme.TagNeutral)
 			})
 		})
 
 		theme.Card(func() {
-			ui.DynamicOn(mcpKey.Get, func(_ string) {
-				st := app.MCPStatus()
+			ui.DynamicOn(app.MCPState.Get, func(st state.MCPStatusInfo) {
 				if !st.Supported {
 					theme.FormRow(
 						trLoc(loc, "Local MCP Server", "本地 MCP 服务"),

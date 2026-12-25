@@ -76,6 +76,13 @@ const (
 	KeyCommonPageUnavailable     Key = "common.page_unavailable"
 	KeyCommonPageUnavailableDesc Key = "common.page_unavailable_desc"
 
+	KeyShellSyncOff               Key = "shell.sync_off"
+	KeyShellSyncIdle              Key = "shell.sync_idle"
+	KeyShellSyncSynced            Key = "shell.sync_synced"
+	KeyShellSyncLocked            Key = "shell.sync_locked"
+	KeyShellSyncUnreadable        Key = "shell.sync_unreadable"
+	KeyShellUpdateAvailable       Key = "shell.update_available"
+	KeyShellMCPTagFailed          Key = "shell.mcp_tag_failed"
 	KeyShellMCPTagOn              Key = "shell.mcp_tag_on"
 	KeyShellMCPTagOff             Key = "shell.mcp_tag_off"
 	KeyShellMCPTagApproval        Key = "shell.mcp_tag_approval"

@@ -1,11 +1,16 @@
 package app_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/app"
+	"github.com/delete-cloud/tamigo/internal/ui/settings"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
+	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/internal/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -96,4 +101,103 @@ func TestShellSidebarCollapseAndSessionDirectClose(t *testing.T) {
 	if untracked := tt.Untracked(); len(untracked) > 0 {
 		t.Fatalf("untracked signal reads: %v", untracked)
 	}
+}
+
+func TestSidebarSyncAndMCPAreIndependent(t *testing.T) {
+	st := newTestAppState(t)
+	st.MCPState.Set(state.MCPStatusInfo{Supported: true, Running: true})
+	tt := ui.NewTester(func() { app.Shell(st, stubPages()) }, 1100, 740)
+	defer tt.Close()
+	check := func(sync, mcp string) {
+		t.Helper()
+		tt.Frame()
+		left, l := tt.Find(sync)
+		right, r := tt.Find(mcp)
+		if !l || !r || left.X+left.W >= right.X || right.X+right.W > theme.SidebarWidth+theme.SidebarInset {
+			t.Fatalf("want separate sidebar labels %q %q, got %v %v, texts %v", sync, mcp, left, right, tt.Texts())
+		}
+	}
+	check("Sync off", "MCP Running")
+	for _, target := range []struct{ label, tab string }{
+		{"MCP Running", "mcp"}, {"Sync off", "backup"},
+	} {
+		if err := tt.Click(target.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if st.ActiveRoute.Peek() != state.RouteSettings || st.SettingsTabRequest.Peek() != target.tab {
+			t.Fatalf("click %q opened %q, want %q", target.label, st.SettingsTabRequest.Peek(), target.tab)
+		}
+	}
+	st.MCPState.Set(state.MCPStatusInfo{Supported: true})
+	check("Sync off", "MCP Stopped")
+	st.SyncStatus.Set(state.SyncStatusInfo{Status: domain.BackupStatusSynced})
+	check("Synced", "MCP Stopped")
+	st.Locale.Set(i18n.LocaleZHCN)
+	check("已同步", "MCP 已停止")
+	st.MCPState.Set(state.MCPStatusInfo{Supported: true, Running: true})
+	st.SyncStatus.Set(state.SyncStatusInfo{Status: domain.BackupStatusOff})
+	check("同步已关闭", "MCP 运行中")
+	st.PendingApproval.Set(&domain.MCPApprovalRequest{ID: uuid.New()})
+	check("同步已关闭", "MCP 待审批")
+	st.PendingApproval.Set(nil)
+	check("同步已关闭", "MCP 运行中")
+	if reads := tt.Untracked(); len(reads) > 0 {
+		t.Fatal(reads)
+	}
+}
+
+func TestSidebarMCPStartFailure(t *testing.T) {
+	// A regular file cannot be the endpoint directory. Never bind the user's socket.
+	dir := t.TempDir()
+	file := filepath.Join(dir, "blocked")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"TAMIGO_MCP_SOCKET", "TAMIGO_MCP_ENDPOINT"} {
+		t.Setenv(key, filepath.Join(file, "agent"))
+	}
+	st := newTestAppState(t)
+	pages := stubPages()
+	pages.Settings = settings.Page
+	tt := ui.NewTester(func() { app.Shell(st, pages) }, 1100, 760)
+	defer tt.Close()
+	tt.Frame()
+	if err := tt.Click("MCP Stopped"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := st.StartMCPServer(); err == nil {
+		t.Fatal("expected start failure")
+	}
+	tt.Frame()
+	if !tt.HasText("MCP Failed") || !tt.HasText("Failed to start") {
+		t.Fatal(tt.Texts())
+	}
+	if err := st.StopMCPServer(); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("MCP Stopped") || !tt.HasText("Stopped") || tt.HasText("Failed to start") {
+		t.Fatal(tt.Texts())
+	}
+}
+
+func TestUpdateBadgeAccessibleNameFollowsLocale(t *testing.T) {
+	st := newTestAppState(t)
+	st.SetAvailableUpdate(&updater.ReleaseInfo{LatestVersion: "0.2.0", UpdateAvailable: true})
+	tt := ui.NewTester(func() { app.Shell(st, stubPages()) }, 1100, 760)
+	defer tt.Close()
+	tt.Frame()
+	st.Locale.Set(i18n.LocaleZHCN)
+	tt.Frame()
+	for _, n := range tt.Access().Nodes {
+		if n.Label == "Update Available" {
+			t.Fatal("stale English badge name")
+		}
+		if n.Label == "发现新版本" {
+			return
+		}
+	}
+	t.Fatal("missing localized badge name")
 }

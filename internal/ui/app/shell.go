@@ -485,7 +485,7 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 					})
 				})
 
-				// Bottom-pinned footer: compact sync/MCP status pill + Settings row.
+				// Bottom-pinned footer: independent sync and MCP controls + Settings row.
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Shrink(0),
@@ -499,7 +499,8 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 						u := app.AvailableUpdate.Get()
 						return u != nil && u.UpdateAvailable && u.LatestVersion != ""
 					}, func() {
-						ui.ButtonBase().Label("Update Available").Style(
+						updateLabel := func() string { return app.T(i18n.KeyShellUpdateAvailable) }
+						ui.ButtonBase().Label(updateLabel).Style(
 							s.Width(s.Fill),
 							s.Height(26),
 							s.PaddingX(theme.S2),
@@ -516,12 +517,7 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 						}).Children(func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
 								theme.Icon(theme.IconDownload, 12, theme.CAccent)
-								ui.Text(func() string {
-									if app.Locale.Get() == i18n.LocaleZHCN {
-										return "发现新版本"
-									}
-									return "Update Available"
-								}).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), s.TextColor(theme.CAccent), s.SingleLine(true))
+								ui.Text(updateLabel).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), s.TextColor(theme.CAccent), s.SingleLine(true))
 							})
 							ui.Text(func() string {
 								if u := app.AvailableUpdate.Get(); u != nil && u.LatestVersion != "" {
@@ -810,40 +806,77 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 }
 
 func renderSidebarStatusFooter(app *state.AppState) {
-	ui.ButtonBase().Style(
-		s.Width(s.Fill),
-		s.Height(28),
-		s.PaddingX(theme.S2),
-		s.Radius(8),
-		s.Direction(s.Horizontal),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(theme.S2),
-		s.Background(s.Transparent),
-		s.BorderWidth(0),
-		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(theme.CFill6)),
-	).OnClick(func() {
-		app.Navigate(state.RouteSettings)
-	}).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0), s.Grow(1)).Children(func() {
-			theme.DynamicStatusDot(func() theme.Tone {
-				return syncStatusTone(app.SyncStatus.Get().Status)
-			}, 7)
-			ui.Text(func() string {
-				return syncStatusLabel(app, app.SyncStatus.Get().Status)
-			}).Style(theme.FHelp, s.SingleLine(true))
+	// Backup sync and the local MCP server can be enabled independently.
+	button := s.Of(
+		s.Height(28), s.Radius(8),
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(5),
+		s.Background(s.Transparent), s.BorderWidth(0),
+		s.Cursor(s.CursorPointer), s.Hover(s.Background(theme.CFill6)),
+	)
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(4)).Children(func() {
+		ui.ButtonBase().Style(button, s.MinWidth(0), s.PaddingLeft(4)).Tooltip(func() string {
+			return app.T(i18n.KeyBackupTitle) + " · " + syncStatusLabel(app, app.SyncStatus.Get().Status)
+		}).OnClick(func() {
+			app.OpenSettingsTab("backup")
+		}).Children(func() {
+			ui.DynamicOn(func() domain.BackupSyncStatus { return app.SyncStatus.Get().Status }, func(status domain.BackupSyncStatus) {
+				theme.Icon(theme.IconCloud, 13, theme.ToneColor(syncStatusTone(status)))
+				ui.Text(func() string {
+					return sidebarSyncLabel(app, status)
+				}).Style(theme.FHelp, s.SingleLine(true), s.MinWidth(0))
+			})
 		})
-		theme.Tag(func() string {
-			if app.PendingApproval.Get() != nil {
-				return app.T(i18n.KeyShellMCPTagApproval)
-			}
-			if app.MCPRunning.Get() {
-				return app.T(i18n.KeyShellMCPTagOn)
-			}
-			return app.T(i18n.KeyShellMCPTagOff)
-		}, theme.IconSparkles, theme.TagAccent)
+		ui.ButtonBase().Style(button, s.Shrink(0)).Tooltip(func() string {
+			return app.T(i18n.KeyMCPTitle)
+		}).OnClick(func() {
+			app.OpenSettingsTab("mcp")
+		}).Children(func() {
+			ui.DynamicOn(func() i18n.Key {
+				if app.PendingApproval.Get() != nil {
+					return i18n.KeyShellMCPTagApproval
+				}
+				status := app.MCPState.Get()
+				if status.Error != "" {
+					return i18n.KeyShellMCPTagFailed
+				}
+				if status.Running {
+					return i18n.KeyShellMCPTagOn
+				}
+				return i18n.KeyShellMCPTagOff
+			}, func(key i18n.Key) {
+				label := func() string { return app.T(key) }
+				switch key {
+				case i18n.KeyShellMCPTagApproval:
+					theme.Tag(label, theme.IconClock, theme.TagWarning)
+				case i18n.KeyShellMCPTagFailed:
+					theme.Tag(label, theme.IconTriangleAlert, theme.TagDanger)
+				case i18n.KeyShellMCPTagOn:
+					theme.Tag(label, theme.IconCircleCheck, theme.TagSuccess)
+				default:
+					theme.Tag(label, theme.IconCircleDot, theme.TagNeutral)
+				}
+			})
+		})
 	})
+}
+
+func sidebarSyncLabel(app *state.AppState, status domain.BackupSyncStatus) string {
+	switch status {
+	case domain.BackupStatusIdle:
+		return app.T(i18n.KeyShellSyncIdle)
+	case domain.BackupStatusSyncing:
+		return app.T(i18n.KeyBackupStatusSyncing)
+	case domain.BackupStatusSynced:
+		return app.T(i18n.KeyShellSyncSynced)
+	case domain.BackupStatusLocked:
+		return app.T(i18n.KeyShellSyncLocked)
+	case domain.BackupStatusFailed:
+		return app.T(i18n.KeyBackupStatusFailed)
+	case domain.BackupStatusUnreadable:
+		return app.T(i18n.KeyShellSyncUnreadable)
+	default:
+		return app.T(i18n.KeyShellSyncOff)
+	}
 }
 
 func collectSessionOwners(app *state.AppState, termCtrl *terminal.Controller, filesCtrl *files.Controller) []sessionOwner {
