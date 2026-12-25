@@ -14,6 +14,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/internal/ui/vault"
+	"github.com/egoist/mygo/plugins/biometrics"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -1102,76 +1103,120 @@ func renderLockOverlay(app *state.AppState, open *ui.Signal[bool], authFn LockAu
 			unsupportedErr.Set(false)
 		}
 	})
-	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		backdrop.Style(
-			s.Background(theme.CWindow),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Padding(theme.S5),
-		)
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0))
-		theme.Card(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3), s.PaddingY(theme.S3)).Children(func() {
-				theme.SymbolTile(theme.IconLock, 44, true)
-				ui.Text(func() string { return app.T(i18n.KeyShellLockTitle) }).Style(theme.FSheetTitle)
-				ui.Text(func() string {
-					if BuildLockSupport() {
-						return app.T(i18n.KeyShellLockSubMobile)
-					}
-					return app.T(i18n.KeyShellLockSubDesktop)
-				}).Style(theme.SubtitleStyle, s.TextAlign(s.Center))
-
-				ui.Show(func() bool { return lockErr.Get() != "" }, func() {
-					theme.Tag(lockErr.Get, theme.IconTriangleAlert, theme.TagDanger)
-				})
-
-				ui.Show(unsupportedErr.Get, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-						ui.Text(func() string { return app.T(i18n.KeyShellLockRecoveryNotice) }).
-							Style(theme.FHelp, s.TextAlign(s.Center))
-						theme.Button(func() string { return app.T(i18n.KeyShellLockDisableContinue) }, theme.ButtonSecondary, func() {
-							_ = app.SetBiometricLockEnabled(false)
-							lockErr.Set("")
-							unsupportedErr.Set(false)
-							app.SetLocked(false)
-						})
-					})
-				})
-
-				theme.ButtonWith(func() string {
-					if unlocking.Get() {
-						return app.T(i18n.KeyShellLockUnlocking)
-					}
-					return app.T(i18n.KeyShellLockUnlock)
-				}, theme.IconFingerprint, theme.ButtonPrimary, theme.ButtonRegular, func() {
-					if unlocking.Peek() {
+	unlockButton := func() ui.Element {
+		label := func() string {
+			if unlocking.Get() {
+				return app.T(i18n.KeyShellLockUnlocking)
+			}
+			return app.T(i18n.KeyShellLockUnlock)
+		}
+		return theme.ButtonWith(label, theme.IconFingerprint, theme.ButtonPrimary, theme.ButtonRegular, func() {
+			if unlocking.Peek() {
+				return
+			}
+			uiCtx := ui.Current()
+			unlocking.Set(true)
+			unsupportedErr.Set(false)
+			lockErr.Set("")
+			reason := app.TPeek(i18n.KeyShellLockReason)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				err := authFn(ctx, reason)
+				uiCtx.Post(func() {
+					unlocking.Set(false)
+					if err != nil {
+						unsupportedErr.Set(false)
+						switch {
+						case errors.Is(err, biometrics.ErrCanceled):
+							return
+						case errors.Is(err, biometrics.ErrFailed):
+							lockErr.Set(app.TPeek(i18n.KeyShellLockRetry))
+						case errors.Is(err, errors.ErrUnsupported):
+							unsupportedErr.Set(true)
+							lockErr.Set(app.TPeek(i18n.KeyShellLockUnsupported))
+						default:
+							lockErr.Set(app.TfPeek(i18n.KeyShellLockFailed, err.Error()))
+						}
 						return
 					}
-					uiCtx := ui.Current()
-					unlocking.Set(true)
 					lockErr.Set("")
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-						defer cancel()
-						err := authFn(ctx, "Unlock Tamigo encrypted SSH vault")
-						uiCtx.Post(func() {
-							unlocking.Set(false)
-							if err != nil {
-								if errors.Is(err, errors.ErrUnsupported) {
-									unsupportedErr.Set(true)
-									lockErr.Set(app.TPeek(i18n.KeyShellLockUnsupported))
-								} else {
-									unsupportedErr.Set(false)
-									lockErr.Set(app.TfPeek(i18n.KeyShellLockFailed, err.Error()))
-								}
-								return
-							}
-							lockErr.Set("")
-							unsupportedErr.Set(false)
-							app.SetLocked(false)
-						})
-					}()
+					unsupportedErr.Set(false)
+					app.SetLocked(false)
 				})
+			}()
+		}).Label(label).Disabled(unlocking.Get)
+	}
+	recovery := func() {
+		ui.Show(unsupportedErr.Get, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+				ui.Text(func() string { return app.T(i18n.KeyShellLockRecoveryNotice) }).
+					Style(theme.FHelp, s.TextAlign(s.Center))
+				theme.Button(func() string { return app.T(i18n.KeyShellLockDisableContinue) }, theme.ButtonSecondary, func() {
+					if err := app.SetBiometricLockEnabled(false); err != nil {
+						lockErr.Set(err.Error())
+						return
+					}
+					lockErr.Set("")
+					unsupportedErr.Set(false)
+					app.SetLocked(false)
+				})
+			})
+		})
+	}
+	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		backdrop.Style(s.Background(theme.CWindow), s.Align(s.Center), s.Justify(s.Center), theme.SafeAreaPadding(theme.S5))
+		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0),
+			s.When(theme.Compact, s.Height(s.Fill)))
+		ui.Show(theme.Compact, func() {
+			renderPhoneLock(app, lockErr, unlockButton, recovery)
+		}, func() {
+			theme.Card(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3), s.PaddingY(theme.S3)).Children(func() {
+					theme.SymbolTile(theme.IconLock, 44, true)
+					ui.Text(func() string { return app.T(i18n.KeyShellLockTitle) }).Style(theme.FSheetTitle)
+					ui.Text(func() string {
+						if BuildLockSupport() {
+							return app.T(i18n.KeyShellLockSubMobile)
+						}
+						return app.T(i18n.KeyShellLockSubDesktop)
+					}).Style(theme.SubtitleStyle, s.TextAlign(s.Center))
+					ui.Show(func() bool { return lockErr.Get() != "" }, func() {
+						theme.Tag(lockErr.Get, theme.IconTriangleAlert, theme.TagDanger)
+					})
+					recovery()
+					unlockButton()
+				})
+			})
+		})
+	})
+}
+
+// Keep the existing modal and authentication state alive across rotation.
+// Flexible spacers give way to scrolling for landscape and long errors.
+func renderPhoneLock(app *state.AppState, lockErr *ui.Signal[string], unlockButton func() ui.Element, recovery func()) {
+	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.MinHeight(func() float32 {
+			win := ui.Current()
+			safe := win.SafeArea().Get()
+			return max(0, win.Size().Get().Height-safe.Top-safe.Bottom-2*theme.S5)
+		})).Children(func() {
+			ui.Box().Style(s.Grow(2))
+			ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Shrink(0), s.Gap(theme.S3), s.When(theme.ShortWindow, s.Gap(theme.S2))).Children(func() {
+				ui.Box().Style(s.Size(76, 76), s.Radius(22), s.Background(theme.CAccentSolid), s.Align(s.Center), s.Justify(s.Center),
+					s.When(theme.ShortWindow, s.Size(52, 52), s.Radius(16))).Children(func() {
+					theme.Icon(theme.IconSquareTerminal, 40, theme.COnAccent).Style(s.When(theme.ShortWindow, s.Size(30, 30)))
+				})
+				ui.Text(func() string { return app.T(i18n.KeyShellLockTitle) }).Style(s.FontSize(23), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.TextAlign(s.Center))
+				ui.Text(func() string { return app.T(i18n.KeyShellLockSubMobile) }).Style(s.Width(s.Fill), s.MaxWidth(280), s.FontSize(15), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
+			})
+			ui.Box().Style(s.Grow(3), s.MinHeight(theme.S5))
+			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(320), s.Shrink(0), s.Align(s.Center), s.Gap(theme.S3), s.PaddingBottom(theme.S1)).Children(func() {
+				ui.Show(func() bool { return lockErr.Get() != "" }, func() {
+					ui.Text(lockErr.Get).Style(theme.FHelp, s.Width(s.Fill), s.TextColor(theme.CDanger), s.TextAlign(s.Center))
+				})
+				unlockButton().Style(s.Width(s.Fill), s.Height(50), s.Radius(14))
+				recovery()
 			})
 		})
 	})

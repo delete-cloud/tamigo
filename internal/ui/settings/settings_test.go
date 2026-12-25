@@ -716,7 +716,7 @@ func TestSettingsMobileCompactNavigation(t *testing.T) {
 	tt.SetScale(2)
 	tt.Frame()
 
-	// Grouped category list renders all 5 categories.
+	// The grouped list includes both backup and the last category.
 	if !slices.Contains(tt.Texts(), "OpenDAL Backup") || !slices.Contains(tt.Texts(), "About") {
 		t.Fatalf("mobile settings missing category list: %v", tt.Texts())
 	}
@@ -834,5 +834,77 @@ func TestEnableBiometricLockRequiresAvailabilityAndLiveAuth(t *testing.T) {
 	}
 	if !app.BiometricLockEnabled() {
 		t.Fatal("BiometricLock must be persisted true after availability + live auth succeed")
+	}
+}
+
+func TestMobileSettingsLanguageAndGrouping(t *testing.T) {
+	for _, width := range []float32{320, 360, 430} {
+		app := newTestApp(t, backup.NewMemStore())
+		tt := mobileSettings(t, app, width)
+		rect := func(label string) ui.Rect {
+			t.Helper()
+			r, ok := tt.Find(label)
+			if !ok || r.X < 0 || r.X+r.W > width {
+				t.Fatalf("width %v: %q out of bounds: %v", width, label, r)
+			}
+			return r
+		}
+		before := rect("About")
+		clickAll(t, tt, "Appearance", "Dark")
+		if app.Preferences.Peek().Appearance != domain.AppearanceDark {
+			t.Fatal("theme selection was not persisted")
+		}
+		// Check the upper edge of the touch target outside the visible track.
+		for _, node := range tt.Access().Nodes {
+			if node.Label == "Liquid Glass" && node.Bounds.X > float64(width)/2 {
+				r := node.Bounds
+				tt.ClickAt(ui.Point{X: float32(r.X + r.W/2), Y: float32(r.Y+r.H/2) - theme.TouchTarget/2 + 1})
+				tt.Frame()
+				break
+			}
+		}
+		if !app.Preferences.Peek().MobileGlassDisabled {
+			t.Fatal("material switch did not disable glass")
+		}
+		english := rect("English")
+		chinese := rect("简体中文")
+		if chinese.Y < english.Y+theme.TouchTarget {
+			t.Fatal("language rows overlap")
+		}
+		clickAll(t, tt, "简体中文")
+		if app.Locale.Peek() != i18n.LocaleZHCN || !tt.Checked("深色") || !tt.Checked("简体中文") {
+			t.Fatal("language or theme selection lost")
+		}
+		if rect("English") != english || rect("简体中文") != chinese {
+			t.Errorf("language controls moved on %vpt phone", width)
+		}
+		clickAll(t, tt, "液态玻璃")
+		if app.Preferences.Peek().MobileGlassDisabled {
+			t.Fatal("material switch did not re-enable glass")
+		}
+		clickAll(t, tt, "设置")
+		if after := rect("关于"); after.Y != before.Y {
+			t.Errorf("width %v category moved after translation: %v -> %v", width, before, after)
+		}
+		clickAll(t, tt, "监控与安全")
+		if !tt.HasExactText("应用与生物识别锁定") || tt.HasExactText("终端字号") {
+			t.Fatal("app lock group is missing or mixed with terminal settings")
+		}
+		clickAll(t, tt, "设置", "终端与文件")
+		if !tt.HasExactText("终端字号") {
+			t.Fatal("terminal settings missing")
+		}
+		tt.Resize(1180, 850)
+		tt.Frame()
+		if !tt.HasExactText("主题模式") || !tt.HasExactText("终端字号") {
+			t.Fatal("desktop appearance settings not restored")
+		}
+		assertNoReactiveBugs(t, tt)
+	}
+	for _, q := range []string{"指纹", "app lock", "Face ID"} {
+		matches := matchingCategories(mobileCategories, q)
+		if len(matches) != 1 || matches[0].id != tabSecurity {
+			t.Errorf("search %q: %v", q, matches)
+		}
 	}
 }

@@ -19,6 +19,8 @@ import (
 const (
 	tabBackup     = "backup"
 	tabAppearance = "appearance"
+	tabTerminal   = "terminal"
+	tabSecurity   = "security"
 	tabSSH        = "ssh"
 	tabMCP        = "mcp"
 	tabAbout      = "about"
@@ -82,7 +84,7 @@ var (
 		s.Height(s.Fill),
 		s.MinWidth(0),
 		s.MinHeight(0),
-		s.Background(s.Palette.Background),
+		s.Background(s.Palette.Background), s.When(theme.MobileGlass, s.Background(s.Transparent)),
 	)
 	categoryColStyle = s.Of(
 		s.Width(theme.SettingsColumn),
@@ -152,6 +154,12 @@ func Page(app *state.AppState) ui.Element {
 	mcpRefreshTick := ui.NewSignal(0)
 
 	isCompact := ui.NewMemo(theme.Compact)
+	// Desktop combines these phone pages under Appearance.
+	ui.Watch(isCompact.Get, func(compact, _ bool) {
+		if !compact && (activeTab.Peek() == tabTerminal || activeTab.Peek() == tabSecurity) {
+			activeTab.Set(tabAppearance)
+		}
+	})
 
 	selectCategory := func(id string) {
 		activeTab.Set(id)
@@ -185,7 +193,11 @@ func Page(app *state.AppState) ui.Element {
 	}
 
 	categoryTitle := func(id string, loc i18n.Locale) string {
-		for _, c := range settingsCategories {
+		categories := settingsCategories
+		if id == tabTerminal || id == tabSecurity {
+			categories = mobileCategories
+		}
+		for _, c := range categories {
 			if c.id == id {
 				return trLoc(loc, c.labelEN, c.labelZH)
 			}
@@ -214,6 +226,14 @@ func Page(app *state.AppState) ui.Element {
 				renderBackupSection(app, backupVM, loc)
 			case tabAppearance:
 				renderAppearanceSection(app, loc)
+				if !isCompact.Peek() {
+					renderTerminalSection(app, loc)
+					renderSecuritySection(app, loc)
+				}
+			case tabTerminal:
+				renderTerminalSection(app, loc)
+			case tabSecurity:
+				renderSecuritySection(app, loc)
 			case tabSSH:
 				renderSSHSection(app, loc)
 			case tabMCP:
@@ -227,7 +247,7 @@ func Page(app *state.AppState) ui.Element {
 	return ui.Box().Style(settingsRootStyle).Children(func() {
 		ui.DynamicOn(isCompact.Get, func(compact bool) {
 			if compact {
-				renderCompactSettings(app, activeTab, mobileDetailOpen, openedDirectly, backupVM, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
+				renderCompactSettings(app, activeTab, mobileDetailOpen, openedDirectly, backupVM, searchQuery, selectCategory, categoryTitle, renderCategoryBody)
 				return
 			}
 			renderDesktopSettings(app, activeTab, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
@@ -387,7 +407,6 @@ func renderCompactSettings(
 	searchQuery *ui.Signal[string],
 	selectCategory func(string),
 	categoryTitle func(string, i18n.Locale) string,
-	categoryCount func(string) string,
 	renderCategoryBody func(string, i18n.Locale),
 ) {
 	type detail struct {
@@ -437,33 +456,17 @@ func renderCompactSettings(
 			}
 			theme.PageScaffold("", tb, true, nil, func() {
 				ui.DynamicOn(func() string { return strings.TrimSpace(searchQuery.Get()) }, func(q string) {
-					matched := matchingCategories(q)
-					if len(matched) == 0 {
-						renderSearchResults(app, q, loc, nil)
-						return
-					}
-					rows := make([]func(), 0, len(matched))
-					for _, c := range matched {
-						rows = append(rows, func() {
-							theme.MobileNavRow(theme.MobileRow{
-								Icon:    c.icon,
-								Title:   func() string { return trLoc(loc, c.labelEN, c.labelZH) },
-								Detail:  func() string { return categoryCount(c.id) },
-								OnClick: func() { selectCategory(c.id) },
-							})
-						})
-					}
-					theme.MobileGroup("", "", rows...)
+					renderMobileCategories(app, loc, q, selectCategory)
 				})
 			})
 		})
 	})
 }
 
-func matchingCategories(query string) []settingsCategory {
+func matchingCategories(categories []settingsCategory, query string) []settingsCategory {
 	lower := strings.ToLower(query)
 	var matched []settingsCategory
-	for _, c := range settingsCategories {
+	for _, c := range categories {
 		if strings.Contains(strings.ToLower(c.labelEN+" "+c.labelZH+" "+c.keywords), lower) {
 			matched = append(matched, c)
 		}
@@ -471,16 +474,20 @@ func matchingCategories(query string) []settingsCategory {
 	return matched
 }
 
+func emptySettingsSearch(loc i18n.Locale) {
+	theme.EmptyStateIcon(
+		theme.IconSearch,
+		trLoc(loc, "No matching settings", "未找到匹配的设置项"),
+		trLoc(loc, "Try searching for backup, S3, appearance, SSH, or MCP.", "请尝试搜索备份、S3、外观、SSH 或 MCP。"),
+		"",
+		nil,
+	)
+}
+
 func renderSearchResults(app *state.AppState, query string, loc i18n.Locale, onPick func(string)) {
-	matched := matchingCategories(query)
+	matched := matchingCategories(settingsCategories, query)
 	if len(matched) == 0 {
-		theme.EmptyStateIcon(
-			theme.IconSearch,
-			trLoc(loc, "No matching settings", "未找到匹配的设置项"),
-			trLoc(loc, "Try searching for backup, S3, appearance, SSH, or MCP.", "请尝试搜索备份、S3、外观、SSH 或 MCP。"),
-			"",
-			nil,
-		)
+		emptySettingsSearch(loc)
 		return
 	}
 	theme.Card(func() {

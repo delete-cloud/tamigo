@@ -37,7 +37,7 @@ func (c *controller) compactBar(groups *ui.Memo[[]string], effectiveGroup *ui.Me
 				c.redactionItems(m)
 			})
 		},
-		Below: func() {
+		Filters: func() {
 			ui.Show(func() bool { return len(groups.Get()) > 1 }, func() {
 				theme.ChipRow(func() {
 					ui.For(groups, func(g string) string { return g }, func(g string) {

@@ -64,7 +64,7 @@ func phoneVault(t *testing.T, loc i18n.Locale) (*state.AppState, []uuid.UUID) {
 }
 
 func TestCompactSnippetsRunMenuAndDelete(t *testing.T) {
-	for _, width := range []float32{360, 430} {
+	for _, width := range []float32{320, 360, 430} {
 		app, ids := phoneVault(t, i18n.LocaleEN)
 		for _, sn := range []domain.Snippet{
 			{ID: uuid.New(), Name: "uptime", Group: "Ops", Code: "uptime"},

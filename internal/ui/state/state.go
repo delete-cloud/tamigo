@@ -440,6 +440,17 @@ func (s *AppState) MCPEnabled() bool {
 	return s.vault.Preferences().MCPEnabled
 }
 
+// SetMobileGlass changes only this device, without writing synced preferences.
+func (s *AppState) SetMobileGlass(enabled bool) error {
+	prefs := s.vault.Preferences()
+	prefs.MobileGlassDisabled = !enabled
+	if err := s.vault.SetPreferences(prefs); err != nil {
+		return err
+	}
+	s.post(func() { s.Preferences.Set(prefs) })
+	return nil
+}
+
 // SetMCPEnabled persists whether the local MCP server should auto-start on desktop launch.
 func (s *AppState) SetMCPEnabled(enabled bool) error {
 	prefs := s.vault.Preferences()

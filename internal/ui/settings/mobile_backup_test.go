@@ -168,7 +168,7 @@ func TestMobileBackupDeleteNeedsConfirmation(t *testing.T) {
 func TestMobileSettingsSingleBack(t *testing.T) {
 	app := newTestApp(t, backup.NewMemStore())
 	tt := mobileSettings(t, app, 360)
-	for _, c := range settingsCategories {
+	for _, c := range mobileCategories {
 		clickAll(t, tt, c.labelEN)
 		n := 0
 		for _, text := range tt.Texts() {

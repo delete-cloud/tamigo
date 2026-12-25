@@ -89,6 +89,8 @@ const (
 	KeyShellNoActiveDesc          Key = "shell.no_active_sessions_desc"
 	KeyShellLockTitle             Key = "shell.lock_title"
 	KeyShellLockSubDesktop        Key = "shell.lock_subtitle_desktop"
+	KeyShellLockRetry             Key = "shell.lock_retry"
+	KeyShellLockReason            Key = "shell.lock_reason"
 	KeyShellLockSubMobile         Key = "shell.lock_subtitle_mobile"
 	KeyShellLockUnlock            Key = "shell.lock_unlock"
 	KeyShellLockUnlocking         Key = "shell.lock_unlocking"

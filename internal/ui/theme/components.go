@@ -812,6 +812,7 @@ func SearchField(value *ui.Signal[string], prompt string, width float32) ui.Elem
 		attrs = append(attrs, s.Width(s.Fill))
 	}
 	attrs = append(attrs, s.When(Compact, s.Height(MobileFieldHeight), s.Radius(RadiusLG), s.FontSize(16)))
+	attrs = append(attrs, s.When(MobileGlass, s.Radius(RadiusPill), s.Background(s.LightDark(white(.84), white(.10))), s.BorderWidth(.5), s.BorderColor(s.LightDark(s.RGBA(40, 44, 90, .10), white(.14)))))
 	el := ui.SearchField(value).Placeholder(prompt)
 	el.Style(attrs...)
 	return el.Element

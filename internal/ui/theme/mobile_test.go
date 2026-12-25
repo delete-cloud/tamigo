@@ -97,7 +97,7 @@ func TestMobileHeaderHasOneBackAndFitsNarrowPhones(t *testing.T) {
 	query := ui.NewSignal("")
 	title := "生产环境 — a very long production cluster name that cannot fit"
 	tt := ui.NewTester(func() {
-		ProvideMobileBack(BackNav{Label: func() string { return "Parent" }, Go: func() { wentBack++ }}, pushed.Get)
+		ProvideMobileChrome(BackNav{Label: func() string { return "Parent" }, Go: func() { wentBack++ }}, pushed.Get, func() bool { return false }, func() float32 { return 0 })
 		PageScaffold(title, ToolbarSpec{
 			Trailing: func() { MoreButton("Page actions", func(m *ui.Menu) { m.Item("One") }) },
 			Primary:  &ToolbarAction{Title: "New thing", Icon: IconPlus, Primary: true, OnClick: func() { created++ }},

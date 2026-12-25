@@ -120,6 +120,11 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 		}
 
 		body := func() {
+			// Keep the horizontal chip strip inside the vertical scroll view.
+			// It slides out naturally without resizing or remounting the list.
+			if tb.Compact != nil && tb.Compact.Filters != nil {
+				ui.Show(Compact, tb.Compact.Filters)
+			}
 			bodyAttrs := []s.Attr{
 				s.Width(s.Fill),
 				s.PaddingX(func() float32 {
@@ -134,7 +139,7 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 					}
 					return S3
 				}),
-				s.PaddingBottom(S6),
+				s.PaddingBottom(mobileBodyPadding),
 			}
 			if !scrolls {
 				bodyAttrs = append(bodyAttrs, s.Grow(1), s.MinHeight(0))

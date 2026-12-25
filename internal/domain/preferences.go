@@ -58,6 +58,7 @@ type Preferences struct {
 	MonitorIntervalSeconds     int             `json:"monitorIntervalSeconds"`
 	Locale                     string          `json:"locale"`
 	SyncKinds                  SyncKindToggles `json:"syncKinds"`
+	MobileGlassDisabled        bool            `json:"mobileGlassDisabled,omitempty"`
 	MCPEnabled                 bool            `json:"mcpEnabled"`
 	BiometricLock              bool            `json:"biometricLock"`
 	ActiveBackupProfileID      string          `json:"activeBackupProfileId,omitempty"`
@@ -399,7 +400,7 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 
 // PreferencesToSyncItems converts the syncable fields of Preferences into per-key
 // PreferenceItem entries keyed by canonical preference key. Device-local settings
-// (SyncKinds, MCPEnabled, BiometricLock, ActiveBackupProfileID) are excluded.
+// (SyncKinds, MobileGlassDisabled, MCPEnabled, BiometricLock, ActiveBackupProfileID) are excluded.
 func PreferencesToSyncItems(p Preferences) map[string]PreferenceItem {
 	strItem := func(key, val string) PreferenceItem {
 		v := val
@@ -435,7 +436,7 @@ func PreferencesToSyncItems(p Preferences) map[string]PreferenceItem {
 
 // ApplySyncItemsToPreferences merges synced PreferenceItem entries onto p,
 // validating each field against Preferences invariants and leaving device-local
-// fields (SyncKinds, MCPEnabled, BiometricLock, ActiveBackupProfileID) untouched.
+// fields (SyncKinds, MobileGlassDisabled, MCPEnabled, BiometricLock, ActiveBackupProfileID) untouched.
 func ApplySyncItemsToPreferences(p Preferences, items map[string]PreferenceItem) Preferences {
 	out := p
 	if p.GhosttyConfig != nil {

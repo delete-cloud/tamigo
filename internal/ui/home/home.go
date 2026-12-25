@@ -116,7 +116,7 @@ var (
 		s.Height(s.Fill),
 		s.MinWidth(0),
 		s.MinHeight(0),
-		s.Background(s.Palette.Background),
+		s.Background(s.Palette.Background), s.When(theme.MobileGlass, s.Background(s.Transparent)),
 	)
 	cardGridStyle = s.Of(
 		s.Width(s.Fill),
@@ -364,7 +364,6 @@ func Page(app *state.AppState) ui.Element {
 						Title:    func() string { return app.T(i18n.KeyNavHome) },
 						Subtitle: liveText,
 						Trailing: refresh,
-						Below:    groupSwitcher,
 					},
 				})
 			})
@@ -387,6 +386,7 @@ func Page(app *state.AppState) ui.Element {
 					s.MinWidth(0),
 					s.Height(s.Fill),
 				).Children(func() {
+					ui.Show(isCompact, groupSwitcher)
 					ui.Column().Style(
 						s.Width(s.Fill),
 						s.PaddingX(theme.S4),

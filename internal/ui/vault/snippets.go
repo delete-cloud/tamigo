@@ -284,8 +284,8 @@ func (c *snippetsController) page() ui.Element {
 				Search:       c.query,
 				SearchPrompt: c.app.TLoc(loc, i18n.KeySnippetsSearch),
 				Compact: &theme.CompactBar{
-					Title: func() string { return c.app.TLoc(loc, i18n.KeyNavSnippets) },
-					Below: func() { c.groupChips(loc, groupsMemo, effectiveGroup) },
+					Title:   func() string { return c.app.TLoc(loc, i18n.KeyNavSnippets) },
+					Filters: func() { c.groupChips(loc, groupsMemo, effectiveGroup) },
 				},
 			}
 
@@ -602,7 +602,7 @@ func (c *snippetsController) editorDialog() {
 									s.Background(theme.CTerminalBg),
 									s.TextColor(theme.CTerminalFg),
 									s.PlaceholderColor(theme.CTerminalMuted),
-									s.When(theme.Compact, s.FontSize(16)),
+									s.When(theme.Compact, s.FontSize(16), s.Background(theme.CSnippetBg), s.TextColor(theme.CSnippetFg), s.PlaceholderColor(s.Palette.TextMuted)),
 								)
 						})
 
@@ -718,12 +718,12 @@ func (c *snippetsController) batchDialog() {
 							s.Width(s.Fill),
 							s.Padding(theme.S3),
 							s.Radius(theme.RadiusLG),
-							s.Background(theme.CTerminalBg),
+							s.Background(theme.CTerminalBg), s.When(theme.Compact, s.Background(theme.CSnippetBg)),
 						).Children(func() {
 							ui.Text(c.batchCode).Style(
 								s.Font("monospace"),
 								s.FontSize(theme.FontCode),
-								s.TextColor(theme.CTerminalFg),
+								s.TextColor(theme.CTerminalFg), s.When(theme.Compact, s.TextColor(theme.CSnippetFg)),
 							)
 						})
 

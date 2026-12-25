@@ -9,11 +9,13 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 const (
+	mobileTabMargin         float32 = 6
 	mobileTabBarHeight      float32 = 60
 	mobileTabBarShortHeight float32 = 46
 )
@@ -33,16 +35,12 @@ var (
 		s.Width(0),
 		s.MinWidth(0),
 		s.Height(s.Fill),
-		s.Direction(s.Vertical),
 		s.Align(s.Center),
 		s.Justify(s.Center),
-		s.Gap(2),
 		s.Background(s.Transparent),
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Pressed(s.Opacity(0.6)),
-		// Sideways, the label goes beside the icon to save height.
-		s.When(theme.ShortWindow, s.Direction(s.Horizontal), s.Gap(6)),
 	)
 )
 
@@ -130,7 +128,19 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 	// Every page draws one header of its own; the shell only tells it where
 	// back leads. MyGo already keeps the root inside the safe area, keyboard
 	// included, so nothing here pads for it again.
-	theme.ProvideMobileBack(theme.BackNav{
+	glassOn := ui.NewMemo(func() bool {
+		return theme.GlassAllowed() && !app.Preferences.Get().MobileGlassDisabled
+	})
+	// Only extend full-height lists below the bar. Fixed-height forms,
+	// console panes and landscape views always reserve the bar in flow.
+	overlay := func() bool {
+		if !glassOn.Get() || theme.ShortWindow() || mMode.Get() != mobileModeRoute || theme.KeyboardShown() {
+			return false
+		}
+		r := app.ActiveRoute.Get()
+		return r == state.RouteSnippets || r == state.RouteServers
+	}
+	theme.ProvideMobileChrome(theme.BackNav{
 		Label: func() string { return mobileOriginTitle(app, origin.Get().resolve(app.ActiveRoute.Get())) },
 		Go: func() {
 			to := origin.Peek().resolve(app.ActiveRoute.Peek())
@@ -140,7 +150,12 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 			}
 			mMode.Set(to.mode)
 		},
-	}, func() bool { return mMode.Get() == mobileModeRoute && mobilePushed(app.ActiveRoute.Get()) })
+	}, func() bool { return mMode.Get() == mobileModeRoute && mobilePushed(app.ActiveRoute.Get()) }, glassOn.Get, func() float32 {
+		if overlay() {
+			return mobileTabBarHeight + 2*mobileTabMargin
+		}
+		return 0
+	})
 
 	open := func(from mobileMode) func(state.Route) {
 		return func(route state.Route) {
@@ -155,7 +170,11 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 	}
 
 	ui.Column().Style(shellRootStyle, s.Background(theme.CWindow)).Children(func() {
-		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Show(glassOn.Get, func() {
+			ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0),
+				ui.GradientFill(ui.LinearGradient{From: s.LightDark(s.Hex("#E6EEFA"), s.Hex("#191E29")), To: s.LightDark(s.Hex("#ECE9FA"), s.Hex("#242034")), Angle: 135})).IgnoreInput(true)
+		})
+		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.When(overlay, s.Overflow(s.Clip))).Children(func() {
 			ui.DynamicOn(mMode.Get, func(mode mobileMode) {
 				switch mode {
 				case mobileModeSessions:
@@ -168,13 +187,13 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 			})
 		})
 		ui.Show(func() bool { return mobileTabBarShown(app, mMode) }, func() {
-			renderMobileTabBar(app, sessions, mMode)
+			renderMobileTabBar(app, sessions, mMode, overlay)
 		})
 	})
 }
 
 // renderMobileTabBar renders Home · Servers · Sessions · Snippets · More.
-func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *ui.Signal[mobileMode]) {
+func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *ui.Signal[mobileMode], overlay func() bool) {
 	onRoute := func(routes ...state.Route) func() bool {
 		return func() bool {
 			if mMode.Get() != mobileModeRoute {
@@ -195,62 +214,115 @@ func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *u
 			app.Navigate(route)
 		}
 	}
+	// Five inline labels need enough usable width for the Sessions badge.
+	// A short split-screen window can be narrower than a landscape phone.
+	available := ui.NewMemo(func() float32 {
+		ctx := ui.Current()
+		insets := ctx.SafeArea().Get()
+		return ctx.Size().Get().Width - insets.Left - insets.Right
+	})
+	inline := func() bool { return theme.ShortWindow() && available.Get() >= 560 }
+	stacked := func() bool { return !inline() }
+	tight := func() bool { return inline() && available.Get() < 640 }
 	tab := func(icon theme.IconName, label i18n.Key, badge func() int, active func() bool, onTap func()) {
 		tint := func() s.Color {
 			if active() {
+				if theme.MobileGlass() {
+					return s.LightDark(s.Hex("#3735AB"), s.Hex("#CCCCFF"))
+				}
 				return theme.CAccent
+			}
+			if theme.MobileGlass() {
+				return s.LightDark(s.Hex("#44474E"), s.Hex("#C6C8CE"))
 			}
 			return s.Palette.TextMuted
 		}
-		ui.ButtonBase().Label(func() string { return app.T(label) }).Style(mobileTabStyle).OnClick(onTap).Children(func() {
-			ui.Row().Style(
-				s.Width(52),
-				s.Height(28),
-				s.Shrink(0),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Gap(3),
-				s.Radius(theme.RadiusPill),
-				s.When(active, s.Background(theme.CAccentFill)),
+		// The button fills its slot. Sideways, center the highlight around
+		// the glyph and label together, leaving clearance above and below.
+		ui.ButtonBase().Label(func() string { return app.T(label) }).Checked(active).Style(mobileTabStyle).OnClick(onTap).Children(func() {
+			ui.Column().Style(
+				s.Align(s.Center), s.Justify(s.Center), s.Gap(2), s.MaxWidth(s.Fill),
+				s.When(inline, s.Direction(s.Horizontal), s.Height(36), s.PaddingX(12), s.Gap(8), s.Radius(theme.RadiusPill)),
+				s.When(tight, s.PaddingX(5), s.Gap(5)),
+				s.When(func() bool { return inline() && active() }, s.Background(theme.CAccentFill)),
 			).Children(func() {
-				ui.Icon(theme.IconSVG(icon)).Style(s.Size(22, 22), s.Shrink(0), s.TextColor(tint))
-				if badge != nil {
-					ui.Show(func() bool { return badge() > 0 }, func() {
-						ui.Text(func() string { return fmt.Sprintf("%d", badge()) }).Style(
-							s.FontSize(12), s.FontWeight(s.Bold), theme.FTabular, s.TextColor(theme.CAccent), s.SingleLine(true))
-					})
-				}
+				ui.Row().Style(
+					s.When(stacked, s.Width(52)),
+					s.Height(28),
+					s.Shrink(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Radius(theme.RadiusPill),
+					s.When(func() bool { return stacked() && active() }, s.Background(theme.CAccentFill)),
+				).Children(func() {
+					ui.Icon(theme.IconSVG(icon)).Style(s.Size(22, 22), s.Shrink(0), s.TextColor(tint))
+					if badge != nil {
+						// Include the badge in the horizontal layout so it cannot
+						// overlap the label, even when the count grows.
+						ui.Show(func() bool { return badge() > 0 }, func() {
+							ui.Box().Style(
+								s.When(stacked, s.Position(s.Absolute), s.Top(-3), s.Left(31)),
+								s.When(inline, s.MarginLeft(-6), s.MarginTop(-12)), s.MinWidth(16), s.Height(16), s.PaddingX(4),
+								s.Radius(theme.RadiusPill), s.Align(s.Center), s.Justify(s.Center), s.Background(theme.CAccentSolid)).Children(func() {
+								ui.Text(func() string { return fmt.Sprintf("%d", badge()) }).Style(
+									s.FontSize(10.5), s.FontWeight(s.Bold), theme.FTabular, s.TextColor(theme.COnAccent), s.SingleLine(true))
+							})
+						})
+					}
+				})
+				ui.Text(func() string { return app.T(label) }).Style(
+					s.FontSize(12), s.When(theme.MobileGlass, s.FontSize(11)),
+					s.FontWeight(s.Medium), s.When(active, s.FontWeight(s.Semibold)),
+					s.SingleLine(true), s.MaxWidth(s.Fill), s.TextColor(tint))
 			})
-			ui.Text(func() string { return app.T(label) }).Style(
-				s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true), s.MaxWidth(s.Fill), s.TextColor(tint))
 		})
 	}
 
-	ui.Row().Style(mobileTabBarStyle, s.Height(func() float32 {
-		if theme.ShortWindow() {
-			return mobileTabBarShortHeight
-		}
-		return mobileTabBarHeight
-	})).Children(func() {
-		tab(theme.IconHouse, i18n.KeyNavHome, nil, onRoute(state.RouteHome), toRoute(state.RouteHome))
-		tab(theme.IconServer, i18n.KeyNavServers, nil, onRoute(state.RouteServers), toRoute(state.RouteServers))
-		tab(theme.IconSquareTerminal, i18n.KeyNavSessions, func() int {
-			n := 0
-			for _, o := range sessions.owners.Get() {
-				n += len(o.terminals) + len(o.panes)
-				if o.monitorID != ([16]byte{}) {
-					n++
+	ui.Box().Style(s.Width(s.Fill), s.Shrink(0),
+		s.When(theme.MobileGlass, s.PaddingX(10)),
+		s.When(func() bool { return theme.MobileGlass() && !theme.ShortWindow() }, s.PaddingY(mobileTabMargin)),
+		s.When(overlay, s.Position(s.Absolute), s.Bottom(0), s.Left(0), s.ZIndex(20)),
+	).Children(func() {
+		ui.Show(overlay, func() {
+			// Fade text under the controls and absorb taps between tabs so
+			// they can't reach a partially obscured command.
+			ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(-8), s.Bottom(0),
+				ui.GradientFill(ui.LinearGradient{From: s.LightDark(s.RGBA(236, 233, 250, 0), s.RGBA(36, 32, 52, 0)), To: s.LightDark(s.Hex("#ECE9FA"), s.Hex("#242034")), Angle: 180, End: .92})).OnPress(func(bool) {})
+		})
+		ui.Row().Style(mobileTabBarStyle, s.When(theme.MobileGlass,
+			s.Radius(30), s.BorderWidth(0), s.PaddingX(4),
+			s.Shadow(s.BoxShadow{Y: 6, Blur: 20, Color: s.RGBA(19, 22, 55, .13)})),
+			s.When(func() bool { return theme.MobileGlass() && !theme.ShortWindow() }, s.PaddingY(4)), s.Height(func() float32 {
+				if theme.ShortWindow() {
+					return mobileTabBarShortHeight
 				}
+				return mobileTabBarHeight
+			})).MaterialFunc(func() ui.Material {
+			if theme.MobileGlass() {
+				return glass.Glass{Tint: s.LightDark(s.RGBA(255, 255, 255, .38), s.RGBA(22, 24, 34, .55))}
 			}
-			return n
-		}, func() bool {
-			return mMode.Get() == mobileModeSessions || mMode.Get() == mobileModeRoute && app.ActiveRoute.Get().IsSession()
-		}, func() { mMode.Set(mobileModeSessions) })
-		tab(theme.IconCodeXML, i18n.KeyNavSnippets, nil, onRoute(state.RouteSnippets), toRoute(state.RouteSnippets))
-		moreRoute := onRoute(state.RouteIdentities, state.RoutePortForward, state.RouteSettings, state.RouteVault)
-		tab(theme.IconEllipsis, i18n.KeyNavMore, nil, func() bool {
-			return mMode.Get() == mobileModeMore || moreRoute()
-		}, func() { mMode.Set(mobileModeMore) })
+			return nil
+		}).Children(func() {
+			tab(theme.IconHouse, i18n.KeyNavHome, nil, onRoute(state.RouteHome), toRoute(state.RouteHome))
+			tab(theme.IconServer, i18n.KeyNavServers, nil, onRoute(state.RouteServers), toRoute(state.RouteServers))
+			tab(theme.IconSquareTerminal, i18n.KeyNavSessions, func() int {
+				n := 0
+				for _, o := range sessions.owners.Get() {
+					n += len(o.terminals) + len(o.panes)
+					if o.monitorID != ([16]byte{}) {
+						n++
+					}
+				}
+				return n
+			}, func() bool {
+				return mMode.Get() == mobileModeSessions || mMode.Get() == mobileModeRoute && app.ActiveRoute.Get().IsSession()
+			}, func() { mMode.Set(mobileModeSessions) })
+			tab(theme.IconCodeXML, i18n.KeyNavSnippets, nil, onRoute(state.RouteSnippets), toRoute(state.RouteSnippets))
+			moreRoute := onRoute(state.RouteIdentities, state.RoutePortForward, state.RouteSettings, state.RouteVault)
+			tab(theme.IconEllipsis, i18n.KeyNavMore, nil, func() bool {
+				return mMode.Get() == mobileModeMore || moreRoute()
+			}, func() { mMode.Set(mobileModeMore) })
+		})
 	})
 }
 
@@ -428,6 +500,9 @@ func renderMobileToast(app *state.AppState, mMode *ui.Signal[mobileMode]) {
 				return s.Px(theme.S2)
 			case theme.ShortWindow():
 				return s.Px(mobileTabBarShortHeight + theme.S2)
+			}
+			if theme.MobileGlass() {
+				return s.Px(mobileTabBarHeight + 2*mobileTabMargin + theme.S2)
 			}
 			return s.Px(mobileTabBarHeight + theme.S2)
 		}),

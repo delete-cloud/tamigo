@@ -128,16 +128,22 @@ func (c *snippetsController) snippetCard(item domain.Snippet) {
 			theme.MoreButton(moreActionsLabel(c.app, item.Name), func(m *ui.Menu) { c.snippetItems(m, item) })
 		})
 
-		ui.Box().Style(s.Width(s.Fill), s.Padding(theme.S3), s.Radius(theme.RadiusLG), s.Background(theme.CTerminalBg)).Children(func() {
-			ui.Text(strings.TrimSpace(item.Code)).Style(s.Font("monospace"), s.FontSize(13), s.TextColor(theme.CTerminalFg), s.MaxLines(3))
+		ui.Box().Style(s.Width(s.Fill), s.PaddingX(theme.S3), s.PaddingY(9), s.Radius(theme.RadiusLG),
+			s.Background(theme.CSnippetBg), s.BorderWidth(.5), s.BorderColor(theme.CFill6)).Children(func() {
+			ui.Text(strings.TrimSpace(item.Code)).Style(s.Font("monospace"), s.FontSize(13), s.TextColor(theme.CSnippetFg), s.MaxLines(3))
 		})
 
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-			grow := s.Of(s.Grow(1), s.MinWidth(0), s.PaddingX(theme.S2))
+		// One clear primary action per card; batch run sits beside it as a
+		// quiet text action so a list of cards does not read as a wall of pills.
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
+			// Keep both labels intact on a 320pt phone without shrinking the hit areas.
+			narrow := s.When(func() bool { return ui.Current().Size().Get().Width < 360 }, s.PaddingX(theme.S1), s.Gap(theme.S1))
+			runStyle := s.Of(s.Grow(1), s.MinWidth(0), s.PaddingX(theme.S3), s.Background(theme.CAccentFill),
+				s.TextColor(s.LightDark(s.Hex("#3937AF"), s.Hex("#BCBBFF"))), s.FontWeight(s.Semibold), s.Pressed(s.Opacity(.72)), narrow)
 			run := func() string { return c.app.T(i18n.KeySnippetsRunInTerm) }
 			// With several servers, ask which one: the command runs at once.
 			ui.Show(func() bool { return len(c.app.Machines.Get()) > 1 }, func() {
-				theme.ButtonWith(run, "", theme.ButtonPrimary, theme.ButtonRegular, nil).Style(grow).Menu(func(m *ui.Menu) {
+				theme.ButtonWith(run, theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonRegular, nil).Label(run).Style(runStyle).Menu(func(m *ui.Menu) {
 					for _, mach := range c.app.Machines.Peek() {
 						m.Item(machineDisplayName(mach)).Icon(theme.MenuIcon(theme.IconServer)).OnClick(func() {
 							c.app.OpenTerminalWithSnippet(mach.ID, item.Code)
@@ -145,11 +151,13 @@ func (c *snippetsController) snippetCard(item domain.Snippet) {
 					}
 				})
 			}, func() {
-				theme.ButtonWith(run, "", theme.ButtonPrimary, theme.ButtonRegular, func() { c.runInTerminal(item) }).Style(grow)
+				theme.ButtonWith(run, theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonRegular, func() { c.runInTerminal(item) }).Label(run).Style(runStyle)
 			})
-			theme.ButtonWith(func() string { return c.app.T(i18n.KeySnippetsBatchRun) }, "", theme.ButtonSecondary, theme.ButtonRegular, func() {
+			batch := func() string { return c.app.T(i18n.KeySnippetsBatchRun) }
+			theme.ButtonWith(batch, theme.IconPlay, theme.ButtonGhost, theme.ButtonRegular, func() {
 				c.openBatch(item)
-			}).Style(grow)
+			}).Label(batch).Style(s.Shrink(0), s.PaddingX(theme.S3), s.Background(s.Transparent), s.TextColor(s.Palette.Text),
+				s.FontWeight(s.Medium), s.Pressed(s.Background(theme.CFill6)), narrow)
 		})
 	})
 }

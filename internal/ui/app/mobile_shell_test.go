@@ -7,6 +7,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/app"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -93,5 +94,130 @@ func TestMobileBackReturnsToOrigin(t *testing.T) {
 	tt.Frame()
 	if st.ActiveRoute.Peek() != state.RouteServers {
 		t.Fatalf("Back left the terminal for %v, want servers", st.ActiveRoute.Peek())
+	}
+}
+
+func TestMobileTabSelectionIncludesLabel(t *testing.T) {
+	st := newTestAppState(t)
+	tt := ui.NewTester(func() { app.Shell(st, stubPages()) }, 320, 640)
+	defer tt.Close()
+	for _, glass := range []bool{true, false} {
+		if err := st.SetMobileGlass(glass); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		for _, label := range []string{"Snippets", "Servers", "Home"} {
+			r, ok := tt.Find(label)
+			if !ok || r.W < theme.TouchTarget || r.H < theme.TouchTarget {
+				t.Fatalf("invalid tab target for %s: %v", label, r)
+			}
+			// Tap below the icon highlight, on the label.
+			tt.ClickAt(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H - 10})
+			tt.Frame()
+			for _, tab := range []string{"Home", "Servers", "Sessions", "Snippets", "More"} {
+				if tt.Checked(tab) != (tab == label) {
+					t.Fatalf("glass=%v: unexpected selection for %s after tapping %s", glass, tab, label)
+				}
+			}
+		}
+	}
+}
+
+func TestMobileTabSelectionAfterRotation(t *testing.T) {
+	st := newTestAppState(t)
+	st.Navigate(state.RouteSnippets)
+	tt := ui.NewTester(func() { app.Shell(st, stubPages()) }, 390, 844)
+	defer tt.Close()
+	tt.Frame()
+	for _, size := range []ui.Size{{Width: 844, Height: 390}, {Width: 568, Height: 320}, {Width: 510, Height: 320}, {Width: 390, Height: 844}} {
+		tt.Resize(size.Width, size.Height)
+		tt.Frame()
+		if !tt.Checked("Snippets") {
+			t.Fatalf("lost active tab at %v", size)
+		}
+		for _, label := range []string{"Servers", "Snippets"} {
+			r, ok := tt.Find(label)
+			if !ok || r.H < theme.TouchTarget || r.W < theme.TouchTarget {
+				t.Fatalf("%s at %v: invalid target %v", label, size, r)
+			}
+			// The slot stays tappable even outside the inset highlight.
+			tt.ClickAt(ui.Point{X: r.X + r.W/2, Y: r.Y + 2})
+			tt.Frame()
+			if !tt.Checked(label) {
+				t.Fatalf("%s missed an edge tap at %v", label, size)
+			}
+		}
+	}
+}
+
+func TestMobileGlassFollowsDeviceAndAccessibility(t *testing.T) {
+	st := newTestAppState(t)
+	tt := ui.NewTester(func() { app.Shell(st, stubPages()) }, 360, 740)
+	defer tt.Close()
+	margin := func() float32 {
+		tt.Frame()
+		tab, ok := tt.Find("More")
+		if !ok {
+			t.Fatal("More tab missing")
+		}
+		return 360 - tab.X - tab.W
+	}
+	glass := margin()
+	tt.SetPreferences(ui.Preferences{ReduceTransparency: true})
+	solid := margin()
+	if glass <= solid {
+		t.Fatalf("expected inset glass navigation, got %v vs %v", glass, solid)
+	}
+	tt.SetPreferences(ui.Preferences{HighContrast: true})
+	if margin() != solid {
+		t.Fatal("high contrast should disable glass")
+	}
+	tt.SetPreferences(ui.Preferences{})
+	if margin() != glass {
+		t.Fatal("glass was not restored")
+	}
+	if err := st.SetMobileGlass(false); err != nil {
+		t.Fatal(err)
+	}
+	if margin() != solid {
+		t.Fatal("local override ignored")
+	}
+	if err := st.SetMobileGlass(true); err != nil {
+		t.Fatal(err)
+	}
+	if margin() != glass {
+		t.Fatal("glass toggle failed")
+	}
+}
+
+// A command can run on a single tap. Even the gaps outside the capsule
+// must intercept taps instead of passing them through to the list.
+func TestMobileGlassBarShieldsUnderlyingActions(t *testing.T) {
+	st := newTestAppState(t)
+	st.Navigate(state.RouteSnippets)
+	pages := stubPages()
+	taps := 0
+	pages.Snippets = func(*state.AppState) ui.Element {
+		return ui.ButtonBase().Label("Underlying action").Style(s.Width(s.Fill), s.Height(s.Fill)).OnClick(func() { taps++ })
+	}
+	tt := ui.NewTester(func() { app.Shell(st, pages) }, 360, 740)
+	defer tt.Close()
+	tt.Frame()
+	tt.ClickAt(ui.Point{X: 180, Y: 500})
+	if taps != 1 {
+		t.Fatal("test action is not reachable")
+	}
+	for _, p := range []ui.Point{{X: 5, Y: 700}, {X: 160, Y: 736}, {X: 355, Y: 700}} {
+		tt.ClickAt(p)
+	}
+	if taps != 1 {
+		t.Fatal("tap outside capsule reached an underlying action")
+	}
+	if err := tt.Click("Servers"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if st.ActiveRoute.Peek() != state.RouteServers || taps != 1 {
+		t.Fatal("navigation tap did not reach the tab exclusively")
 	}
 }

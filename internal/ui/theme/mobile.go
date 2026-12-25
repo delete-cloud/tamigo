@@ -3,6 +3,7 @@ package theme
 import (
 	"sync"
 
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -69,21 +70,42 @@ type BackNav struct {
 	Go    func()
 }
 
-type mobileBack struct {
-	nav     BackNav
-	visible func() bool
+type mobileChrome struct {
+	nav         BackNav
+	visible     func() bool
+	glass       func() bool
+	bottomInset func() float32
 }
 
-var mobileBacks sync.Map // *ui.Context -> *mobileBack
+var mobileWindows sync.Map // *ui.Context -> *mobileChrome
 
-// ProvideMobileBack makes nav the back target of the page headers in the
-// current window while visible reports true, so that the shell's navigation
-// and the page share one header instead of stacking two.
-func ProvideMobileBack(nav BackNav, visible func() bool) {
+// ProvideMobileChrome shares the current window's back target, material
+// preference and floating navigation inset with its pages.
+func ProvideMobileChrome(nav BackNav, visible, glassOn func() bool, bottomInset func() float32) {
 	key := ui.Current()
-	mine := &mobileBack{nav: nav, visible: visible}
-	mobileBacks.Store(key, mine)
-	ui.OnCleanup(func() { mobileBacks.CompareAndDelete(key, mine) })
+	mine := &mobileChrome{nav: nav, visible: visible, glass: glassOn, bottomInset: bottomInset}
+	mobileWindows.Store(key, mine)
+	ui.OnCleanup(func() { mobileWindows.CompareAndDelete(key, mine) })
+}
+
+// GlassAllowed follows live accessibility changes.
+func GlassAllowed() bool {
+	p := ui.Current().Preferences()
+	return !p.ReduceTransparency && !p.HighContrast
+}
+
+// MobileGlass is scoped to a particular window, including when the desktop
+// shell replaces the phone layout after a resize.
+func MobileGlass() bool {
+	v, ok := mobileWindows.Load(ui.Current())
+	return ok && v.(*mobileChrome).glass()
+}
+
+func mobileBodyPadding() float32 {
+	if v, ok := mobileWindows.Load(ui.Current()); ok {
+		return S6 + v.(*mobileChrome).bottomInset()
+	}
+	return S6
 }
 
 // CompactBar customises a ToolbarSpec's phone header. Zero fields fall back
@@ -94,7 +116,7 @@ type CompactBar struct {
 	TitleMenu func(m *ui.Menu) // makes the title a menu button
 	Back      *BackNav         // overrides the shell's back target
 	Trailing  func()           // replaces Trailing
-	Below     func()           // extra row under the header and its search field
+	Filters   func()           // first row of the scrolling list, below the fixed search field
 }
 
 var (
@@ -147,7 +169,7 @@ var (
 )
 
 // mobileHeader renders a page's phone header: back, title and actions on one
-// line, then the full-width search field and the extra row.
+// line, then the full-width search field.
 func mobileHeader(spec ToolbarSpec) {
 	bar := CompactBar{}
 	if spec.Compact != nil {
@@ -155,8 +177,8 @@ func mobileHeader(spec ToolbarSpec) {
 	}
 	back, showBack := bar.Back, func() bool { return true }
 	if back == nil {
-		if v, ok := mobileBacks.Load(ui.Current()); ok {
-			shell := v.(*mobileBack)
+		if v, ok := mobileWindows.Load(ui.Current()); ok {
+			shell := v.(*mobileChrome)
 			back, showBack = &shell.nav, shell.visible
 		} else {
 			showBack = func() bool { return false }
@@ -202,9 +224,6 @@ func mobileHeader(spec ToolbarSpec) {
 			ui.Box().Style(s.Width(s.Fill), s.PaddingX(S4), s.PaddingBottom(S2)).Children(func() {
 				SearchField(spec.Search, searchPrompt(spec), 0)
 			})
-		}
-		if bar.Below != nil {
-			bar.Below()
 		}
 	})
 }
@@ -302,7 +321,12 @@ func mobilePrimary(act *ToolbarAction) {
 		s.TextColor(COnAccent),
 		s.Cursor(s.CursorPointer),
 		s.Pressed(s.Opacity(0.85)),
-	).Children(func() { Icon(act.Icon, 20, COnAccent) })
+	).MaterialFunc(func() ui.Material {
+		if MobileGlass() {
+			return glass.Glass{Tint: CAccentSolid, Interactive: true}
+		}
+		return nil
+	}).Children(func() { Icon(act.Icon, 20, COnAccent) })
 	if act.OnClick != nil {
 		btn.OnClick(act.OnClick)
 	}
@@ -358,6 +382,9 @@ func Chip[V ui.StringValue](label V, icon IconName, selected func() bool, onClic
 		s.Background(func() s.Color {
 			if selected() {
 				return CAccentSolid
+			}
+			if MobileGlass() {
+				return s.LightDark(white(.72), white(.10))
 			}
 			return CFill7
 		}),

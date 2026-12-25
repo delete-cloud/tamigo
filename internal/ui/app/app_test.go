@@ -24,6 +24,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/terminal"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/delete-cloud/tamigo/internal/ui/vault"
+	"github.com/egoist/mygo/plugins/biometrics"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -808,4 +809,45 @@ func saveSnap(t *testing.T, dir, name string, tt *ui.Tester) {
 		t.Fatalf("encode %s: %v", p, err)
 	}
 	_ = f.Close()
+}
+
+func TestPhoneLockSafeAreaAndCancel(t *testing.T) {
+	st := newTestAppState(t)
+	if err := st.SetLocale(i18n.LocaleZHCN); err != nil {
+		t.Fatal(err)
+	}
+	st.SetLocked(true)
+	reason := make(chan string, 1)
+	tt := ui.NewTester(func() {
+		app.ShellWithAuth(st, stubPages(), func(_ context.Context, prompt string) error { reason <- prompt; return biometrics.ErrCanceled })
+	}, 360, 800)
+	defer tt.Close()
+	tt.SetInsets(42, 0, 34, 0)
+	tt.Frame()
+	btn, ok := tt.Find("解锁")
+	if !ok || btn.Center().Y < 600 || btn.Y+btn.H > 766 || btn.W < 280 {
+		t.Fatalf("unlock outside thumb area: %v", btn)
+	}
+	if err := tt.Click("解锁"); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-reason; got != "解锁 Tamigo" {
+		t.Fatal("unexpected prompt", got)
+	}
+	for range 30 {
+		tt.Frame()
+		if tt.HasExactText("解锁") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !st.Locked.Peek() || !tt.HasExactText("解锁") || strings.Contains(strings.Join(tt.Texts(), ""), "canceled") {
+		t.Fatal("cancel must leave a clean, locked retry screen")
+	}
+	tt.Resize(800, 360)
+	tt.SetInsets(0, 40, 20, 40)
+	tt.Frame()
+	if rect, ok := tt.Find("解锁"); !ok || rect.Y < 0 || rect.Y+rect.H > 340 {
+		t.Fatalf("landscape unlock clipped: %v", rect)
+	}
 }

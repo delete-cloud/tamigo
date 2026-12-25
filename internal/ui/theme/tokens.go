@@ -27,11 +27,11 @@ const (
 	S5 float32 = 20
 	S6 float32 = 24
 
-	SpaceXS  = S1
-	SpaceSM  = S2
-	SpaceMD  = S3
-	SpaceLG  = S4
-	SpaceXL  = S6
+	SpaceXS          = S1
+	SpaceSM          = S2
+	SpaceMD          = S3
+	SpaceLG          = S4
+	SpaceXL          = S6
 	Space2XL float32 = 32
 )
 
@@ -80,13 +80,13 @@ const (
 	FontPageTitle  float32 = 26
 	FontMetricXL   float32 = 32
 
-	FontXS   = FontCaption
-	FontSM   = FontCode
-	FontBase = FontBody
+	FontXS           = FontCaption
+	FontSM           = FontCode
+	FontBase         = FontBody
 	FontMD   float32 = 15
-	FontLG   = FontSheetTitle
+	FontLG           = FontSheetTitle
 	FontXL   float32 = 22
-	Font2XL  = FontPageTitle
+	Font2XL          = FontPageTitle
 )
 
 // CapsTracking is the letter spacing of caption caps (0.04em of 11pt).
@@ -166,6 +166,10 @@ var (
 	CFill16         = primary(0.16)
 	CSegTrack       = primary(0.088)
 	CSegDivider     = primary(0.26)
+
+	// Phone snippet previews and editors are reading surfaces.
+	CSnippetBg = s.LightDark(hex("#F3F4F8"), hex("#17181C"))
+	CSnippetFg = s.LightDark(hex("#1D1D1F"), hex("#E6E7EA"))
 
 	// Terminal surface in both themes.
 	CTerminalBg     = s.LightDark(hex("#16171A"), hex("#121316"))

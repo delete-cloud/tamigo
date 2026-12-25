@@ -554,6 +554,9 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 	if stA1.MCPEnabled() {
 		t.Fatal("MCPEnabled should default to false (opt-in) on fresh vault")
 	}
+	if err := stA1.SetMobileGlass(false); err != nil {
+		t.Fatal(err)
+	}
 	if err := stA1.SetMCPEnabled(true); err != nil {
 		t.Fatalf("SetMCPEnabled(true): %v", err)
 	}
@@ -593,6 +596,9 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 		t.Fatalf("NewAppState A2: %v", err)
 	}
 	defer stA2.Close()
+	if !stA2.Preferences.Peek().MobileGlassDisabled {
+		t.Fatal("mobile material preference did not persist across restart")
+	}
 	if !stA2.MCPEnabled() {
 		t.Fatal("MCPEnabled=true did not persist across restart")
 	}
@@ -627,6 +633,9 @@ func TestSyncPreferencesAcrossDevicesAndLocalFlagsPersist(t *testing.T) {
 	}
 	if gotPrefs.TerminalFontSize != 16 || !gotPrefs.ShowHiddenFiles {
 		t.Fatalf("synced preferences not applied on Device B: %+v", gotPrefs)
+	}
+	if gotPrefs.MobileGlassDisabled {
+		t.Fatal("mobile glass preference must stay local")
 	}
 	if devB.BiometricLockEnabled() {
 		t.Fatal("device-local BiometricLock must not leak across devices via sync")
@@ -1571,8 +1580,10 @@ func TestC2ExhaustedCASBudgetPersistsPendingStampsAcrossRestart(t *testing.T) {
 	}
 
 	st2, err := NewAppState(Options{
-		Vault:           v2,
-		OpenStore:       func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) { return nonClosingStore{sharedMem}, nil },
+		Vault: v2,
+		OpenStore: func(domain.BackupProfile, domain.BackupSecret) (backup.ObjectStore, error) {
+			return nonClosingStore{sharedMem}, nil
+		},
 		Debounce:        25 * time.Millisecond,
 		ApprovalTimeout: 2 * time.Second,
 	})

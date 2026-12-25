@@ -66,6 +66,11 @@ func walkPhone(t *testing.T, p phone, outDir string) {
 		}
 	}
 
+	for i := range 8 {
+		if err := st.SaveSnippet(domain.Snippet{ID: uuid.New(), Name: fmt.Sprintf("Example %d", i), Group: "Examples", Code: "uptime"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	th := theme.Light()
 	if p.dark {
 		th = theme.Dark()
@@ -103,13 +108,58 @@ func walkPhone(t *testing.T, p phone, outDir string) {
 		}
 	}
 
+	// Home has a custom grid. Servers and Snippets share PageScaffold. The
+	// filters must travel with the list and the title must remain reachable.
+	checkFilters := func(title string) {
+		t.Helper()
+		if p.width > p.height || p.locale != i18n.LocaleEN {
+			return
+		}
+		header, ok := tt.Find(title)
+		all, found := tt.Find("All")
+		if !ok || !found {
+			t.Fatalf("%s: header or filter missing", title)
+		}
+		anchor := ui.Point{X: p.width / 2, Y: p.height / 2}
+		tt.Scroll(anchor, 0, 160)
+		tt.Advance(400 * time.Millisecond)
+		tt.Frame()
+		shot(strings.ToLower(title) + "-scrolled")
+		moved, visible := tt.Find("All")
+		fixed, ok := tt.Find(title)
+		if !ok || fixed.Y != header.Y || (visible && moved.Y+moved.H > all.Y) {
+			t.Fatalf("%s after scroll: title %v -> %v, filters %v -> %v", title, header, fixed, all, moved)
+		}
+		if title == "Snippets" {
+			tt.Scroll(anchor, 0, 10000)
+			shot("snippets-end")
+			tab, found := tt.Find("More")
+			var bottom float32
+			for _, n := range tt.Access().Nodes {
+				if n.Label == "Batch Run" && n.Bounds.H > 0 {
+					bottom = max(bottom, float32(n.Bounds.Y+n.Bounds.H))
+				}
+			}
+			if !found || bottom == 0 || bottom > tab.Y {
+				t.Fatalf("last command button bottom %v, tab %v", bottom, tab)
+			}
+		}
+		tt.Scroll(anchor, 0, -10000)
+		tt.Advance(400 * time.Millisecond)
+		tt.Frame()
+		if back, ok := tt.Find("All"); !ok || back.Y != all.Y {
+			t.Fatalf("%s filters did not return: %v -> %v", title, all, back)
+		}
+	}
 	shot("home")
+	checkFilters("Home")
 	jp := jpID
 	st.SelectMachine(&jp)
 	shot("home-inspector")
 	st.SelectMachine(nil)
 	st.Navigate(state.RouteServers)
 	shot("servers")
+	checkFilters("Servers")
 	servers.OpenEditor(st, &jp)
 	shot("server-editor")
 	st.CloseServerEditor()
@@ -119,6 +169,9 @@ func walkPhone(t *testing.T, p phone, outDir string) {
 	for _, r := range []state.Route{state.RouteIdentities, state.RouteSnippets, state.RoutePortForward, state.RouteFiles, state.RouteTerminal} {
 		st.Navigate(r)
 		shot(string(r))
+		if r == state.RouteSnippets {
+			checkFilters("Snippets")
+		}
 	}
 	st.OpenMonitorForMachine(jpID)
 	shot("monitor")
@@ -131,4 +184,6 @@ func walkPhone(t *testing.T, p phone, outDir string) {
 	st.ShowToast("Connection to the server was closed by the remote host", theme.ToneDanger)
 	st.Navigate(state.RouteHome)
 	shot("toast")
+	st.SetLocked(true)
+	shot("lock")
 }

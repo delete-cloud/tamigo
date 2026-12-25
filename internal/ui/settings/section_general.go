@@ -89,7 +89,20 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 		}
 	})
 
-	// Group 1: Appearance & Language
+	if compactSettings() {
+		mobileAppearance(app, loc, appearanceSig, localeSig)
+		return
+	}
+	var glass func()
+	if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+		glass = func() {
+			renderPrefSwitchRow(app, loc,
+				"Frosted glass", "毛玻璃窗口效果",
+				"Your desktop shows through the window and cards, blurred.", "窗口背景与卡片呈现通透的毛玻璃模糊效果。",
+				func(p domain.Preferences) bool { return p.FrostedGlass },
+				func(p *domain.Preferences, v bool) { p.FrostedGlass = v })
+		}
+	}
 	renderGroup(
 		trLoc(loc, "Appearance & Language", "外观与语言"),
 		nil,
@@ -106,13 +119,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				},
 			)
 		},
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Frosted glass", "毛玻璃窗口效果",
-				"Your desktop shows through the window and cards, blurred.", "窗口背景与卡片呈现通透的毛玻璃模糊效果。",
-				func(p domain.Preferences) bool { return p.FrostedGlass },
-				func(p *domain.Preferences, v bool) { p.FrostedGlass = v })
-		},
+		glass,
 		func() {
 			theme.FormRow(
 				trLoc(loc, "Language", "界面语言"),
@@ -126,8 +133,9 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 			)
 		},
 	)
+}
 
-	// Group 2: Terminal & Files
+func renderTerminalSection(app *state.AppState, loc i18n.Locale) {
 	termThemeSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).Theme)
 	ui.Watch(func() string {
 		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).Theme
@@ -191,7 +199,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 		}
 	})
 
-	terminalRows := []func(){
+	displayRows := []func(){
 		func() {
 			renderPrefStepperRow(app, loc,
 				"Terminal font size", "终端字号",
@@ -201,7 +209,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				func(p *domain.Preferences, v int) { p.TerminalFontSize = v })
 		},
 		func() {
-			theme.FormRow(
+			preferenceRow(
 				trLoc(loc, "Terminal theme", "终端配色主题"),
 				trLoc(loc, "Color scheme applied to Ghostty terminal views (updates open tabs immediately).", "Ghostty 终端使用的配色方案（立即应用到已打开标签页）。"),
 				func() {
@@ -225,8 +233,8 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 		},
 	}
 	if runtime.GOOS != "ios" && runtime.GOOS != "android" {
-		terminalRows = append(terminalRows, func() {
-			theme.FormRow(
+		displayRows = append(displayRows, func() {
+			preferenceRow(
 				trLoc(loc, "Minimum contrast", "终端最小对比度"),
 				trLoc(loc, "Raise readability of low-contrast ANSI text against its background (updates open tabs immediately).", "自动提升低对比度 ANSI 文本相对背景的可读性（立即应用到已打开标签页）。"),
 				func() {
@@ -235,14 +243,14 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 						{Value: 1.5, Label: "1.5"},
 						{Value: 3, Label: "3.0"},
 						{Value: 4.5, Label: "4.5"},
-					}, false)
+					}, compactSettings())
 				},
 			)
 		})
 	}
-	terminalRows = append(terminalRows,
+	displayRows = append(displayRows,
 		func() {
-			theme.FormRow(
+			preferenceRow(
 				trLoc(loc, "Cursor style", "终端光标样式"),
 				trLoc(loc, "Cursor shape for new terminal sessions (Block, Bar, or Underline).", "新建终端会话的光标形状（方块、竖线或下划线）。"),
 				func() {
@@ -250,10 +258,12 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 						{Value: domain.TerminalCursorBlock, Label: trLoc(loc, "Block", "方块")},
 						{Value: domain.TerminalCursorBar, Label: trLoc(loc, "Bar", "竖线")},
 						{Value: domain.TerminalCursorUnderline, Label: trLoc(loc, "Underline", "下划线")},
-					}, false)
+					}, compactSettings())
 				},
 			)
 		},
+	)
+	terminalRows := []func(){
 		func() {
 			renderPrefSwitchRow(app, loc,
 				"Copy on select", "选中即复制",
@@ -278,7 +288,7 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 					})
 				})
 		},
-	)
+	}
 	if runtime.GOOS == "darwin" {
 		terminalRows = append(terminalRows, func() {
 			renderPrefSwitchRow(app, loc,
@@ -315,16 +325,16 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				func(p *domain.Preferences, v bool) { p.ShowHiddenFiles = v })
 		},
 	)
-	renderGroup(
-		trLoc(loc, "Terminal & Files", "终端与文件"),
-		nil,
-		terminalRows...,
-	)
+	if compactSettings() {
+		renderGroup(trLoc(loc, "Terminal", "终端"), nil, displayRows...)
+		renderGroup(trLoc(loc, "Sessions & files", "会话与文件"), nil, terminalRows...)
+	} else {
+		renderGroup(trLoc(loc, "Terminal & Files", "终端与文件"), nil, append(displayRows, terminalRows...)...)
+	}
+}
 
-	// Group 3: Monitor & Security
-	renderGroup(
-		trLoc(loc, "Monitor & Security", "监控与安全"),
-		nil,
+func renderSecuritySection(app *state.AppState, loc i18n.Locale) {
+	monitor := []func(){
 		func() {
 			renderPrefSwitchRow(app, loc,
 				"Live server status", "开启实时服务器监控",
@@ -340,79 +350,85 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 				func(p domain.Preferences) int { return p.MonitorIntervalSeconds },
 				func(p *domain.Preferences, v int) { p.MonitorIntervalSeconds = v })
 		},
-		func() {
-			if runtime.GOOS == "ios" || runtime.GOOS == "android" {
-				bioSig := ui.NewSignal(app.BiometricLock.Peek())
-				bioVerifying := ui.NewSignal(false)
-				ui.Watch(app.BiometricLock.Get, func(want, _ bool) {
-					if bioSig.Peek() != want {
-						bioSig.Set(want)
-					}
-				})
-				theme.FormRow(
-					trLoc(loc, "App & Biometric Lock", "应用与生物识别锁定"),
-					trLoc(loc, "Require Face ID / Touch ID / BiometricPrompt on launch and when returning to the app.", "启动和切回前台时要求 Face ID / Touch ID / 生物识别验证。"),
-					func() {
-						ui.Row().Style(rowCenterGapStyle).Children(func() {
-							ui.Switch(bioSig, "").Label("Biometric Lock").OnChange(func() {
-								next := bioSig.Peek()
-								if !next {
-									if err := app.SetBiometricLockEnabled(false); err != nil {
-										bioSig.Set(true)
-										app.ShowToast(err.Error(), theme.ToneDanger)
-									}
-									return
+	}
+	lock := func() {
+		if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+			bioSig := ui.NewSignal(app.BiometricLock.Peek())
+			bioVerifying := ui.NewSignal(false)
+			ui.Watch(app.BiometricLock.Get, func(want, _ bool) {
+				if bioSig.Peek() != want {
+					bioSig.Set(want)
+				}
+			})
+			preferenceRow(
+				trLoc(loc, "App & Biometric Lock", "应用与生物识别锁定"),
+				trLoc(loc, "Verify your identity when opening or returning to Tamigo.", "启动或切回 Tamigo 时验证身份。"),
+				func() {
+					ui.Row().Style(rowCenterGapStyle).Children(func() {
+						ui.Switch(bioSig, "").Label(trLoc(loc, "Biometric Lock", "生物识别锁定")).Style(theme.TouchSwitch).OnChange(func() {
+							next := bioSig.Peek()
+							if !next {
+								if err := app.SetBiometricLockEnabled(false); err != nil {
+									bioSig.Set(true)
+									app.ShowToast(err.Error(), theme.ToneDanger)
 								}
-								if bioVerifying.Peek() {
-									bioSig.Set(app.BiometricLock.Peek())
-									return
-								}
-								uiCtx := ui.Current()
-								bioVerifying.Set(true)
-								// Keep switch reverted until live availability + biometric auth succeed.
-								bioSig.Set(false)
-								go func() {
-									ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-									defer cancel()
-									err := enableBiometricLockWithVerification(ctx, app, uiapp.BiometricsAvailable, uiapp.AuthenticateLock)
-									uiCtx.Post(func() {
-										bioVerifying.Set(false)
-										if err != nil {
-											bioSig.Set(false)
-											if errors.Is(err, errBiometricsUnavailable) || errors.Is(err, errors.ErrUnsupported) {
-												app.ShowToast(trNow(app,
-													"Biometric lock is unavailable on this device (requires iOS Face ID/Touch ID or Android 9+ with screen lock).",
-													"当前设备不支持或未设置生物识别/锁屏密码（需 iOS Face ID/Touch ID 或 Android 9+）。",
-												), theme.ToneDanger)
-												return
-											}
-											app.ShowToast(trNow(app, "Biometric verification failed: ", "生物识别验证失败：")+err.Error(), theme.ToneDanger)
+								return
+							}
+							if bioVerifying.Peek() {
+								bioSig.Set(app.BiometricLock.Peek())
+								return
+							}
+							uiCtx := ui.Current()
+							bioVerifying.Set(true)
+							// Keep switch reverted until live availability + biometric auth succeed.
+							bioSig.Set(false)
+							go func() {
+								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+								defer cancel()
+								err := enableBiometricLockWithVerification(ctx, app, uiapp.BiometricsAvailable, uiapp.AuthenticateLock)
+								uiCtx.Post(func() {
+									bioVerifying.Set(false)
+									if err != nil {
+										bioSig.Set(false)
+										if errors.Is(err, errBiometricsUnavailable) || errors.Is(err, errors.ErrUnsupported) {
+											app.ShowToast(trNow(app,
+												"Biometric lock is unavailable on this device (requires iOS Face ID/Touch ID or Android 9+ with screen lock).",
+												"当前设备不支持或未设置生物识别/锁屏密码（需 iOS Face ID/Touch ID 或 Android 9+）。",
+											), theme.ToneDanger)
 											return
 										}
-										bioSig.Set(true)
-										app.ShowToast(trNow(app, "Biometric lock enabled", "已开启生物识别应用锁定"), theme.ToneOK)
-									})
-								}()
-							})
-							ui.Show(app.BiometricLock.Get, func() {
-								theme.SmallButton(trLoc(loc, "Lock Now", "立即锁定"), theme.ButtonSecondary, func() {
-									app.SetLocked(true)
+										app.ShowToast(trNow(app, "Biometric verification failed: ", "生物识别验证失败：")+err.Error(), theme.ToneDanger)
+										return
+									}
+									bioSig.Set(true)
+									app.ShowToast(trNow(app, "Biometric lock enabled", "已开启生物识别应用锁定"), theme.ToneOK)
 								})
+							}()
+						})
+						ui.Show(app.BiometricLock.Get, func() {
+							theme.SmallButton(trLoc(loc, "Lock Now", "立即锁定"), theme.ButtonSecondary, func() {
+								app.SetLocked(true)
 							})
 						})
-					},
-				)
-				return
-			}
-			theme.FormRow(
-				trLoc(loc, "App & Biometric Lock", "应用与生物识别锁定"),
-				trLoc(loc, "Biometric app lock is available on iOS and Android devices.", "生物识别应用锁定仅在 iOS 和 Android 移动设备上可用。"),
-				func() {
-					theme.Tag(trLoc(loc, "Mobile Only", "仅移动端可用"), theme.IconSmartphone, theme.TagNeutral)
+					})
 				},
 			)
-		},
-	)
+			return
+		}
+		preferenceRow(
+			trLoc(loc, "App & Biometric Lock", "应用与生物识别锁定"),
+			trLoc(loc, "Biometric app lock is available on iOS and Android devices.", "生物识别应用锁定仅在 iOS 和 Android 移动设备上可用。"),
+			func() {
+				theme.Tag(trLoc(loc, "Mobile Only", "仅移动端可用"), theme.IconSmartphone, theme.TagNeutral)
+			},
+		)
+	}
+	if compactSettings() {
+		renderGroup(trLoc(loc, "App security", "应用安全"), nil, lock)
+		renderGroup(trLoc(loc, "Live monitoring", "实时监控"), nil, monitor...)
+	} else {
+		renderGroup(trLoc(loc, "Monitor & Security", "监控与安全"), nil, append(monitor, lock)...)
+	}
 }
 
 func renderPrefSwitchRow(
@@ -431,7 +447,7 @@ func renderPrefSwitchRow(
 		}
 	})
 	theme.FormRow(trLoc(loc, titleEN, titleZH), trLoc(loc, descEN, descZH), func() {
-		ui.Switch(sig, "").Label(titleEN).OnChange(func() {
+		ui.Switch(sig, "").Label(trLoc(loc, titleEN, titleZH)).Style(theme.TouchSwitch).OnChange(func() {
 			next := sig.Peek()
 			if err := app.UpdatePreferences(func(p *domain.Preferences) {
 				set(p, next)
@@ -451,7 +467,7 @@ func renderPrefStepperRow(
 	get func(domain.Preferences) int,
 	set func(*domain.Preferences, int),
 ) {
-	theme.FormRow(trLoc(loc, titleEN, titleZH), trLoc(loc, descEN, descZH), func() {
+	preferenceRow(trLoc(loc, titleEN, titleZH), trLoc(loc, descEN, descZH), func() {
 		ui.Row().Style(rowCenterGapStyle).Children(func() {
 			theme.SmallButton("-", theme.ButtonSecondary, func() {
 				cur := get(app.Preferences.Peek())
@@ -459,7 +475,7 @@ func renderPrefStepperRow(
 					return
 				}
 				_ = app.UpdatePreferences(func(p *domain.Preferences) { set(p, cur-step) })
-			})
+			}).Label(trLoc(loc, "Decrease "+titleEN, "减小"+titleZH))
 			ui.Text(func() string {
 				return fmt.Sprintf("%d %s", get(app.Preferences.Get()), unit)
 			}).Style(theme.FCode, theme.FTabular, s.MinWidth(46), s.TextAlign(s.Center))
@@ -469,7 +485,7 @@ func renderPrefStepperRow(
 					return
 				}
 				_ = app.UpdatePreferences(func(p *domain.Preferences) { set(p, cur+step) })
-			})
+			}).Label(trLoc(loc, "Increase "+titleEN, "增大"+titleZH))
 		})
 	})
 }
@@ -799,11 +815,15 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 	})
 }
 
-func renderAboutSection(app *state.AppState, loc i18n.Locale) {
-	appVer := CurrentAppVersion
+func displayedVersion(app *state.AppState) string {
 	if app != nil && strings.TrimSpace(app.AppVersion()) != "" {
-		appVer = strings.TrimPrefix(strings.TrimSpace(app.AppVersion()), "v")
+		return strings.TrimPrefix(strings.TrimSpace(app.AppVersion()), "v")
 	}
+	return CurrentAppVersion
+}
+
+func renderAboutSection(app *state.AppState, loc i18n.Locale) {
+	appVer := displayedVersion(app)
 
 	// Hero Tamigo identity card (64×64 squircle icon, Tamigo 18pt bold, version mono).
 	theme.Card(func() {
