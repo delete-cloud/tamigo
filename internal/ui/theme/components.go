@@ -649,7 +649,7 @@ func ToolbarPrimary(title string, icon IconName, onClick func()) ui.Element {
 		s.Pressed(s.Opacity(0.85)),
 	).Children(func() {
 		if icon != "" {
-			Icon(icon, 12, COnAccent)
+			Icon(icon, 11, COnAccent)
 		}
 		ui.Text(title).Style(
 			s.FontSize(12.5),

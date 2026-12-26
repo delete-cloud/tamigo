@@ -246,6 +246,10 @@ func TestOpenDALWizardSecretMaskingAndSchemeSwitching(t *testing.T) {
 	defer tt.Close()
 	tt.SetScale(2)
 	tt.Frame()
+	if err := tt.Click("OpenDAL Backup"); err != nil {
+		t.Fatalf("Click(OpenDAL Backup): %v", err)
+	}
+	tt.Frame()
 
 	texts := tt.Texts()
 	if !hasTextContaining(texts, "Cloudflare R2 Primary") {
@@ -360,15 +364,16 @@ func TestOpenDALPassphraseStatusAcrossNavigation(t *testing.T) {
 				return nil
 			}
 		}
+		click("OpenDAL Backup")
 		first := pendingRead()
-		click("Appearance")
+		click("General")
 		click("OpenDAL Backup")
 		pendingRead() <- errors.New("private backend detail")
 		check("Status unavailable")
 		if hasTextContaining(tt.Texts(), "private backend detail") || slices.Contains(tt.Texts(), "Not Set") {
 			t.Fatal("failed status read exposed details or reported a missing passphrase")
 		}
-		click("Appearance")
+		click("General")
 		click("OpenDAL Backup")
 		beforeSave := pendingRead()
 		click("Generate 6×4 Passphrase")
@@ -422,6 +427,10 @@ func TestOpenDALTestConnectionSyncNowAndSevenToggles(t *testing.T) {
 	tt := ui.NewTester(view, 1280, 2200)
 	defer tt.Close()
 	tt.SetScale(2)
+	tt.Frame()
+	if err := tt.Click("OpenDAL Backup"); err != nil {
+		t.Fatalf("Click(OpenDAL Backup): %v", err)
+	}
 	tt.Frame()
 
 	// Generate & save E2EE passphrase via UI buttons.
@@ -614,9 +623,9 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 	defer tt.Close()
 	tt.Frame()
 
-	// 1. SSH & Known Hosts -> Forget.
-	if err := tt.Click("SSH & Known Hosts"); err != nil {
-		t.Fatalf("Click(SSH & Known Hosts): %v", err)
+	// 1. Connection -> SSH & Known Hosts -> Forget.
+	if err := tt.Click("Connection"); err != nil {
+		t.Fatalf("Click(Connection): %v", err)
 	}
 	tt.Frame()
 	if !hasTextContaining(tt.Texts(), "[bastion.example.com]:22") {
@@ -657,9 +666,9 @@ func TestKnownHostsForgetMCPApprovalRevokeAndLiveI18N(t *testing.T) {
 		t.Fatalf("expected activities cleared, still have %d", len(app.Activities.Peek()))
 	}
 
-	// 3. Appearance -> Theme Segmented + Live EN <-> zh-CN switching.
-	if err := tt.Click("Appearance"); err != nil {
-		t.Fatalf("Click(Appearance): %v", err)
+	// 3. General -> Theme Segmented + Live EN <-> zh-CN switching.
+	if err := tt.Click("General"); err != nil {
+		t.Fatalf("Click(General): %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("Dark"); err != nil {
@@ -896,8 +905,8 @@ func TestMobileSettingsLanguageAndGrouping(t *testing.T) {
 		}
 		tt.Resize(1180, 850)
 		tt.Frame()
-		if !tt.HasExactText("主题模式") || !tt.HasExactText("终端字号") {
-			t.Fatal("desktop appearance settings not restored")
+		if !tt.HasExactText("字体") || tt.HasExactText("终端字号") {
+			t.Fatal("desktop text settings not restored")
 		}
 		assertNoReactiveBugs(t, tt)
 	}

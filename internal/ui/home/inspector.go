@@ -3,6 +3,7 @@ package home
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -125,7 +126,11 @@ func inspectorDesktopWidth(pageWidth float32) float32 {
 	if pageWidth <= 0 {
 		return theme.InspectorWidth
 	}
-	avail := pageWidth - theme.StatusCardMinWidth - theme.S4*2
+	pageW := float32(math.Round(float64(pageWidth)))
+	if pageW < 600 {
+		pageW = 600
+	}
+	avail := pageW - theme.StatusCardMinWidth - theme.S4*2
 	if avail < 300 {
 		avail = 300
 	}
@@ -135,7 +140,7 @@ func inspectorDesktopWidth(pageWidth float32) float32 {
 	return avail
 }
 
-func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore, clock *telemetryClock, machineID uuid.UUID, compact bool) {
+func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore, clock *telemetryClock, machineID uuid.UUID, compact bool, pageWidthFn func() float32) {
 	closeInspector := func() {
 		is.confirmKillPID.Set(0)
 		app.SelectMachine(nil)
@@ -187,10 +192,17 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 	} else {
 		outerAttrs = append(outerAttrs,
 			s.Width(func() s.Length {
-				return s.Length(inspectorDesktopWidth(ui.Current().Size().Get().Width))
+				pw := float32(0)
+				if pageWidthFn != nil {
+					pw = pageWidthFn()
+				}
+				if pw <= 0 {
+					pw = ui.Current().Size().Get().Width
+				}
+				return s.Length(inspectorDesktopWidth(pw))
 			}),
 			s.PaddingRight(theme.S3),
-			s.PaddingBottom(theme.S6),
+			s.PaddingBottom(theme.S4),
 			inspectorSlideAnim,
 			s.Enter(s.Opacity(0), s.X(28)),
 			s.Exit(s.Opacity(0), s.X(28)),

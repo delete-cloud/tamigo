@@ -251,17 +251,59 @@ type GhosttySettings struct {
 	AllowClipboardWrite bool
 	CopyOnSelect        bool
 	OptionAsAlt         bool
+
+	// Text (font-size lives in Preferences.TerminalFontSize).
+	FontFamily   string  // font-family: comma-separated fallbacks; "" = system monospace (omitted)
+	FontFeatures string  // font-feature: comma-separated features, e.g. "calt=0, liga=0"; "" = default (omitted)
+	CellWidth    float32 // adjust-cell-width: 0.5–2.0 multiplier, default 1
+	CellHeight   float32 // adjust-cell-height: 0.5–2.5 multiplier, default 1
+
+	// Colors (#rrggbb or #rrggbbaa; "" = theme default, omitted from config).
+	Foreground          string     // foreground
+	Background          string     // background
+	CursorColor         string     // cursor-color
+	CursorText          string     // cursor-text
+	SelectionText       string     // selection-foreground
+	SelectionBackground string     // selection-background
+	Palette             [16]string // palette = N=#rrggbb (N = 0..15); empty entry omits that index
+
+	// Cursor.
+	CursorBlink bool // cursor-style-blink: default true (MyGo Options.NoBlink = !CursorBlink)
+
+	// Window.
+	BackgroundOpacity  float32 // background-opacity: 0.1–1.0, default 1.0
+	WindowPaddingX     float32 // window-padding-x: 0–32 DIP, default 0 (0 keeps MyGo default 6)
+	WindowPaddingY     float32 // window-padding-y: 0–32 DIP, default 0 (0 keeps MyGo default 4)
+	WindowPaddingColor string  // window-padding-color: background | extend | extend-always, default background
+
+	// Input (mouse & clipboard).
+	RightClickAction      string  // right-click-action: context-menu | paste | copy | copy-or-paste | ignore, default context-menu
+	MiddleClickPaste      bool    // middle-click-paste: default false
+	MouseScrollMultiplier float32 // mouse-scroll-multiplier: positive float, default 1 (Precision=m, Discrete=3*m)
+
+	// Advanced (memory).
+	ScrollbackLimit   int   // scrollback-limit: bytes >= 1024, default 10485760 (10 MB)
+	ImageStorageLimit int64 // image-storage-limit: 0 = MyGo default 320 MB, >0 byte cap, -1 = refuse images
 }
 
 // DefaultGhosttySettings returns the secure defaults for terminal sessions.
 func DefaultGhosttySettings() GhosttySettings {
 	return GhosttySettings{
-		Theme:               "tamigo",
-		CursorStyle:         TerminalCursorBlock,
-		MinimumContrast:     1,
-		AllowClipboardWrite: false,
-		CopyOnSelect:        false,
-		OptionAsAlt:         false,
+		Theme:                 "tamigo",
+		CursorStyle:           TerminalCursorBlock,
+		MinimumContrast:       1,
+		AllowClipboardWrite:   false,
+		CopyOnSelect:          false,
+		OptionAsAlt:           false,
+		CellWidth:             1,
+		CellHeight:            1,
+		CursorBlink:           true,
+		BackgroundOpacity:     1,
+		WindowPaddingColor:    "background",
+		RightClickAction:      "context-menu",
+		MouseScrollMultiplier: 1,
+		ScrollbackLimit:       10 * 1024 * 1024,
+		ImageStorageLimit:     0,
 	}
 }
 
@@ -273,6 +315,151 @@ func clampMinimumContrast(v float32) float32 {
 		return 21
 	}
 	return v
+}
+
+// parseGhosttyFloat parses a Ghostty numeric value; percentages such as "105%"
+// divide by 100 ("105%" -> 1.05, "85%" -> 0.85).
+func parseGhosttyFloat(val string, allowPercent bool) (float64, bool) {
+	s := strings.TrimSpace(val)
+	if allowPercent && strings.HasSuffix(s, "%") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, "%"))
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f / 100, true
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func parseRangedFloat(val string, lo, hi, def float32, allowPercent bool) float32 {
+	f, ok := parseGhosttyFloat(val, allowPercent)
+	if !ok || f < float64(lo) || f > float64(hi) {
+		return def
+	}
+	return float32(f)
+}
+
+func rangedFloat32(v, lo, hi, def float32) float32 {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v < lo || v > hi {
+		return def
+	}
+	return v
+}
+
+func positiveFloat32(v, def float32) float32 {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v <= 0 {
+		return def
+	}
+	return v
+}
+
+func formatGhosttyFloat(v float32) string {
+	return strconv.FormatFloat(float64(v), 'f', -1, 32)
+}
+
+// normalizeGhosttyHex validates #rrggbb or #rrggbbaa (optional leading #) and
+// canonicalizes to lowercase #rrggbb / #rrggbbaa. "" means theme default.
+func normalizeGhosttyHex(val string) (string, bool) {
+	h := strings.TrimPrefix(strings.TrimSpace(val), "#")
+	if h == "" {
+		return "", true
+	}
+	if len(h) != 6 && len(h) != 8 {
+		return "", false
+	}
+	if _, err := strconv.ParseUint(h, 16, 32); err != nil {
+		return "", false
+	}
+	return "#" + strings.ToLower(h), true
+}
+
+func validWindowPaddingColor(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "background":
+		return "background", true
+	case "extend":
+		return "extend", true
+	case "extend-always":
+		return "extend-always", true
+	}
+	return "background", false
+}
+
+func validRightClickAction(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "context-menu":
+		return "context-menu", true
+	case "paste":
+		return "paste", true
+	case "copy":
+		return "copy", true
+	case "copy-or-paste":
+		return "copy-or-paste", true
+	case "ignore":
+		return "ignore", true
+	}
+	return "context-menu", false
+}
+
+func parseBoolStrict(val string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
+}
+
+func sanitizeGhosttySettings(gs *GhosttySettings) {
+	def := DefaultGhosttySettings()
+	gs.Theme = strings.TrimSpace(gs.Theme)
+	if gs.Theme == "" {
+		gs.Theme = def.Theme
+	}
+	switch gs.CursorStyle {
+	case TerminalCursorBlock, TerminalCursorBar, TerminalCursorUnderline:
+	default:
+		gs.CursorStyle = def.CursorStyle
+	}
+	gs.MinimumContrast = clampMinimumContrast(gs.MinimumContrast)
+	gs.FontFamily = strings.TrimSpace(gs.FontFamily)
+	gs.FontFeatures = strings.TrimSpace(gs.FontFeatures)
+	gs.CellWidth = rangedFloat32(gs.CellWidth, 0.5, 2.0, def.CellWidth)
+	gs.CellHeight = rangedFloat32(gs.CellHeight, 0.5, 2.5, def.CellHeight)
+
+	for _, p := range []*string{&gs.Foreground, &gs.Background, &gs.CursorColor, &gs.CursorText, &gs.SelectionText, &gs.SelectionBackground} {
+		if h, ok := normalizeGhosttyHex(*p); ok {
+			*p = h
+		} else {
+			*p = ""
+		}
+	}
+	for i := range gs.Palette {
+		if h, ok := normalizeGhosttyHex(gs.Palette[i]); ok {
+			gs.Palette[i] = h
+		} else {
+			gs.Palette[i] = ""
+		}
+	}
+
+	gs.BackgroundOpacity = rangedFloat32(gs.BackgroundOpacity, 0.1, 1.0, def.BackgroundOpacity)
+	gs.WindowPaddingX = rangedFloat32(gs.WindowPaddingX, 0, 32, def.WindowPaddingX)
+	gs.WindowPaddingY = rangedFloat32(gs.WindowPaddingY, 0, 32, def.WindowPaddingY)
+	gs.WindowPaddingColor, _ = validWindowPaddingColor(gs.WindowPaddingColor)
+	gs.RightClickAction, _ = validRightClickAction(gs.RightClickAction)
+	gs.MouseScrollMultiplier = positiveFloat32(gs.MouseScrollMultiplier, def.MouseScrollMultiplier)
+	if gs.ScrollbackLimit < 1024 {
+		gs.ScrollbackLimit = def.ScrollbackLimit
+	}
+	if gs.ImageStorageLimit < 0 {
+		gs.ImageStorageLimit = -1
+	}
 }
 
 // ParseGhosttySettings extracts structured terminal settings from a Ghostty config blob.
@@ -315,9 +502,96 @@ func ParseGhosttySettings(raw []byte) GhosttySettings {
 		case "macos-option-as-alt":
 			low := strings.ToLower(val)
 			gs.OptionAsAlt = low == "true" || low == "left" || low == "right"
+		case "font-family":
+			if val != "" {
+				if gs.FontFamily != "" {
+					gs.FontFamily += ", " + val
+				} else {
+					gs.FontFamily = val
+				}
+			}
+		case "font-feature":
+			if val != "" {
+				if gs.FontFeatures != "" {
+					gs.FontFeatures += ", " + val
+				} else {
+					gs.FontFeatures = val
+				}
+			}
+		case "adjust-cell-width":
+			gs.CellWidth = parseRangedFloat(val, 0.5, 2.0, 1, true)
+		case "adjust-cell-height":
+			gs.CellHeight = parseRangedFloat(val, 0.5, 2.5, 1, true)
+		case "foreground":
+			gs.Foreground, _ = normalizeGhosttyHex(val)
+		case "background":
+			gs.Background, _ = normalizeGhosttyHex(val)
+		case "cursor-color":
+			gs.CursorColor, _ = normalizeGhosttyHex(val)
+		case "cursor-text":
+			gs.CursorText, _ = normalizeGhosttyHex(val)
+		case "selection-foreground":
+			gs.SelectionText, _ = normalizeGhosttyHex(val)
+		case "selection-background":
+			gs.SelectionBackground, _ = normalizeGhosttyHex(val)
+		case "palette":
+			idxStr, hexStr, ok := strings.Cut(val, "=")
+			if !ok {
+				continue
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(idxStr))
+			if err != nil || n < 0 || n > 15 {
+				continue
+			}
+			gs.Palette[n], _ = normalizeGhosttyHex(hexStr)
+		case "cursor-style-blink":
+			gs.CursorBlink, _ = parseBoolStrictDefault(val, true)
+		case "background-opacity":
+			gs.BackgroundOpacity = parseRangedFloat(val, 0.1, 1.0, 1.0, true)
+		case "window-padding-x":
+			gs.WindowPaddingX = parseRangedFloat(val, 0, 32, 0, true)
+		case "window-padding-y":
+			gs.WindowPaddingY = parseRangedFloat(val, 0, 32, 0, true)
+		case "window-padding-color":
+			gs.WindowPaddingColor, _ = validWindowPaddingColor(val)
+		case "right-click-action":
+			gs.RightClickAction, _ = validRightClickAction(val)
+		case "middle-click-paste":
+			gs.MiddleClickPaste, _ = parseBoolStrict(val)
+		case "mouse-scroll-multiplier":
+			f, ok := parseGhosttyFloat(val, true)
+			if !ok || f <= 0 {
+				gs.MouseScrollMultiplier = 1
+			} else {
+				gs.MouseScrollMultiplier = float32(f)
+			}
+		case "scrollback-limit":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1024 {
+				gs.ScrollbackLimit = 10 * 1024 * 1024
+			} else {
+				gs.ScrollbackLimit = n
+			}
+		case "image-storage-limit":
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil {
+				gs.ImageStorageLimit = 0
+			} else if n < 0 {
+				gs.ImageStorageLimit = -1
+			} else {
+				gs.ImageStorageLimit = n
+			}
 		}
 	}
 	return gs
+}
+
+func parseBoolStrictDefault(val string, def bool) (bool, bool) {
+	b, ok := parseBoolStrict(val)
+	if !ok {
+		return def, false
+	}
+	return b, true
 }
 
 // UpdateGhosttySettings parses raw, mutates the structured settings via fn, and
@@ -327,15 +601,7 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 	if fn != nil {
 		fn(&gs)
 	}
-	if strings.TrimSpace(gs.Theme) == "" {
-		gs.Theme = "tamigo"
-	}
-	switch gs.CursorStyle {
-	case TerminalCursorBlock, TerminalCursorBar, TerminalCursorUnderline:
-	default:
-		gs.CursorStyle = TerminalCursorBlock
-	}
-	gs.MinimumContrast = clampMinimumContrast(gs.MinimumContrast)
+	sanitizeGhosttySettings(&gs)
 
 	clipWrite := "deny"
 	if gs.AllowClipboardWrite {
@@ -349,6 +615,14 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 	if gs.OptionAsAlt {
 		optAlt = "true"
 	}
+	blink := "false"
+	if gs.CursorBlink {
+		blink = "true"
+	}
+	midPaste := "false"
+	if gs.MiddleClickPaste {
+		midPaste = "true"
+	}
 
 	managedOrder := []string{
 		"theme",
@@ -357,18 +631,92 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 		"clipboard-write",
 		"copy-on-select",
 		"macos-option-as-alt",
+		"font-family",
+		"font-feature",
+		"adjust-cell-width",
+		"adjust-cell-height",
+		"foreground",
+		"background",
+		"cursor-color",
+		"cursor-text",
+		"selection-foreground",
+		"selection-background",
+		"palette",
+		"cursor-style-blink",
+		"background-opacity",
+		"window-padding-x",
+		"window-padding-y",
+		"window-padding-color",
+		"right-click-action",
+		"middle-click-paste",
+		"mouse-scroll-multiplier",
+		"scrollback-limit",
+		"image-storage-limit",
 	}
 	managedValues := map[string]string{
-		"theme":               gs.Theme,
-		"cursor-style":        string(gs.CursorStyle),
-		"minimum-contrast":    strconv.FormatFloat(float64(gs.MinimumContrast), 'g', -1, 32),
-		"clipboard-write":     clipWrite,
-		"copy-on-select":      copySel,
-		"macos-option-as-alt": optAlt,
+		"theme":                   gs.Theme,
+		"cursor-style":            string(gs.CursorStyle),
+		"minimum-contrast":        strconv.FormatFloat(float64(gs.MinimumContrast), 'g', -1, 32),
+		"clipboard-write":         clipWrite,
+		"copy-on-select":          copySel,
+		"macos-option-as-alt":     optAlt,
+		"font-family":             gs.FontFamily,
+		"font-feature":            gs.FontFeatures,
+		"adjust-cell-width":       formatGhosttyFloat(gs.CellWidth),
+		"adjust-cell-height":      formatGhosttyFloat(gs.CellHeight),
+		"foreground":              gs.Foreground,
+		"background":              gs.Background,
+		"cursor-color":            gs.CursorColor,
+		"cursor-text":             gs.CursorText,
+		"selection-foreground":    gs.SelectionText,
+		"selection-background":    gs.SelectionBackground,
+		"cursor-style-blink":      blink,
+		"background-opacity":      formatGhosttyFloat(gs.BackgroundOpacity),
+		"window-padding-x":        formatGhosttyFloat(gs.WindowPaddingX),
+		"window-padding-y":        formatGhosttyFloat(gs.WindowPaddingY),
+		"window-padding-color":    gs.WindowPaddingColor,
+		"right-click-action":      gs.RightClickAction,
+		"middle-click-paste":      midPaste,
+		"mouse-scroll-multiplier": formatGhosttyFloat(gs.MouseScrollMultiplier),
+		"scrollback-limit":        strconv.Itoa(gs.ScrollbackLimit),
+		"image-storage-limit":     strconv.FormatInt(gs.ImageStorageLimit, 10),
 	}
-	written := make(map[string]bool, len(managedValues))
 
+	// replacementLines returns the canonical lines replacing a managed key.
+	// Optional string settings return nil (omit line) when empty; palette returns
+	// non-empty entries in index order 0..15.
+	replacementLines := func(key string) []string {
+		if key == "palette" {
+			var lines []string
+			for i, hex := range gs.Palette {
+				if hex != "" {
+					lines = append(lines, fmt.Sprintf("palette = %d=%s", i, hex))
+				}
+			}
+			return lines
+		}
+		val, ok := managedValues[key]
+		if !ok {
+			return nil
+		}
+		switch key {
+		case "font-family", "font-feature", "foreground", "background", "cursor-color", "cursor-text", "selection-foreground", "selection-background":
+			if val == "" {
+				return nil
+			}
+		}
+		return []string{fmt.Sprintf("%s = %s", key, val)}
+	}
+
+	written := make(map[string]bool, len(managedOrder))
 	var out []string
+	appendManaged := func(key string) {
+		if !written[key] {
+			out = append(out, replacementLines(key)...)
+			written[key] = true
+		}
+	}
+
 	if len(raw) > 0 {
 		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 		for _, line := range lines {
@@ -379,11 +727,8 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 			}
 			if eq := strings.IndexByte(trimmed, '='); eq > 0 {
 				key := strings.TrimSpace(trimmed[:eq])
-				if val, ok := managedValues[key]; ok {
-					if !written[key] {
-						out = append(out, fmt.Sprintf("%s = %s", key, val))
-						written[key] = true
-					}
+				if _, ok := managedValues[key]; ok || key == "palette" {
+					appendManaged(key)
 					continue
 				}
 			}
@@ -392,7 +737,7 @@ func UpdateGhosttySettings(raw []byte, fn func(*GhosttySettings)) []byte {
 	}
 	for _, key := range managedOrder {
 		if !written[key] {
-			out = append(out, fmt.Sprintf("%s = %s", key, managedValues[key]))
+			appendManaged(key)
 		}
 	}
 	return []byte(strings.Join(out, "\n") + "\n")

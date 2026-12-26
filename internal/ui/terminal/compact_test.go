@@ -106,7 +106,7 @@ func TestCompactTerminalHeaderPickerAndSnippets(t *testing.T) {
 	ctrl.SnippetDrawer.Set(true)
 	tt.Frame()
 	tap("Run Check Disk")
-	if got := second.WrittenString(); !strings.HasSuffix(got, "df -h\n") || first.WrittenString() != "" {
+	if got := second.WrittenString(); !strings.HasSuffix(got, "df -h\r") || first.WrittenString() != "" {
 		t.Fatalf("play wrote %q, other session %q", got, first.WrittenString())
 	}
 	if u, e := tt.Untracked(), tt.StaticEffects(); len(u)+len(e) > 0 {

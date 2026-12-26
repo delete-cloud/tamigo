@@ -126,8 +126,18 @@ func TestSnippetBatchStreamsBeforeExitAndStops(t *testing.T) {
 		domain.Machine{ID: uuid.New(), Name: "fast", RemoteAddress: fastHost, RemotePort: fastPort})
 	batchClick(t, tt, "Select All")
 	batchClick(t, tt, "Execute Batch")
-	for _, want := range []string{"partial output", "partial warning", "finished early", "Exit 3", "1 of 2 finished", "Running…"} {
+	// Slow is target index 0 and selected by default: its live stream and tag show first.
+	for _, want := range []string{"partial output", "partial warning", "Running…"} {
 		awaitBatchText(t, tt, want)
+	}
+	// Switch to fast host on the left list: its result tag, stdout and finished count appear.
+	batchClick(t, tt, "fast")
+	for _, want := range []string{"finished early", "Exit 3", "1 of 2 finished"} {
+		awaitBatchText(t, tt, want)
+	}
+	batchClick(t, tt, "slow")
+	if !tt.HasText("partial output") {
+		t.Fatalf("switching back to slow lost live output: %v", tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
@@ -137,7 +147,12 @@ func TestSnippetBatchStreamsBeforeExitAndStops(t *testing.T) {
 	batchClick(t, tt, "Keep Open")
 	batchClick(t, tt, "Stop")
 	awaitBatchText(t, tt, "Canceled")
-	if !tt.HasText("partial output") || !tt.HasText("Exit 3") || !tt.HasText("0 of 2 succeeded") || tt.HasText("late output") {
+	batchClick(t, tt, "fast")
+	if !tt.HasText("Exit 3") || !tt.HasText("finished early") {
+		t.Fatalf("fast result lost after stop: %v", tt.Texts())
+	}
+	batchClick(t, tt, "slow")
+	if !tt.HasText("partial output") || !tt.HasText("0 of 2 succeeded") || tt.HasText("late output") {
 		t.Fatalf("stop lost or misclassified results: %v", tt.Texts())
 	}
 	assertHealthy(t, tt)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/sftp"
 	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 	"github.com/delete-cloud/tamigo/internal/store"
@@ -215,34 +216,48 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 		})
 	}, 1280, 820)
 	defer tt.Close()
+	tt.SetSystemMenus(true)
 	tt.Frame()
 
-	// Hidden files are excluded by default and toggled via toolbar button.
+	// Hidden files are excluded by default and toggled via pane Actions menu.
 	if slices.Contains(tt.Texts(), ".hidden") {
 		t.Fatal("hidden file should not be shown when ShowHidden is false")
 	}
 	if !slices.Contains(tt.Texts(), "upload.txt") {
 		t.Fatalf("expected upload.txt in local pane, got %v", tt.Texts())
 	}
-	if err := tt.Click("Hidden files"); err != nil {
-		t.Fatalf("Click(Hidden files): %v", err)
+	showHiddenLabel := trPeek(app, i18n.KeyFilesShowHidden)
+	if err := tt.Click("Left Actions"); err != nil {
+		t.Fatalf("Click(Left Actions): %v", err)
+	}
+	if err := tt.ChooseMenuItem(showHiddenLabel); err != nil {
+		t.Fatalf("ChooseMenuItem(Show Hidden Files): %v", err)
 	}
 	tt.Frame()
 	if !slices.Contains(tt.Texts(), ".hidden") {
-		t.Fatalf("expected .hidden after enabling Hidden files, got %v", tt.Texts())
+		t.Fatalf("expected .hidden after enabling Show Hidden Files, got %v", tt.Texts())
 	}
-	if err := tt.Click("Hidden files"); err != nil {
-		t.Fatalf("Click(Hidden files off): %v", err)
+	if err := tt.Click("Left Actions"); err != nil {
+		t.Fatalf("Click(Left Actions off): %v", err)
+	}
+	if err := tt.ChooseMenuItem(showHiddenLabel); err != nil {
+		t.Fatalf("ChooseMenuItem(Show Hidden Files off): %v", err)
 	}
 	tt.Frame()
 
 	// Navigate into docs -> Back -> Forward history stack works cleanly.
-	if err := tt.Click("docs"); err != nil {
-		t.Fatalf("Click(docs): %v", err)
+	docRect, ok := tt.Find("docs")
+	if !ok {
+		t.Fatalf("docs row missing: %v", tt.Texts())
 	}
-	tt.Frame()
-	if !slices.Contains(tt.Texts(), "readme.md") {
-		t.Fatalf("expected readme.md inside docs, got %v", tt.Texts())
+	beforeDir := ctrl.Left.CurrentPath.Peek()
+	tt.ClickCount(docRect.Center(), 1)
+	if got := ctrl.Left.CurrentPath.Peek(); got != beforeDir {
+		t.Fatalf("single click on docs navigated to %q, want %q", got, beforeDir)
+	}
+	tt.ClickCount(docRect.Center(), 2)
+	if !waitUntil(tt, func() bool { return slices.Contains(tt.Texts(), "readme.md") }) {
+		t.Fatalf("expected readme.md inside docs after double click, got %v", tt.Texts())
 	}
 	if err := tt.Click("Left Back"); err != nil {
 		t.Fatalf("Click(Left Back): %v", err)
@@ -258,9 +273,7 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	if !slices.Contains(tt.Texts(), "readme.md") {
 		t.Fatalf("expected readme.md after Left Forward, got %v", tt.Texts())
 	}
-	if err := tt.Click("Left Up"); err != nil {
-		t.Fatalf("Click(Left Up): %v", err)
-	}
+	ctrl.NavigateUp(ctrl.Left)
 	tt.Frame()
 
 	// Consume SFTP launch request -> right pane opens remote root and lists config.yaml.
@@ -281,9 +294,13 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 		t.Fatalf("ActiveRoute = %s, want RouteMonitor", app.ActiveRoute.Peek())
 	}
 
-	// 1. Upload upload.txt from Left (Local) -> Right (Remote) and verify in Transfer Queue + disk!
-	if err := tt.Click("Transfer upload.txt"); err != nil {
-		t.Fatalf("Click(Transfer upload.txt): %v", err)
+	// 1. Upload upload.txt from Left (Local) -> Right (Remote) via context menu and verify in Transfer Queue + disk!
+	if err := tt.RightClick("upload.txt"); err != nil {
+		t.Fatalf("RightClick(upload.txt): %v", err)
+	}
+	copyLabel := trfPeek(app, i18n.KeyFilesCopyTo, paneSourceNamePeek(ctrl, ctrl.Right))
+	if err := tt.ChooseMenuItem(copyLabel); err != nil {
+		t.Fatalf("ChooseMenuItem(%s): %v", copyLabel, err)
 	}
 	if !waitUntil(tt, func() bool {
 		jobs := ctrl.QueueJobs.Peek()
@@ -309,8 +326,11 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	}
 
 	// 2. Remote Text File Editor sheet: Edit config.yaml -> modify -> Revert -> edit again -> Save File!
-	if err := tt.Click("Edit config.yaml"); err != nil {
-		t.Fatalf("Click(Edit config.yaml): %v", err)
+	if err := tt.RightClick("config.yaml"); err != nil {
+		t.Fatalf("RightClick(config.yaml): %v", err)
+	}
+	if err := tt.ChooseMenuItem(trPeek(app, i18n.KeyFilesEditRemoteFile)); err != nil {
+		t.Fatalf("ChooseMenuItem(Edit Remote File): %v", err)
 	}
 	if !waitUntil(tt, func() bool {
 		return ctrl.Editor.Open.Peek() && !ctrl.Editor.Loading.Peek() && ctrl.Editor.Content.Peek() == "port: 8080\n"
@@ -350,11 +370,21 @@ func TestDualPaneSFTPNavigationTransferQueueAndRemoteEditor(t *testing.T) {
 	}
 	tt.Frame()
 
-	// 3. Collision Policy picker reflects policy changes & per-pane sorting toggles cleanly.
-	ctrl.Collision.Set(sftp.CollisionKeepBoth)
+	// 3. Collision Policy submenu in pane Actions menu updates policy & per-pane sorting toggles cleanly.
+	ctrl.Collision.Set(sftp.CollisionAsk)
 	tt.Frame()
-	if !slices.Contains(tt.Texts(), "Keep Both") {
-		t.Fatalf("expected Collision picker label 'Keep Both' in %v", tt.Texts())
+	collisionMenu := trPeek(app, i18n.KeyFilesCollisionPolicy)
+	if err := tt.Click("Left Actions"); err != nil {
+		t.Fatalf("Click(Left Actions collision): %v", err)
+	}
+	if !slices.Contains(tt.Menu(), collisionMenu) {
+		t.Fatalf("expected %q in Actions menu: %v", collisionMenu, tt.Menu())
+	}
+	if err := tt.ChooseMenuItem(collisionMenu, trPeek(app, i18n.KeyFilesKeepBoth)); err != nil {
+		t.Fatalf("ChooseMenuItem(Keep Both): %v", err)
+	}
+	if ctrl.Collision.Peek() != sftp.CollisionKeepBoth {
+		t.Fatalf("Collision = %v, want CollisionKeepBoth", ctrl.Collision.Peek())
 	}
 	if err := tt.Click("left Sort Size"); err != nil {
 		t.Fatalf("Click(left Sort Size): %v", err)

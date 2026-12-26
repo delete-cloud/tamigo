@@ -1,8 +1,6 @@
-// Package settings implements Tamigo's Tamio-faithful Settings workspace:
-// a 216pt category column (or grouped category list on compact mobile) beside
-// divided card groups covering the Apache OpenDAL multi-backend encrypted
-// backup & sync hero section, Appearance & Language, SSH & Known Hosts (TOFU),
-// MCP Server & Approvals (tamigo-mcp), and About Tamigo.
+// Package settings implements Tamigo's Settings workspace: Tamio's grouped
+// category tree (App, Terminal, and About) with Tamigo's OpenDAL backup and MCP
+// approvals categories preserved, plus deterministic live terminal previews.
 package settings
 
 import (
@@ -17,65 +15,206 @@ import (
 )
 
 const (
+	tabGeneral    = "general"
+	tabConnection = "connection"
 	tabBackup     = "backup"
+	tabMCP        = "mcp"
+	tabText       = "text"
+	tabColors     = "colors"
+	tabCursor     = "cursor"
+	tabWindow     = "window"
+	tabInput      = "input"
+	tabKeyboard   = "keyboard"
+	tabAdvanced   = "advanced"
+	tabAbout      = "about"
+
+	// Legacy / compact-only destinations kept for deep links and phone grouping.
 	tabAppearance = "appearance"
 	tabTerminal   = "terminal"
 	tabSecurity   = "security"
 	tabSSH        = "ssh"
-	tabMCP        = "mcp"
-	tabAbout      = "about"
 )
+
+const (
+	sectionApp      = "app"
+	sectionTerminal = "terminal"
+)
+
+// normalizeSettingsTab maps legacy OpenSettingsTab IDs onto canonical tree
+// categories. Default (empty or unknown) is general.
+func normalizeSettingsTab(tab string) string {
+	switch strings.TrimSpace(tab) {
+	case tabGeneral:
+		return tabGeneral
+	case tabConnection:
+		return tabConnection
+	case tabBackup:
+		return tabBackup
+	case tabMCP:
+		return tabMCP
+	case tabText, tabTerminal:
+		return tabText
+	case tabColors:
+		return tabColors
+	case tabCursor:
+		return tabCursor
+	case tabWindow:
+		return tabWindow
+	case tabInput:
+		return tabInput
+	case tabKeyboard:
+		return tabKeyboard
+	case tabAdvanced:
+		return tabAdvanced
+	case tabAbout:
+		return tabAbout
+	case tabAppearance:
+		return tabGeneral
+	case tabSecurity, tabSSH:
+		return tabConnection
+	default:
+		return tabGeneral
+	}
+}
+
+func categoryPreviews(tab string) bool {
+	switch tab {
+	case tabText, tabColors, tabCursor, tabWindow:
+		return true
+	}
+	return false
+}
 
 type settingsCategory struct {
 	id       string
 	section  string
 	icon     theme.IconName
+	titleKey i18n.Key
 	labelEN  string
 	labelZH  string
 	keywords string
+	previews bool
 }
 
 var settingsCategories = []settingsCategory{
 	{
+		id:       tabGeneral,
+		section:  sectionApp,
+		icon:     theme.IconSettings,
+		titleKey: i18n.KeySettingsCategoryGeneral,
+		labelEN:  "General",
+		labelZH:  "通用",
+		keywords: "general appearance theme light dark system frosted glass liquid glass language english chinese sessions auto open confirm hidden files backup 通用 外观 主题 语言 会话 自动打开 确认 隐藏文件",
+	},
+	{
+		id:       tabConnection,
+		section:  sectionApp,
+		icon:     theme.IconNetwork,
+		titleKey: i18n.KeySettingsCategoryConnection,
+		labelEN:  "Connection",
+		labelZH:  "连接",
+		keywords: "connection ssh timeout tofu known hosts fingerprint host key forget monitor live status refresh interval security lock 连接 超时 主机 密钥 指纹 监控 安全 锁定",
+	},
+	{
 		id:       tabBackup,
-		section:  "Tamigo",
+		section:  sectionApp,
 		icon:     theme.IconCloud,
+		titleKey: i18n.KeySettingsCategoryBackup,
 		labelEN:  "OpenDAL Backup",
 		labelZH:  "OpenDAL 加密备份",
-		keywords: "backup sync opendal s3 r2 webdav sftp fs icloud oss cos b2 gdrive dropbox onedrive passphrase encrypt legacy v2",
-	},
-	{
-		id:       tabAppearance,
-		section:  "Tamigo",
-		icon:     theme.IconSettings,
-		labelEN:  "Appearance",
-		labelZH:  "外观与语言",
-		keywords: "appearance theme light dark system frosted glass language english chinese font size terminal ghostty cursor contrast minimum osc52 clipboard copy select option alt auto open confirm monitor interval hidden files biometric lock",
-	},
-	{
-		id:       tabSSH,
-		section:  "Tamigo",
-		icon:     theme.IconGlobe,
-		labelEN:  "SSH & Known Hosts",
-		labelZH:  "SSH 与已知主机",
-		keywords: "ssh connection timeout tofu known hosts fingerprint host key forget",
+		keywords: "backup sync opendal s3 r2 webdav sftp fs icloud oss cos b2 gdrive dropbox onedrive passphrase encrypt legacy v2 备份 同步 加密",
 	},
 	{
 		id:       tabMCP,
-		section:  "Tamigo",
+		section:  sectionApp,
 		icon:     theme.IconSparkles,
 		labelEN:  "MCP & Approvals",
 		labelZH:  "MCP 与审批",
-		keywords: "mcp tamigo-mcp agent claude code codex toml cursor skill install approvals revoke activity log",
+		keywords: "mcp tamigo-mcp agent claude code codex toml cursor skill install approvals revoke activity log server 审批 授权 活动 服务",
+	},
+	{
+		id:       tabText,
+		section:  sectionTerminal,
+		icon:     theme.IconType,
+		titleKey: i18n.KeySettingsCategoryText,
+		labelEN:  "Text",
+		labelZH:  "文本",
+		keywords: "text font family typeface size pt opentype feature ligature calt liga cell width height metrics 字体 字号 字宽 行高 连字",
+		previews: true,
+	},
+	{
+		id:       tabColors,
+		section:  sectionTerminal,
+		icon:     theme.IconPalette,
+		titleKey: i18n.KeySettingsCategoryColors,
+		labelEN:  "Colors",
+		labelZH:  "颜色",
+		keywords: "colors colour theme palette foreground background selection contrast minimum hex 颜色 主题 色板 前景 背景 对比度 选中",
+		previews: true,
+	},
+	{
+		id:       tabCursor,
+		section:  sectionTerminal,
+		icon:     theme.IconTextCursor,
+		titleKey: i18n.KeySettingsCategoryCursor,
+		labelEN:  "Cursor",
+		labelZH:  "光标",
+		keywords: "cursor style block bar underline blink color text 光标 闪烁 块 竖线 下划线",
+		previews: true,
+	},
+	{
+		id:       tabWindow,
+		section:  sectionTerminal,
+		icon:     theme.IconAppWindow,
+		titleKey: i18n.KeySettingsCategoryWindow,
+		labelEN:  "Window",
+		labelZH:  "窗口",
+		keywords: "window opacity transparency transparent background padding horizontal vertical extend 窗口 透明度 内边距",
+		previews: true,
+	},
+	{
+		id:       tabInput,
+		section:  sectionTerminal,
+		icon:     theme.IconMousePointer,
+		titleKey: i18n.KeySettingsCategoryInput,
+		labelEN:  "Mouse & Clipboard",
+		labelZH:  "鼠标与剪贴板",
+		keywords: "mouse clipboard copy paste select osc52 clipboard-write right click middle click scroll multiplier programs 鼠标 剪贴板 复制 粘贴 右键 中键 滚轮",
+	},
+	{
+		id:       tabKeyboard,
+		section:  sectionTerminal,
+		icon:     theme.IconKeyboard,
+		titleKey: i18n.KeySettingsCategoryKeyboard,
+		labelEN:  "Keyboard",
+		labelZH:  "键盘",
+		keywords: "keyboard shortcuts keybind hotkey option alt meta modifier 键盘 快捷键 修饰键",
+	},
+	{
+		id:       tabAdvanced,
+		section:  sectionTerminal,
+		icon:     theme.IconSlidersHoriz,
+		titleKey: i18n.KeySettingsCategoryAdvanced,
+		labelEN:  "Advanced",
+		labelZH:  "高级",
+		keywords: "advanced memory scrollback history buffer image storage limit graphics 高级 内存 回滚 图像 缓存",
 	},
 	{
 		id:       tabAbout,
 		section:  "",
 		icon:     theme.IconInfo,
+		titleKey: i18n.KeySettingsCategoryAbout,
 		labelEN:  "About",
 		labelZH:  "关于",
-		keywords: "about app log diagnostic 日志 诊断 tamigo version update release check license mitnc mit opendal ghostty lucide attributions",
+		keywords: "about app log diagnostic 日志 诊断 tamigo version update release check license mit opendal ghostty lucide attributions 更新 版本 关于",
 	},
+}
+
+func categoryLabel(app *state.AppState, loc i18n.Locale, c settingsCategory) string {
+	if c.titleKey != "" {
+		return tLoc(app, loc, c.titleKey)
+	}
+	return trLoc(loc, c.labelEN, c.labelZH)
 }
 
 var (
@@ -88,10 +227,9 @@ var (
 	)
 	categoryColStyle = s.Of(
 		s.Width(theme.SettingsColumn),
-		s.Height(s.Fill),
 		s.Shrink(0),
 		s.PaddingX(theme.S2),
-		s.PaddingTop(theme.S3),
+		s.PaddingTop(theme.S2),
 		s.PaddingBottom(theme.S6),
 		s.Gap(2),
 	)
@@ -144,9 +282,9 @@ var (
 	)
 )
 
-// Page renders Tamigo's Tamio-crafted Settings workspace.
+// Page renders Tamigo's Settings workspace.
 func Page(app *state.AppState) ui.Element {
-	activeTab := ui.NewSignal(tabBackup)
+	activeTab := ui.NewSignal(tabGeneral)
 	searchQuery := ui.NewSignal("")
 	mobileDetailOpen := ui.NewSignal(false)
 	openedDirectly := ui.NewSignal(false) // by the shell rather than from the list
@@ -154,14 +292,23 @@ func Page(app *state.AppState) ui.Element {
 	mcpRefreshTick := ui.NewSignal(0)
 
 	isCompact := ui.NewMemo(theme.Compact)
-	// Desktop combines these phone pages under Appearance.
+	// Compact-only phone destinations land on their canonical desktop category
+	// when the window widens.
 	ui.Watch(isCompact.Get, func(compact, _ bool) {
-		if !compact && (activeTab.Peek() == tabTerminal || activeTab.Peek() == tabSecurity) {
-			activeTab.Set(tabAppearance)
+		if !compact {
+			switch activeTab.Peek() {
+			case tabAppearance, tabSecurity:
+				activeTab.Set(tabGeneral)
+			case tabTerminal:
+				activeTab.Set(tabText)
+			case tabSSH:
+				activeTab.Set(tabConnection)
+			}
 		}
 	})
 
 	selectCategory := func(id string) {
+		searchQuery.Set("")
 		activeTab.Set(id)
 		openedDirectly.Set(false)
 		backupVM.mobilePage.Set(backupPageOverview)
@@ -175,35 +322,64 @@ func Page(app *state.AppState) ui.Element {
 
 	if app != nil {
 		applyRequestedTab := func(req string) {
-			switch req {
-			case tabBackup, tabAppearance, tabSSH, tabMCP, tabAbout:
-				searchQuery.Set("")
-				selectCategory(req)
-				openedDirectly.Set(true)
-				app.SettingsTabRequest.Set("")
+			req = strings.TrimSpace(req)
+			if req == "" {
+				return
 			}
+			norm := normalizeSettingsTab(req)
+			searchQuery.Set("")
+			activeTab.Set(norm)
+			openedDirectly.Set(true)
+			backupVM.mobilePage.Set(backupPageOverview)
+			if norm == tabMCP {
+				mcpRefreshTick.Set(mcpRefreshTick.Peek() + 1)
+			}
+			if isCompact.Peek() {
+				mobileDetailOpen.Set(true)
+			}
+			app.SettingsTabRequest.Set("")
 		}
 		if initialReq := app.SettingsTabRequest.Peek(); initialReq != "" {
 			applyRequestedTab(initialReq)
 		}
 		ui.Watch(app.SettingsTabRequest.Get, func(req, _ string) {
-			if req != "" {
+			if strings.TrimSpace(req) != "" {
 				applyRequestedTab(req)
+			}
+		})
+		// Leaving the Settings route clears search (Tamio pageDidBecomeInactive).
+		ui.Watch(app.ActiveRoute.Get, func(route, _ state.Route) {
+			if route != state.RouteSettings {
+				searchQuery.Set("")
 			}
 		})
 	}
 
 	categoryTitle := func(id string, loc i18n.Locale) string {
-		categories := settingsCategories
-		if id == tabTerminal || id == tabSecurity {
-			categories = mobileCategories
+		lookup := func(list []settingsCategory) (string, bool) {
+			for _, c := range list {
+				if c.id == id {
+					return categoryLabel(app, loc, c), true
+				}
+			}
+			return "", false
 		}
-		for _, c := range categories {
-			if c.id == id {
-				return trLoc(loc, c.labelEN, c.labelZH)
+		if isCompact.Peek() {
+			if t, ok := lookup(mobileCategories); ok {
+				return t
+			}
+			if t, ok := lookup(settingsCategories); ok {
+				return t
+			}
+		} else {
+			if t, ok := lookup(settingsCategories); ok {
+				return t
+			}
+			if t, ok := lookup(mobileCategories); ok {
+				return t
 			}
 		}
-		return app.T(i18n.KeyNavSettings)
+		return tLoc(app, loc, i18n.KeyNavSettings)
 	}
 
 	categoryCount := func(id string) string {
@@ -212,7 +388,7 @@ func Page(app *state.AppState) ui.Element {
 			if n := len(app.BackupProfiles.Get()); n > 0 {
 				return fmt.Sprintf("%d", n)
 			}
-		case tabSSH:
+		case tabConnection, tabSSH:
 			if n := len(app.KnownHosts.Get()); n > 0 {
 				return fmt.Sprintf("%d", n)
 			}
@@ -220,44 +396,70 @@ func Page(app *state.AppState) ui.Element {
 		return ""
 	}
 
+	openBackup := func() {
+		searchQuery.Set("")
+		selectCategory(tabBackup)
+	}
+
 	renderCategoryBody := func(tab string, loc i18n.Locale) {
 		ui.Column().Style(groupStackStyle).Children(func() {
 			switch tab {
+			case tabGeneral:
+				renderGeneralCategory(app, loc, openBackup)
+			case tabConnection:
+				renderSSHSection(app, loc)
+				renderSecuritySection(app, loc)
 			case tabBackup:
 				renderBackupSection(app, backupVM, loc)
+			case tabMCP:
+				renderMCPSection(app, mcpRefreshTick, loc)
+			case tabText:
+				renderTextCategory(app, loc)
+			case tabColors:
+				renderColorsCategory(app, loc)
+			case tabCursor:
+				renderCursorCategory(app, loc)
+			case tabWindow:
+				renderWindowCategory(app, loc)
+			case tabInput:
+				renderInputCategory(app, loc)
+			case tabKeyboard:
+				renderKeyboardCategory(app, loc)
+			case tabAdvanced:
+				renderAdvancedCategory(app, loc)
+			case tabAbout:
+				renderAboutSection(app, loc)
 			case tabAppearance:
 				renderAppearanceSection(app, loc)
-				if !isCompact.Peek() {
-					renderTerminalSection(app, loc)
-					renderSecuritySection(app, loc)
-				}
 			case tabTerminal:
 				renderTerminalSection(app, loc)
 			case tabSecurity:
 				renderSecuritySection(app, loc)
 			case tabSSH:
 				renderSSHSection(app, loc)
-			case tabMCP:
-				renderMCPSection(app, mcpRefreshTick, loc)
-			case tabAbout:
-				renderAboutSection(app, loc)
+			default:
+				renderGeneralCategory(app, loc, openBackup)
 			}
 		})
 	}
 
-	return ui.Box().Style(settingsRootStyle).Children(func() {
+	rootEl := ui.Box().Style(settingsRootStyle)
+	rootSize := rootEl.Size()
+	rootEl.Children(func() {
 		ui.DynamicOn(isCompact.Get, func(compact bool) {
 			if compact {
 				renderCompactSettings(app, activeTab, mobileDetailOpen, openedDirectly, backupVM, searchQuery, selectCategory, categoryTitle, renderCategoryBody)
 				return
 			}
-			renderDesktopSettings(app, activeTab, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
+			renderDesktopSettings(app, rootSize, activeTab, searchQuery, selectCategory, categoryTitle, categoryCount, renderCategoryBody)
 		})
 	})
+	return rootEl
 }
 
 func renderDesktopSettings(
 	app *state.AppState,
+	rootSize ui.Reader[ui.Size],
 	activeTab *ui.Signal[string],
 	searchQuery *ui.Signal[string],
 	selectCategory func(string),
@@ -266,71 +468,112 @@ func renderDesktopSettings(
 	renderCategoryBody func(string, i18n.Locale),
 ) {
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
-		// Left 216pt category column on plain window background (no card chrome).
-		ui.Column().Style(categoryColStyle).Children(func() {
-			lastSection := ""
-			for i, cat := range settingsCategories {
-				c := cat
-				if c.section != "" && c.section != lastSection {
-					ui.Text(c.section).Style(categorySectionLabelStyle)
-					lastSection = c.section
-				} else if c.section == "" && i > 0 && lastSection != "" {
-					ui.Box().Style(s.Height(theme.S3))
-					lastSection = ""
-				}
-				renderCategoryRow(app, c, activeTab, categoryCount, selectCategory)
-			}
+		// Left 216pt category tree beside the detail toolbar; the top band matches
+		// the 52pt toolbar height and stays window-draggable.
+		ui.Column().Style(s.Width(theme.SettingsColumn), s.Height(s.Fill), s.Shrink(0)).Children(func() {
+			ui.Row().DragWindow().Style(
+				s.Width(s.Fill),
+				s.Height(theme.ToolbarBand),
+				s.Shrink(0),
+				s.PaddingX(theme.S4),
+				s.Align(s.Center),
+			).Children(func() {
+				ui.Text(func() string { return app.T(i18n.KeyNavSettings) }).Style(
+					s.FontSize(theme.FontBody),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.TextMuted),
+				)
+			})
+			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Column().Style(categoryColStyle).Children(func() {
+					lastSection := ""
+					for i, cat := range settingsCategories {
+						c := cat
+						if c.section != "" && c.section != lastSection {
+							headerKey := i18n.KeySettingsSectionApp
+							if c.section == sectionTerminal {
+								headerKey = i18n.KeySettingsSectionTerminal
+							}
+							ui.Text(func() string { return tLoc(app, app.Locale.Get(), headerKey) }).Style(categorySectionLabelStyle)
+							lastSection = c.section
+						} else if c.section == "" && i > 0 {
+							ui.Box().Style(s.Height(theme.S3))
+							lastSection = ""
+						}
+						renderCategoryRow(app, c, activeTab, categoryCount, func(id string) {
+							selectCategory(id)
+						})
+					}
+				})
+			})
 		})
 
-		// Right content area via PageScaffold with toolbar SearchField and 26pt dynamic category title.
-		ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
-			theme.PageScaffold(
-				"",
-				theme.ToolbarSpec{
-					Search:       searchQuery,
-					SearchPrompt: "Search settings",
-				},
-				true,
-				func() {
-					ui.Text(func() string {
-						q := strings.TrimSpace(searchQuery.Get())
-						if q != "" {
-							return tr(app, "Search Results", "搜索结果")
-						}
-						return categoryTitle(activeTab.Get(), app.Locale.Get())
-					}).Style(theme.FPageTitle)
-				},
-				func() {
-					ui.DynamicOn(func() struct {
-						tab string
-						loc i18n.Locale
-						q   string
-					} {
-						return struct {
-							tab string
-							loc i18n.Locale
-							q   string
-						}{
-							tab: activeTab.Get(),
-							loc: app.Locale.Get(),
-							q:   strings.TrimSpace(searchQuery.Get()),
-						}
-					}, func(cur struct {
-						tab string
-						loc i18n.Locale
-						q   string
-					}) {
-						if cur.q != "" {
-							renderSearchResults(app, cur.q, cur.loc, func(id string) {
-								searchQuery.Set("")
-								selectCategory(id)
+		// Right detail area: toolbar with SearchField over a non-scrolling row of
+		// detail ScrollView + sibling fixed 320pt preview (Tamio previewContainer).
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
+				theme.PageScaffold(
+					"",
+					theme.ToolbarSpec{
+						Search:       searchQuery,
+						SearchPrompt: tLoc(app, loc, i18n.KeySettingsSearchPrompt),
+					},
+					false,
+					nil,
+					func() {
+						ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+							theme.DesktopPageTitle(func() string {
+								q := strings.TrimSpace(searchQuery.Get())
+								l := app.Locale.Get()
+								if q != "" {
+									return tLoc(app, l, i18n.KeySettingsSearchResults)
+								}
+								return categoryTitle(activeTab.Get(), l)
 							})
-							return
-						}
-						renderCategoryBody(cur.tab, cur.loc)
-					})
-				},
-			)
+							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Grow(1),
+								s.MinHeight(0),
+								s.Gap(theme.S5),
+								s.PaddingTop(theme.S4),
+							).Children(func() {
+								ui.ScrollView().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+									type bodyKey struct {
+										tab string
+										loc i18n.Locale
+										q   string
+									}
+									ui.DynamicOn(func() bodyKey {
+										return bodyKey{
+											tab: activeTab.Get(),
+											loc: app.Locale.Get(),
+											q:   strings.TrimSpace(searchQuery.Get()),
+										}
+									}, func(cur bodyKey) {
+										if cur.q != "" {
+											renderDesktopSearchState(app, searchQuery, cur.q, cur.loc, cur.tab, func(id string) {
+												selectCategory(id)
+											}, renderCategoryBody)
+											return
+										}
+										renderCategoryBody(cur.tab, cur.loc)
+									})
+								})
+								ui.Show(func() bool {
+									// Tamio AppKit updatePreviewVisibility checks view.bounds.width
+									// (the settings root beside the host shell sidebar, >= 980).
+									return categoryPreviews(activeTab.Get()) &&
+										strings.TrimSpace(searchQuery.Get()) == "" &&
+										rootSize.Get().Width >= 980 &&
+										!theme.Compact()
+								}, func() {
+									renderTerminalPreview(app)
+								})
+							})
+						})
+					},
+				)
+			})
 		})
 	})
 }
@@ -374,7 +617,7 @@ func renderCategoryRow(
 			})
 		})
 		ui.Text(func() string {
-			return tr(app, cat.labelEN, cat.labelZH)
+			return categoryLabel(app, app.Locale.Get(), cat)
 		}).Style(
 			s.FontSize(theme.FontBody),
 			s.FontWeight(func() s.Weight {
@@ -388,15 +631,17 @@ func renderCategoryRow(
 			s.MinWidth(0),
 			s.SingleLine(true),
 		)
-		ui.Text(func() string {
-			return categoryCount(id)
-		}).Style(
-			s.FontSize(theme.FontCaption),
-			s.FontWeight(s.Medium),
-			theme.FTabular,
-			s.TextColor(theme.CAccent),
-			s.Shrink(0),
-		)
+		if id == tabBackup || id == tabConnection || id == tabSSH {
+			ui.Text(func() string {
+				return categoryCount(id)
+			}).Style(
+				s.FontSize(theme.FontCaption),
+				s.FontWeight(s.Medium),
+				theme.FTabular,
+				s.TextColor(theme.CAccent),
+				s.Shrink(0),
+			)
+		}
 	})
 }
 
@@ -418,9 +663,6 @@ func renderCompactSettings(
 	title := func() string { return app.T(i18n.KeyNavSettings) }
 
 	ui.Show(mobileDetailOpen, func() {
-		// Each page has one header with one way back: a page below Backup to
-		// Backup, a category to this list, and a category opened from
-		// elsewhere in the app to where it was opened.
 		ui.DynamicOn(func() detail {
 			d := detail{tab: activeTab.Get(), loc: app.Locale.Get(), direct: openedDirectly.Get()}
 			if d.tab == tabBackup {
@@ -448,11 +690,10 @@ func renderCompactSettings(
 			theme.PageScaffold("", tb, true, nil, body)
 		})
 	}, func() {
-		// Grouped category list (Tamio iOS style).
 		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
 			tb := theme.ToolbarSpec{
 				Search:       searchQuery,
-				SearchPrompt: trLoc(loc, "Search settings", "搜索设置"),
+				SearchPrompt: tLoc(app, loc, i18n.KeySettingsSearchPrompt),
 				Compact:      &theme.CompactBar{Title: title},
 			}
 			theme.PageScaffold("", tb, true, nil, func() {
@@ -479,32 +720,59 @@ func emptySettingsSearch(loc i18n.Locale) {
 	theme.EmptyStateIcon(
 		theme.IconSearch,
 		trLoc(loc, "No matching settings", "未找到匹配的设置项"),
-		trLoc(loc, "Try searching for backup, S3, appearance, SSH, or MCP.", "请尝试搜索备份、S3、外观、SSH 或 MCP。"),
+		trLoc(loc, "Try searching for backup, SSH, font, color, cursor, or MCP.", "请尝试搜索备份、SSH、字体、颜色、光标或 MCP。"),
 		"",
 		nil,
 	)
 }
 
-func renderSearchResults(app *state.AppState, query string, loc i18n.Locale, onPick func(string)) {
+// renderDesktopSearchState filters categories while keeping the current
+// category body and Software Updates card visible (v0.1.16 search regression).
+func renderDesktopSearchState(
+	app *state.AppState,
+	searchQuery *ui.Signal[string],
+	query string,
+	loc i18n.Locale,
+	curTab string,
+	onOpenCategory func(string),
+	renderCategoryBody func(string, i18n.Locale),
+) {
 	matched := matchingCategories(settingsCategories, query)
-	if len(matched) == 0 {
-		emptySettingsSearch(loc)
-		return
-	}
-	theme.Card(func() {
-		rows := make([]func(), 0, len(matched))
-		for _, c := range matched {
-			cat := c
-			rows = append(rows, func() {
-				theme.FormRow(trLoc(loc, cat.labelEN, cat.labelZH), cat.keywords, func() {
-					theme.SmallButton(trLoc(loc, "Open", "打开"), theme.ButtonSecondary, func() {
-						onPick(cat.id)
-					})
+	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S5)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+			theme.SectionTitle(trLoc(loc, "Matching categories", "匹配的分类"), func() {
+				theme.SmallButton(tLoc(app, loc, i18n.KeySettingsActionClearSearch), theme.ButtonGhost, func() {
+					searchQuery.Set("")
 				})
 			})
+			if len(matched) == 0 {
+				theme.Card(func() {
+					theme.FormRow(
+						tLoc(app, loc, i18n.KeySettingsSearchEmptyTitle),
+						tLoc(app, loc, i18n.KeySettingsSearchEmptyHint),
+						nil,
+					)
+				}, groupCardAttrs...)
+			} else {
+				theme.Card(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(theme.S2), s.Padding(theme.S3)).Children(func() {
+						for _, m := range matched {
+							cat := m
+							theme.SmallButton(categoryLabel(app, loc, cat), theme.ButtonSecondary, func() {
+								onOpenCategory(cat.id)
+							})
+						}
+					})
+				}, groupCardAttrs...)
+			}
+		})
+		if curTab == tabAbout {
+			renderCategoryBody(tabAbout, loc)
+			return
 		}
-		theme.DividedStack(rows...)
-	}, groupCardAttrs...)
+		renderSoftwareUpdatesGroup(app, loc)
+		renderCategoryBody(curTab, loc)
+	})
 }
 
 func renderGroup(title string, trailing func(), rows ...func()) {

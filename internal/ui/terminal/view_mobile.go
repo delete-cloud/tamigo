@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -67,6 +69,23 @@ func (*mobileBridgeService) Input(_ context.Context, sessionID, b64Data string) 
 	return r.handleWebInput(raw)
 }
 
+// Paste receives text pasted via the WebView's native paste event. Encoding and
+// paste protection live solely in Go's PasteController so bracketed paste is
+// never double-wrapped and risky text is confirmed once.
+func (*mobileBridgeService) Paste(_ context.Context, sessionID, b64Data string) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r == nil {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64Data)
+	if err != nil {
+		return err
+	}
+	return r.PasteText(string(raw))
+}
+
 // Resize forwards terminal dimension updates from the embedded WebView to the SSH PTY.
 func (*mobileBridgeService) Resize(_ context.Context, sessionID string, cols, rows int) error {
 	mobileSessionsMu.RLock()
@@ -76,6 +95,20 @@ func (*mobileBridgeService) Resize(_ context.Context, sessionID string, cols, ro
 		return nil
 	}
 	return r.Resize(cols, rows)
+}
+
+// Zoom forwards two-finger pinch font-size steps from mobile_term.html.
+func (*mobileBridgeService) Zoom(_ context.Context, sessionID string, steps int) error {
+	mobileSessionsMu.RLock()
+	r := mobileSessions[sessionID]
+	mobileSessionsMu.RUnlock()
+	if r == nil || r.dead.Load() || steps == 0 {
+		return nil
+	}
+	if r.cb.OnZoom != nil {
+		r.cb.OnZoom(steps, false)
+	}
+	return nil
 }
 
 // DirChange forwards OSC 7 working-directory changes detected in the WebView.
@@ -101,16 +134,21 @@ func (*mobileBridgeService) Title(_ context.Context, sessionID, title string) er
 }
 
 type mobileWebViewRenderer struct {
-	id         string
-	conn       PTYConn
-	cb         RendererCallbacks
-	wv         *mygo.WebView
-	ctrlSig    *ui.Signal[bool]
-	altSig     *ui.Signal[bool]
-	ctrlActive atomic.Bool
-	altActive  atomic.Bool
+	id            string
+	conn          PTYConn
+	cb            RendererCallbacks
+	wv            *mygo.WebView
+	sticky        *MTermParityStickyMachine
+	stickySig     *ui.Signal[MTermParityStickyState]
+	appCursorScan mtermParityAppCursorScanner
+	appCursorKeys atomic.Bool
+	dead          atomic.Bool
 
-	outputQ *mobileOutputQueue
+	outputQ    *mobileOutputQueue
+	paste      *PasteController
+	modeScan   bracketedModeScanner
+	cbLocaleMu sync.RWMutex
+	locale     i18n.Locale
 
 	closeOnce sync.Once
 	stopCh    chan struct{}
@@ -154,14 +192,27 @@ func newPlatformRenderer(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, 
 	}
 
 	r := &mobileWebViewRenderer{
-		id:      cb.SessionID,
-		conn:    conn,
-		cb:      cb,
-		wv:      wv,
-		ctrlSig: ui.NewSignal(false),
-		altSig:  ui.NewSignal(false),
-		stopCh:  make(chan struct{}),
+		id:        cb.SessionID,
+		conn:      conn,
+		cb:        cb,
+		wv:        wv,
+		sticky:    MTermParityNewStickyMachine(),
+		stickySig: ui.NewSignal(MTermParityStickyState{}),
+		stopCh:    make(chan struct{}),
 	}
+	localeFn := func() i18n.Locale {
+		r.cbLocaleMu.RLock()
+		loc := r.locale
+		r.cbLocaleMu.RUnlock()
+		return loc
+	}
+	locale := i18n.LocaleEN
+	if cb.Prefs.Locale == "zh-CN" {
+		locale = i18n.LocaleZHCN
+	}
+	r.locale = locale
+	r.paste = newPasteController(r.Write, r.post, localeFn)
+	r.paste.SetProtectionDisabled(!parseTerminalGhosttyConfig(cb.Prefs.GhosttyConfig).pasteProtection)
 	r.outputQ = newMobileOutputQueue(
 		maxPendingMobileChunks,
 		func(encoded string) {
@@ -217,10 +268,16 @@ func (r *mobileWebViewRenderer) readLoop() {
 	for {
 		n, err := r.conn.Read(buf)
 		if n > 0 {
+			// readLoop is the only goroutine feeding modeScan.
+			r.modeScan.Feed(buf[:n])
+			r.paste.SetBracketed(r.modeScan.Enabled())
+			r.appCursorScan.Feed(buf[:n])
+			r.appCursorKeys.Store(r.appCursorScan.Enabled())
 			encoded := base64.StdEncoding.EncodeToString(buf[:n])
 			r.enqueueOrEvalChunk(encoded)
 		}
 		if err != nil {
+			r.dead.Store(true)
 			if r.cb.OnExit != nil {
 				r.cb.OnExit(0)
 			}
@@ -235,49 +292,124 @@ func (r *mobileWebViewRenderer) readLoop() {
 }
 
 func (r *mobileWebViewRenderer) handleWebInput(raw []byte) error {
-	c := r.ctrlActive.Load()
-	a := r.altActive.Load()
-	if (c || a) && len(raw) == 1 {
-		raw = ApplyModifiers(rune(raw[0]), c, a)
-		if c {
-			r.ctrlActive.Store(false)
-		}
-		if a {
-			r.altActive.Store(false)
-		}
-		r.post(func() {
-			if c {
-				r.ctrlSig.Set(false)
-			}
-			if a {
-				r.altSig.Set(false)
-			}
-		})
+	if len(raw) == 0 || r.dead.Load() {
+		return nil
 	}
-	return r.Write(raw)
+	out, _ := mtermParityProcessWebInput(r.sticky, raw)
+	r.post(func() {
+		// Publish the machine's state at execution time so a callback queued before
+		// unmount/cleanup cannot overwrite the reset chip state with a stale snapshot.
+		if r.sticky != nil && r.stickySig != nil {
+			r.stickySig.Set(r.sticky.Snapshot())
+		}
+	})
+	return r.Write(out)
 }
 
 func (r *mobileWebViewRenderer) Render() ui.Element {
-	// Keep lock-free atomic mirrors synchronized with the UI modifier signals so
-	// IPC bridge goroutines never read or mutate ui.Signal off the UI thread.
-	ui.Effect(func() {
-		r.ctrlActive.Store(r.ctrlSig.Get())
-		r.altActive.Store(r.altSig.Get())
-	})
-	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1)).Children(func() {
+	col := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1)).Children(func() {
 		if r.wv != nil {
 			ui.WebView(r.wv).Style(s.Width(s.Fill), s.Grow(1))
 		} else {
 			ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(theme.CTerminalBg))
 		}
-		ExtraKeyBar(r.ctrlSig, r.altSig, func(seq []byte) {
-			_ = r.Write(seq)
-		}, func() {
-			if text := ui.Current().Clipboard().Text(); text != "" {
-				_ = r.Write([]byte(text))
+		MTermParityKeyBar(MTermParityKeyBarOptions{
+			Sticky:       r.sticky,
+			StickySignal: r.stickySig,
+			AppCursor:    func() bool { return r.appCursorKeys.Load() },
+			Disabled:     func() bool { return r.dead.Load() },
+			Locale:       r.currentLocale,
+			OnSend:       func(b []byte) { _ = r.Write(b) },
+			OnPaste:      r.pasteFromClipboardUI,
+		})
+		r.paste.Render()
+		ui.Shortcut(ui.Cmd, ui.KeyC, r.copySelectionToClipboard)
+		ui.Shortcut(ui.Cmd, ui.KeyA, r.selectAllScreen)
+	})
+	ui.OnCleanup(func() {
+		// Render() unmounts on tab switches while the PTY session stays alive;
+		// only Close() terminates the renderer and its paste controller.
+		if r.sticky != nil {
+			next := r.sticky.Reset()
+			if r.stickySig != nil {
+				r.stickySig.Set(next)
+			}
+		}
+		if r.paste != nil {
+			r.paste.CancelPaste()
+		}
+	})
+	return col
+}
+
+func (r *mobileWebViewRenderer) currentLocale() i18n.Locale {
+	r.cbLocaleMu.RLock()
+	defer r.cbLocaleMu.RUnlock()
+	return r.locale
+}
+
+func (r *mobileWebViewRenderer) pasteFromClipboardUI() {
+	if ui.Current() == nil || r.dead.Load() {
+		return
+	}
+	text := ui.Current().Clipboard().Text()
+	if text == "" {
+		return
+	}
+	_ = r.PasteText(text)
+}
+
+func (r *mobileWebViewRenderer) selectAllScreen() {
+	if r.wv == nil || r.wv.IsDestroyed() || r.dead.Load() {
+		return
+	}
+	page := r.wv.Page()
+	go func() {
+		_, _ = page.Eval("window.__tamioTermSelectAll && window.__tamioTermSelectAll()")
+	}()
+}
+
+func (r *mobileWebViewRenderer) copySelectionToClipboard() {
+	if r.wv == nil || r.wv.IsDestroyed() || r.dead.Load() {
+		return
+	}
+	page := r.wv.Page()
+	go func() {
+		text, err := mygo.EvalAs[string](page, "window.__tamioTermGetSelection ? window.__tamioTermGetSelection() : ''")
+		if err != nil || text == "" {
+			return
+		}
+		r.post(func() {
+			if ctx := ui.Current(); ctx != nil {
+				ctx.Clipboard().SetText(text)
 			}
 		})
-	})
+	}()
+}
+
+// PasteText is the single entry point for pasting text into the mobile terminal:
+// newline normalization, bracketed paste wrapping, and risk confirmation.
+func (r *mobileWebViewRenderer) PasteText(text string) error {
+	if r.paste == nil {
+		return r.Write([]byte(text))
+	}
+	return r.paste.PasteText(text)
+}
+
+func (r *mobileWebViewRenderer) ApplyPreferences(prefs domain.Preferences) {
+	if prefs.TerminalFontSize >= 8 && prefs.TerminalFontSize <= 48 {
+		r.SetFontSize(float32(prefs.TerminalFontSize))
+	}
+	if r.paste != nil {
+		r.paste.SetProtectionDisabled(!parseTerminalGhosttyConfig(prefs.GhosttyConfig).pasteProtection)
+		loc := i18n.LocaleEN
+		if prefs.Locale == "zh-CN" {
+			loc = i18n.LocaleZHCN
+		}
+		r.cbLocaleMu.Lock()
+		r.locale = loc
+		r.cbLocaleMu.Unlock()
+	}
 }
 
 func (r *mobileWebViewRenderer) Write(data []byte) error {
@@ -305,6 +437,11 @@ func (r *mobileWebViewRenderer) SetFontSize(size float32) {
 func (r *mobileWebViewRenderer) Close() error {
 	var err error
 	r.closeOnce.Do(func() {
+		r.dead.Store(true)
+		r.sticky.Reset()
+		if r.paste != nil {
+			r.paste.Close()
+		}
 		if r.outputQ != nil {
 			r.outputQ.Close()
 		}

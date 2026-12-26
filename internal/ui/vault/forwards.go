@@ -31,6 +31,10 @@ type forwardsController struct {
 	targetPort  *ui.Signal[string]
 	editorErr   *ui.Signal[string]
 
+	// Bumped on tunnel start/stop failures so switches can resync to actual status
+	// even when the running/stopped boolean in ForwardStatuses never changed.
+	opTick *ui.Signal[int]
+
 	confirm *ui.Signal[*theme.Confirm]
 }
 
@@ -43,10 +47,11 @@ func newForwardsController(app *state.AppState) *forwardsController {
 		editingID:   ui.NewSignal(uuid.Nil),
 		orientation: ui.NewSignal(domain.ForwardLocal),
 		machineID:   ui.NewSignal(""),
-		bindPort:    ui.NewSignal("8080"),
+		bindPort:    ui.NewSignal(""),
 		targetHost:  ui.NewSignal("127.0.0.1"),
-		targetPort:  ui.NewSignal("80"),
+		targetPort:  ui.NewSignal(""),
 		editorErr:   ui.NewSignal(""),
+		opTick:      ui.NewSignal(0),
 		confirm:     ui.NewSignal[*theme.Confirm](nil),
 	}
 }
@@ -54,14 +59,10 @@ func newForwardsController(app *state.AppState) *forwardsController {
 func (c *forwardsController) openCreate() {
 	c.editingID.Set(uuid.Nil)
 	c.orientation.Set(domain.ForwardLocal)
-	if all := c.app.Machines.Peek(); len(all) > 0 {
-		c.machineID.Set(all[0].ID.String())
-	} else {
-		c.machineID.Set("")
-	}
-	c.bindPort.Set("8080")
+	c.machineID.Set("")
+	c.bindPort.Set("")
 	c.targetHost.Set("127.0.0.1")
-	c.targetPort.Set("80")
+	c.targetPort.Set("")
 	c.editorErr.Set("")
 	c.editorOpen.Set(true)
 }
@@ -78,9 +79,17 @@ func (c *forwardsController) openEdit(pf domain.PortForward) {
 	} else {
 		c.machineID.Set("")
 	}
-	c.bindPort.Set(strconv.Itoa(pf.BindPort))
+	if pf.BindPort > 0 {
+		c.bindPort.Set(strconv.Itoa(pf.BindPort))
+	} else {
+		c.bindPort.Set("")
+	}
 	c.targetHost.Set(pf.TargetHost)
-	c.targetPort.Set(strconv.Itoa(pf.TargetPort))
+	if pf.TargetPort > 0 {
+		c.targetPort.Set(strconv.Itoa(pf.TargetPort))
+	} else {
+		c.targetPort.Set("")
+	}
 	c.editorErr.Set("")
 	c.editorOpen.Set(true)
 }
@@ -125,7 +134,6 @@ func (c *forwardsController) save(startAfter bool) {
 	}
 	c.editorErr.Set("")
 	c.editorOpen.Set(false)
-	c.app.ShowToast(text(c.app, "Saved port forward rule", "已保存端口转发"), theme.ToneOK)
 
 	if startAfter {
 		c.startForwardAsync(pf.ID)
@@ -138,6 +146,7 @@ func (c *forwardsController) startForwardAsync(id uuid.UUID) {
 		if err := c.app.StartPortForward(context.Background(), id); err != nil {
 			uiCtx.Post(func() {
 				c.app.ShowToast(text(c.app, "Start tunnel failed: ", "启动隧道失败：")+err.Error(), theme.ToneDanger)
+				c.opTick.Set(c.opTick.Peek() + 1)
 			})
 		}
 	}()
@@ -152,6 +161,7 @@ func (c *forwardsController) toggleForward(id uuid.UUID) {
 	if st == tunnel.StateActive || st == tunnel.StateStarting {
 		if err := c.app.StopPortForward(id); err != nil {
 			c.app.ShowToast(text(c.app, "Stop tunnel failed: ", "停止隧道失败：")+err.Error(), theme.ToneDanger)
+			c.opTick.Set(c.opTick.Peek() + 1)
 		}
 		return
 	}
@@ -159,16 +169,12 @@ func (c *forwardsController) toggleForward(id uuid.UUID) {
 }
 
 func (c *forwardsController) stopAll() {
-	stopped := 0
 	for id, ts := range c.app.ForwardStatuses.Peek() {
 		if ts.State == tunnel.StateActive || ts.State == tunnel.StateStarting {
-			if err := c.app.StopPortForward(id); err == nil {
-				stopped++
+			if err := c.app.StopPortForward(id); err != nil {
+				c.app.ShowToast(text(c.app, "Stop tunnel failed: ", "停止隧道失败：")+err.Error(), theme.ToneDanger)
 			}
 		}
-	}
-	if stopped > 0 {
-		c.app.ShowToast(fmt.Sprintf(text(c.app, "Stopped %d active tunnel(s)", "已停止 %d 条隧道"), stopped), theme.ToneOK)
 	}
 }
 
@@ -177,9 +183,7 @@ func (c *forwardsController) duplicateForward(pf domain.PortForward) {
 	cp.ID = uuid.New()
 	if err := c.app.SavePortForward(cp); err != nil {
 		c.app.ShowToast(text(c.app, "Duplicate failed: ", "复制副本失败：")+err.Error(), theme.ToneDanger)
-		return
 	}
-	c.app.ShowToast(text(c.app, "Duplicated port forward", "已复制端口转发"), theme.ToneOK)
 }
 
 func (c *forwardsController) machineNameFor(pf domain.PortForward) string {
@@ -207,7 +211,39 @@ func (c *forwardsController) sshForwardCommand(pf domain.PortForward) string {
 	if pf.ForwardOrientation == domain.ForwardRemote {
 		flag = "-R"
 	}
-	return fmt.Sprintf("ssh -N %s %d:%s:%d %s", flag, pf.BindPort, pf.TargetHost, pf.TargetPort, m.SSHCommand(nil, false))
+	return fmt.Sprintf("ssh %s %d:%s:%d %s", flag, pf.BindPort, pf.TargetHost, pf.TargetPort, m.SSHCommand(nil, false))
+}
+
+func (c *forwardsController) previewCommand() string {
+	bp, err1 := strconv.Atoi(strings.TrimSpace(c.bindPort.Get()))
+	tp, err2 := strconv.Atoi(strings.TrimSpace(c.targetPort.Get()))
+	th := strings.TrimSpace(c.targetHost.Get())
+	rawMID := strings.TrimSpace(c.machineID.Get())
+	if err1 != nil || err2 != nil || bp < 1 || bp > 65535 || tp < 1 || tp > 65535 || th == "" || rawMID == "" {
+		return ""
+	}
+	mid, err := uuid.Parse(rawMID)
+	if err != nil || mid == uuid.Nil {
+		return ""
+	}
+	pf := domain.PortForward{
+		ID:                 uuid.Nil,
+		ForwardOrientation: c.orientation.Get(),
+		BindPort:           bp,
+		TargetHost:         th,
+		TargetPort:         tp,
+		UsingMachine:       &mid,
+	}
+	return c.sshForwardCommand(pf)
+}
+
+func (c *forwardsController) fwdParityPickerOptions() []theme.Option[string] {
+	loc := c.app.Locale.Get()
+	opts := []theme.Option[string]{{Value: "", Label: c.app.TLoc(loc, fwdParityChooseServer)}}
+	for _, m := range c.app.Machines.Get() {
+		opts = append(opts, theme.Option[string]{Value: m.ID.String(), Label: m.Name})
+	}
+	return opts
 }
 
 func (c *forwardsController) page() ui.Element {
@@ -219,8 +255,21 @@ func (c *forwardsController) page() ui.Element {
 		}
 		out := make([]domain.PortForward, 0, len(all))
 		for _, pf := range all {
-			mName := c.machineNameFor(pf)
-			hay := strings.ToLower(fmt.Sprintf("%s %d %s %d %s", pf.ForwardOrientation, pf.BindPort, pf.TargetHost, pf.TargetPort, mName))
+			mName := ""
+			if pf.UsingMachine != nil {
+				for _, m := range c.app.Machines.Get() {
+					if m.ID == *pf.UsingMachine {
+						mName = m.Name
+						break
+					}
+				}
+			}
+			hay := strings.ToLower(strings.Join([]string{
+				mName,
+				strconv.Itoa(pf.BindPort),
+				pf.TargetHost,
+				strconv.Itoa(pf.TargetPort),
+			}, " "))
 			if strings.Contains(hay, q) {
 				out = append(out, pf)
 			}
@@ -235,59 +284,113 @@ func (c *forwardsController) page() ui.Element {
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
-			tb := theme.ToolbarSpec{
-				Trailing: func() {
-					theme.ButtonWith(c.app.TLoc(loc, i18n.KeyCommonStop), theme.IconCircleStop, theme.ButtonSecondary, theme.ButtonRegular, c.stopAll)
-				},
-				Primary: &theme.ToolbarAction{
-					Title:   c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
-					Icon:    theme.IconPlus,
-					Primary: true,
-					OnClick: c.openCreate,
-				},
-				Search:       c.query,
-				SearchPrompt: c.app.TLoc(loc, i18n.KeyForwardsSearch),
-				Compact: &theme.CompactBar{
-					Title: func() string { return c.app.TLoc(loc, i18n.KeyNavPortForwards) },
-					Subtitle: func() string {
-						if n := c.activeCount(); n > 0 {
-							return fmt.Sprintf(agentText(loc, "%d running", "%d 条运行中"), n)
-						}
-						return ""
-					},
-					Trailing: func() {
-						ui.Show(func() bool { return c.activeCount() > 0 }, func() {
-							theme.IconButton(theme.IconCircleStop, agentText(loc, "Stop All Tunnels", "停止全部隧道"), theme.ButtonGhost, theme.ButtonRegular, c.stopAll)
-						})
-					},
-				},
-			}
+			ui.DynamicOn(isCompact.Get, func(compact bool) {
+				if compact {
+					tb := theme.ToolbarSpec{
+						Trailing: func() {
+							theme.ButtonWith(c.app.TLoc(loc, i18n.KeyCommonStop), theme.IconCircleStop, theme.ButtonSecondary, theme.ButtonRegular, c.stopAll)
+						},
+						Primary: &theme.ToolbarAction{
+							Title:   c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
+							Icon:    theme.IconPlus,
+							Primary: true,
+							OnClick: c.openCreate,
+						},
+						Search:       c.query,
+						SearchPrompt: c.app.TLoc(loc, i18n.KeyForwardsSearch),
+						Compact: &theme.CompactBar{
+							Title: func() string { return c.app.TLoc(loc, i18n.KeyNavPortForwards) },
+							Subtitle: func() string {
+								if n := c.activeCount(); n > 0 {
+									if loc == i18n.LocaleZHCN {
+										return fmt.Sprintf("%d 条运行中", n)
+									}
+									return fmt.Sprintf("%d running", n)
+								}
+								return ""
+							},
+							Trailing: func() {
+								ui.Show(func() bool { return c.activeCount() > 0 }, func() {
+									help := "Stop All Tunnels"
+									if loc == i18n.LocaleZHCN {
+										help = "停止全部隧道"
+									}
+									theme.IconButton(theme.IconCircleStop, help, theme.ButtonGhost, theme.ButtonRegular, c.stopAll)
+								})
+							},
+						},
+					}
 
-			theme.PageScaffold("", tb, true, func() {
-				theme.DesktopPageTitle(c.app.TLoc(loc, i18n.KeyNavPortForwards))
-			}, func() {
-				ui.Show(func() bool { return len(c.app.PortForwards.Get()) == 0 }, func() {
-					theme.EmptyStateIcon(
-						theme.IconArrowLeftRight,
-						c.app.TLoc(loc, i18n.KeyForwardsEmptyTitle),
-						c.app.TLoc(loc, i18n.KeyForwardsEmptyDesc),
-						c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
-						c.openCreate,
-					)
-				}, func() {
-					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
-						theme.EmptyStateIcon(
-							theme.IconSearch,
-							c.app.TLoc(loc, i18n.KeyCommonNoMatches),
-							c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
-							"",
-							nil,
-						)
+					theme.PageScaffold("", tb, true, func() {
+						theme.DesktopPageTitle(c.app.TLoc(loc, i18n.KeyNavPortForwards))
 					}, func() {
-						ui.Show(isCompact, func() {
-							c.compactCards(loc, filteredMemo)
+						ui.Show(func() bool { return len(c.app.PortForwards.Get()) == 0 }, func() {
+							theme.EmptyStateIcon(
+								theme.IconArrowLeftRight,
+								c.app.TLoc(loc, i18n.KeyForwardsEmptyTitle),
+								c.app.TLoc(loc, i18n.KeyForwardsEmptyDesc),
+								c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
+								c.openCreate,
+							)
 						}, func() {
-							c.desktopTable(filteredMemo)
+							ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+								theme.EmptyStateIcon(
+									theme.IconSearch,
+									c.app.TLoc(loc, i18n.KeyCommonNoMatches),
+									c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
+									"",
+									nil,
+								)
+							}, func() {
+								c.compactCards(loc, filteredMemo)
+							})
+						})
+					})
+					return
+				}
+
+				tbDesktop := theme.ToolbarSpec{
+					Trailing: func() {
+						theme.IconButton(theme.IconCircleStop, c.app.TLoc(loc, fwdParityStopAll), theme.ButtonGhost, theme.ButtonRegular, c.stopAll).Disabled(func() bool { return c.activeCount() == 0 })
+					},
+					Primary: &theme.ToolbarAction{
+						Title:   c.app.TLoc(loc, i18n.KeyForwardsNewTitle),
+						Icon:    theme.IconPlus,
+						Primary: true,
+						OnClick: c.openCreate,
+					},
+					Search:       c.query,
+					SearchPrompt: c.app.TLoc(loc, i18n.KeyForwardsSearch),
+					Compact:      nil,
+				}
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+					theme.Toolbar(tbDesktop)
+					ui.Column().Style(
+						s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+						s.PaddingLeft(theme.S6), s.PaddingRight(theme.S6),
+						s.PaddingTop(theme.S3), s.PaddingBottom(theme.S6), s.Gap(0),
+					).Children(func() {
+						ui.Text(c.app.TLoc(loc, fwdParityPageTitle)).Style(theme.FPageTitle, s.TextColor(theme.CInk), s.Height(31), s.Shrink(0), s.SingleLine(true))
+						ui.DynamicOn(func() [2]int { return [2]int{len(c.app.PortForwards.Get()), len(filteredMemo.Get())} }, func(st [2]int) {
+							switch {
+							case st[0] > 0 && st[1] > 0:
+								c.fwdParityDesktopTable(loc, filteredMemo)
+							case st[0] == 0:
+								theme.CardChrome(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
+										theme.Icon(theme.IconArrowRight, 32, theme.CInkTertiary)
+										ui.Text(c.app.TLoc(loc, fwdParityEmptyAll)).Style(theme.FSheetTitle, s.TextColor(theme.CInk))
+										theme.Button(c.app.TLoc(loc, i18n.KeyForwardsNewTitle), theme.ButtonPrimary, c.openCreate)
+									})
+								}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+							default:
+								theme.CardChrome(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
+										theme.Icon(theme.IconSearch, 32, theme.CInkTertiary)
+										ui.Text(c.app.TLoc(loc, i18n.KeyCommonNoMatches)).Style(theme.FSheetTitle, s.TextColor(theme.CInk))
+									})
+								}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+							}
 						})
 					})
 				})
@@ -299,152 +402,169 @@ func (c *forwardsController) page() ui.Element {
 	})
 }
 
-func (c *forwardsController) desktopTable(filteredMemo *ui.Memo[[]domain.PortForward]) {
-	theme.CardChrome(func() {
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Height(theme.TableHeaderHeight),
-			s.PaddingX(theme.S3),
-			s.Align(s.Center),
-			s.Gap(theme.S2),
-		).Children(func() {
-			ui.Row().Style(s.Width(54), s.Shrink(0)).Children(func() {
-				theme.CapsLabel("State", s.Color{})
-			})
-			ui.Row().Style(s.Width(104), s.Shrink(0)).Children(func() {
-				theme.CapsLabel("Direction", s.Color{})
-			})
-			ui.Row().Style(s.Width(76), s.Shrink(0)).Children(func() {
-				theme.CapsLabel("Bind", s.Color{})
-			})
-			ui.Row().Style(s.Grow(1), s.MinWidth(180)).Children(func() {
-				theme.CapsLabel("Route", s.Color{})
-			})
-			ui.Row().Style(s.Width(210), s.Shrink(0)).Children(func() {
-				theme.CapsLabel("Traffic", s.Color{})
-			})
-			ui.Row().Style(s.Width(148), s.Shrink(0), s.Justify(s.End)).Children(func() {
-				theme.CapsLabel("Actions", s.Color{})
-			})
-		})
-
-		theme.Hairline(false)
-
-		ui.Column().Style(s.Width(s.Fill), s.PaddingTop(theme.S1), s.Gap(2)).Children(func() {
-			ui.For(filteredMemo, func(pf domain.PortForward) uuid.UUID { return pf.ID }, func(pf domain.PortForward) {
-				c.desktopRow(pf)
-			})
-		})
-	}, s.Padding(theme.S2))
+func fwdParityColumnAttrs(col int) []s.Attr {
+	switch col {
+	case 0:
+		return []s.Attr{s.Width(120), s.Shrink(0)}
+	case 1:
+		return []s.Attr{s.Width(90), s.Shrink(0)}
+	case 2:
+		return []s.Attr{s.Width(180), s.Shrink(0)}
+	case 3:
+		return []s.Attr{s.Width(200), s.Grow(1), s.Shrink(1), s.MinWidth(80)}
+	case 4:
+		return []s.Attr{s.Width(100), s.Shrink(0)}
+	default:
+		return []s.Attr{s.Width(60), s.Shrink(0)}
+	}
 }
 
-func (c *forwardsController) desktopRow(pf domain.PortForward) {
-	rule := pf
-	machineName := c.machineNameFor(rule)
-	dirLabel, dirIcon, dirStyle := forwardDirectionBadge(rule.ForwardOrientation)
-
-	statusFn := func() tunnel.TunnelStatus {
-		m := c.app.ForwardStatuses.Get()
-		if ts, ok := m[rule.ID]; ok {
-			return ts
-		}
-		return tunnel.TunnelStatus{ID: rule.ID, State: tunnel.StateStopped}
-	}
-	toneFn := func() theme.Tone {
-		return tunnelTone(statusFn().State)
-	}
-	isRunning := func() bool {
-		st := statusFn().State
-		return st == tunnel.StateActive || st == tunnel.StateStarting
-	}
-
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.MinHeight(48),
-		s.PaddingX(theme.S3),
-		s.PaddingY(theme.S1),
-		s.Radius(theme.RadiusLG),
-		s.Align(s.Center),
-		s.Gap(theme.S2),
-		s.Cursor(s.CursorPointer),
-		s.Background(func() s.Color {
-			if c.selectedID.Get() == rule.ID {
-				return theme.CRowSelected
-			}
-			return s.Transparent
-		}),
-		s.Hover(s.Background(theme.CRowHover)),
-	).OnClick(func() {
-		c.selectedID.Set(rule.ID)
-	}).ContextMenu(func(m *ui.Menu) {
-		c.buildForwardContextMenu(m, rule)
-	}).Children(func() {
-		// StatusDotHalo
-		ui.Row().Style(s.Width(54), s.Shrink(0), s.Align(s.Center)).Children(func() {
-			theme.StatusDotHalo(toneFn)
-		})
-
-		// Direction Tag
-		ui.Row().Style(s.Width(104), s.Shrink(0), s.Align(s.Center)).Children(func() {
-			theme.Tag(dirLabel, dirIcon, dirStyle)
-		})
-
-		// Bind port (monospace tabular)
-		ui.Row().Style(s.Width(76), s.Shrink(0), s.Align(s.Center)).Children(func() {
-			ui.Text(fmt.Sprintf(":%d", rule.BindPort)).Style(theme.FCode, s.FontWeight(s.Semibold), theme.FTabular)
-		})
-
-		// Route: → server → host:port
-		ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(2)).Children(func() {
-			ui.Text(fmt.Sprintf("→ %s → %s:%d", machineName, rule.TargetHost, rule.TargetPort)).
-				Style(theme.FCode, s.SingleLine(true))
-			ui.Show(func() bool { return statusFn().State == tunnel.StateError }, func() {
-				ui.Text(func() string { return "Error: " + statusFn().Error }).
-					Style(theme.FHelp, s.TextColor(theme.CDanger), s.SingleLine(true))
-			})
-		})
-
-		// Live tabular connections & bytes stats
-		ui.Column().Style(s.Width(210), s.Shrink(0), s.Gap(1)).Children(func() {
-			ui.Text(func() string {
-				return c.statsLine(statusFn())
-			}).Style(
-				s.FontSize(theme.FontCode),
-				theme.FTabular,
-				s.SingleLine(true),
-				s.TextColor(func() s.Color {
-					switch statusFn().State {
-					case tunnel.StateActive:
-						return theme.CSuccess
-					case tunnel.StateStarting:
-						return theme.CWarning
-					case tunnel.StateError:
-						return theme.CDanger
-					default:
-						return s.Palette.TextMuted
-					}
-				}),
-			)
-		})
-
-		// Start/Stop capsule toggle + Edit + Delete
-		ui.Row().Style(s.Width(148), s.Shrink(0), s.Align(s.Center), s.Justify(s.End), s.Gap(theme.S1)).Children(func() {
-			theme.SmallButton(func() string {
-				if isRunning() {
-					return "Stop"
+func (c *forwardsController) fwdParityDesktopTable(loc i18n.Locale, filteredMemo *ui.Memo[[]domain.PortForward]) {
+	theme.CardChrome(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill), s.Height(theme.TableHeaderHeight), s.Shrink(0),
+				s.Align(s.Center), s.PaddingLeft(theme.S1), s.PaddingRight(theme.S1),
+			).Children(func() {
+				keys := []i18n.Key{fwdParityColDirection, fwdParityColBind, fwdParityColThrough, fwdParityColTarget, fwdParityColStatus}
+				for col, key := range keys {
+					ui.Row().Style(append(fwdParityColumnAttrs(col), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+						ui.Text(c.app.TLoc(loc, key)).Style(s.FontSize(12), s.TextColor(theme.CInkTertiary), s.SingleLine(true))
+					})
 				}
-				return "Start"
-			}, theme.ButtonPrimary, func() {
-				c.toggleForward(rule.ID)
+				ui.Column().Style(fwdParityColumnAttrs(5)...)
 			})
-			theme.IconButton(theme.IconPencil, "Edit", theme.ButtonGhost, theme.ButtonSmall, func() {
-				c.openEdit(rule)
+
+			theme.Hairline(false)
+
+			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+					ui.For(filteredMemo, func(pf domain.PortForward) uuid.UUID { return pf.ID }, func(pf domain.PortForward) {
+						c.fwdParityDesktopRow(loc, pf)
+					})
+				})
 			})
-			theme.IconButton(theme.IconTrash, "Delete", theme.ButtonGhost, theme.ButtonSmall, func() {
-				c.deleteForward(rule)
+		})
+	}, s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MarginTop(theme.S5), s.Padding(theme.S2)).Focusable().OnShortcut(ui.Cmd, ui.KeyBackspace, func() {
+		c.fwdParityDeleteSelected()
+	})
+}
+
+func (c *forwardsController) fwdParityDesktopRow(loc i18n.Locale, pf domain.PortForward) {
+	ui.Row().Style(s.Width(s.Fill), s.Height(theme.TableRowHeight), s.Shrink(0), s.PaddingLeft(4), s.PaddingRight(4), s.Align(s.Center)).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill), s.Grow(1), s.Height(38), s.Radius(7), s.Align(s.Center), s.Cursor(s.CursorPointer),
+			s.Background(func() s.Color {
+				if c.selectedID.Get() == pf.ID {
+					return theme.CRowSelected
+				}
+				return s.Transparent
+			}),
+		).OnClick(func() {
+			c.selectedID.Set(pf.ID)
+		}).ContextMenu(func(m *ui.Menu) {
+			c.fwdParityDesktopMenu(m, loc, pf)
+		}).Children(func() {
+			ui.Row().Style(append(fwdParityColumnAttrs(0), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+				if pf.ForwardOrientation == domain.ForwardRemote {
+					theme.Tag(c.app.TLoc(loc, fwdParityRemoteTag), "", theme.TagNeutral)
+				} else {
+					theme.Tag(c.app.TLoc(loc, fwdParityLocalTag), "", theme.TagAccent)
+				}
+			})
+			ui.Row().Style(append(fwdParityColumnAttrs(1), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+				ui.Text(fmt.Sprintf(":%d", pf.BindPort)).Style(theme.FCode, s.TextColor(theme.CInk))
+			})
+			ui.Row().Style(append(fwdParityColumnAttrs(2), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+				ui.Text(func() string {
+					for _, m := range c.app.Machines.Get() {
+						if pf.UsingMachine != nil && m.ID == *pf.UsingMachine {
+							if m.Name != "" {
+								return m.Name
+							}
+							return "—"
+						}
+					}
+					return "—"
+				}).Style(theme.FBody, s.TextColor(theme.CInk), s.SingleLine(true))
+			})
+			ui.Row().Style(append(fwdParityColumnAttrs(3), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+				ui.Text(fmt.Sprintf("%s:%d", pf.TargetHost, pf.TargetPort)).Style(theme.FCode, s.TextColor(theme.CInk), s.SingleLine(true))
+			})
+			ui.Row().Style(append(fwdParityColumnAttrs(4), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Shrink(0), s.Background(func() s.Color {
+						if forwardRunning(c.app.ForwardStatuses.Get()[pf.ID].State) {
+							return theme.CSuccess
+						}
+						return theme.CInkTertiary
+					}))
+					ui.Text(func() string {
+						if forwardRunning(c.app.ForwardStatuses.Get()[pf.ID].State) {
+							return c.app.TLoc(loc, fwdParityActive)
+						}
+						return c.app.TLoc(loc, fwdParityOff)
+					}).Style(theme.FHelp, s.TextColor(func() s.Color {
+						if forwardRunning(c.app.ForwardStatuses.Get()[pf.ID].State) {
+							return theme.CSuccess
+						}
+						return theme.CInkTertiary
+					}), s.SingleLine(true))
+				})
+			})
+			ui.Row().Style(append(fwdParityColumnAttrs(5), s.PaddingLeft(0), s.PaddingRight(8), s.Justify(s.End), s.Align(s.Center))...).Children(func() {
+				ui.DynamicOn(func() bool { return forwardRunning(c.app.ForwardStatuses.Get()[pf.ID].State) }, func(on bool) {
+					localSig := ui.NewSignal(on)
+					ui.Watch(func() int { return c.opTick.Get() }, func(tick, _ int) {
+						if tick > 0 {
+							localSig.Set(forwardRunning(c.app.ForwardStatuses.Peek()[pf.ID].State))
+						}
+					})
+					ui.Switch(localSig, "").Label(fmt.Sprintf("Toggle forward :%d", pf.BindPort)).OnChange(func() {
+						if forwardRunning(c.app.ForwardStatuses.Peek()[pf.ID].State) != localSig.Peek() {
+							c.toggleForward(pf.ID)
+						}
+					})
+				})
 			})
 		})
 	})
+}
+
+func (c *forwardsController) fwdParityDesktopMenu(m *ui.Menu, loc i18n.Locale, pf domain.PortForward) {
+	m.Item(c.app.TLoc(loc, fwdParityEditEllipsis)).Disabled(forwardRunning(c.app.ForwardStatuses.Peek()[pf.ID].State)).OnClick(func() { c.openEdit(pf) })
+	m.Item(c.app.TLoc(loc, fwdParityDuplicate)).OnClick(func() { c.duplicateForward(pf) })
+	cmd := c.sshForwardCommand(pf)
+	m.Item(c.app.TLoc(loc, fwdParityCopySSH)).Disabled(cmd == "").OnClick(func() { ui.Current().WriteClipboard(cmd) })
+	m.Separator()
+	m.Item(c.app.TLoc(loc, fwdParityDeleteEllipsis)).Danger().OnClick(func() { c.deleteForwardDesktop(pf) })
+}
+
+func (c *forwardsController) deleteForwardDesktop(pf domain.PortForward) {
+	loc := c.app.Locale.Peek()
+	c.confirm.Set(&theme.Confirm{
+		Title:   fmt.Sprintf(c.app.TLoc(loc, fwdParityDeleteMsg), pf.BindPort),
+		Message: "",
+		Cancel:  c.app.TLoc(loc, i18n.KeyCommonCancel),
+		Action:  c.app.TLoc(loc, i18n.KeyCommonDelete),
+		OnConfirm: func() {
+			if err := c.app.DeletePortForward(pf.ID); err != nil {
+				c.app.ShowToast(text(c.app, "Delete failed: ", "删除失败：")+err.Error(), theme.ToneDanger)
+			}
+		},
+	})
+}
+
+func (c *forwardsController) fwdParityDeleteSelected() {
+	if c.selectedID.Peek() == uuid.Nil || c.editorOpen.Peek() || c.app.Locked.Peek() {
+		return
+	}
+	for _, pf := range c.app.PortForwards.Peek() {
+		if pf.ID == c.selectedID.Peek() {
+			c.deleteForwardDesktop(pf)
+			return
+		}
+	}
 }
 
 func (c *forwardsController) buildForwardContextMenu(m *ui.Menu, rule domain.PortForward) {
@@ -472,6 +592,18 @@ func (c *forwardsController) editorDialog() {
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompactSize(winSize.Get())
 	})
+	validMemo := ui.NewMemo(func() bool {
+		bp, e1 := strconv.Atoi(strings.TrimSpace(c.bindPort.Get()))
+		tp, e2 := strconv.Atoi(strings.TrimSpace(c.targetPort.Get()))
+		mid, e3 := uuid.Parse(strings.TrimSpace(c.machineID.Get()))
+		orient := c.orientation.Get()
+		return e1 == nil && bp >= 1 && bp <= 65535 &&
+			e2 == nil && tp >= 1 && tp <= 65535 &&
+			strings.TrimSpace(c.targetHost.Get()) != "" &&
+			e3 == nil && mid != uuid.Nil &&
+			(orient == domain.ForwardLocal || orient == domain.ForwardRemote)
+	})
+	optsMemo := ui.NewMemoFunc(func() []theme.Option[string] { return c.fwdParityPickerOptions() }, nil)
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
 		backdrop.Style(
@@ -514,166 +646,127 @@ func (c *forwardsController) editorDialog() {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Auto
+				return s.Px(420)
 			}),
-			s.MaxHeight(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(740)
-			}),
+			s.MaxWidth(s.Fill),
+			s.MaxHeight(s.Fill),
+			s.Padding(0),
+			s.Gap(0),
+			s.Background(theme.CSurfaceSolid),
+			s.Radius(theme.RadiusCard),
 			s.Overflow(s.Clip),
 			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
 			s.Enter(s.Opacity(0), s.Scale(0.96)),
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		loc := c.app.Locale.Peek()
-		title := c.app.TLoc(loc, i18n.KeyForwardsNewTitle)
-		if c.editingID.Peek() != uuid.Nil {
-			title = c.app.TLoc(loc, i18n.KeyForwardsEditTitle)
-		}
-
-		theme.Sheet(
-			title,
-			"",
-			func() {
-				ui.ScrollView().Style(
-					s.Width(s.Fill),
-					s.Grow(1),
-					s.MinHeight(0),
-					s.MaxHeight(func() s.Length {
-						if isCompact.Get() {
-							return s.Fill
-						}
-						return s.Px(500)
-					}),
-				).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						// Dynamic route hint matching Tamio PortForwardEditorSheet lead
+		panel.Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+				ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
+					ui.Column().Style(
+						s.Width(s.Fill), s.Shrink(0),
+						s.PaddingTop(16), s.PaddingLeft(20), s.PaddingRight(20),
+						s.Gap(2), s.MarginBottom(theme.S3),
+					).Children(func() {
+						ui.Text(func() string {
+							if c.editingID.Get() == uuid.Nil {
+								return c.app.TLoc(loc, i18n.KeyForwardsNewTitle)
+							}
+							return c.app.TLoc(loc, i18n.KeyForwardsEditTitle)
+						}).Style(theme.FSheetTitle, s.TextColor(theme.CInk))
 						ui.Text(func() string {
 							if c.orientation.Get() == domain.ForwardRemote {
-								return agentText(loc, "Server :port → this device → target", "服务器 :端口 → 本机 → 目标")
+								return c.app.TLoc(loc, fwdParityLeadRemote)
 							}
-							return agentText(loc, "This device :port → server → target", "本机 :端口 → 服务器 → 目标")
-						}).Style(theme.SubtitleStyle)
+							return c.app.TLoc(loc, fwdParityLeadLocal)
+						}).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted))
+					})
+					theme.Hairline(false)
 
-						ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
-							ui.Row().Style(errorBannerStyle).Children(func() {
-								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-								ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-							})
-						})
-
-						fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsOrientation), func() {
-							theme.Segmented(c.orientation, []theme.Option[domain.ForwardOrientation]{
-								{Value: domain.ForwardLocal, Label: c.app.TLoc(loc, i18n.KeyForwardsLocalL)},
-								{Value: domain.ForwardRemote, Label: c.app.TLoc(loc, i18n.KeyForwardsRemoteR)},
-							}, true)
-						})
-
-						fieldPair(120, 0, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsBindPort), func() {
-								theme.TextField(c.bindPort, "8080", true).Keyboard(ui.KeyboardNumber).Label("Bind Port")
-							})
-						}, func() {
-							ui.DynamicOn(c.machinesDigest, func(_ string) {
-								fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsThrough), func() {
-									theme.Picker(c.machineID, c.machinePickerOptions()).Style(s.Width(s.Fill))
+					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+						ui.Column().Style(
+							s.Width(s.Fill), s.Gap(14),
+							s.PaddingLeft(theme.S5), s.PaddingRight(theme.S5),
+							s.PaddingTop(theme.S4), s.PaddingBottom(theme.S2),
+						).Children(func() {
+							ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
+								ui.Row().Style(errorBannerStyle).Children(func() {
+									theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+									ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
 								})
 							})
-						})
 
-						fieldPair(0, 120, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetHost), func() {
-								theme.TextField(c.targetHost, "127.0.0.1", true).Keyboard(ui.KeyboardURL).Label("Target Host")
-							})
-						}, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsTargetPort), func() {
-								theme.TextField(c.targetPort, "80", true).Keyboard(ui.KeyboardNumber).Label("Target Port")
-							})
-						})
+							snipParityFormField(c.app.TLoc(loc, fwdParityOrientationCaption), func() {
+								theme.Tabs(c.orientation, []theme.Option[domain.ForwardOrientation]{
+									{Value: domain.ForwardLocal, Label: c.app.TLoc(loc, fwdParityListenLocal)},
+									{Value: domain.ForwardRemote, Label: c.app.TLoc(loc, fwdParityListenRemote)},
+								}).Style(s.Width(s.Fill), s.Height(28))
+							}, s.Shrink(0))
 
-						// Live equivalent SSH command preview
-						ui.Show(func() bool { return c.previewCommand() != "" }, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyForwardsEquivCmd), func() {
-								theme.Box(func() {
-									ui.Text(c.previewCommand).Style(theme.FCode)
+							ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Shrink(0)).Children(func() {
+								snipParityFormField(c.app.TLoc(loc, fwdParityBindPortCaption), func() {
+									theme.TextField(c.bindPort, "5433", true).Label("Bind Port")
+								}, s.Grow(1), s.MinWidth(0))
+								snipParityFormField(c.app.TLoc(loc, fwdParityForwardThrough), func() {
+									ui.DynamicOn(func() string {
+										opts := optsMemo.Get()
+										var b strings.Builder
+										for _, o := range opts {
+											b.WriteString(o.Value)
+											b.WriteByte('=')
+											b.WriteString(o.Label)
+											b.WriteByte('\n')
+										}
+										return b.String()
+									}, func(_ string) {
+										theme.Picker(c.machineID, optsMemo.Peek()).Style(s.Width(s.Fill))
+									})
+								}, s.Grow(1), s.MinWidth(0))
+							})
+
+							ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Shrink(0)).Children(func() {
+								snipParityFormField(c.app.TLoc(loc, fwdParityTargetHostCaption), func() {
+									theme.TextField(c.targetHost, "127.0.0.1", true).Label("Target Host")
+								}, s.Grow(1), s.MinWidth(0))
+								snipParityFormField(c.app.TLoc(loc, fwdParityTargetPortCaption), func() {
+									theme.TextField(c.targetPort, "5432", true).Label("Target Port")
+								}, s.Grow(1), s.MinWidth(0))
+							})
+
+							snipParityFormField(c.app.TLoc(loc, fwdParityEquivCaption), func() {
+								ui.Row().Style(
+									s.Width(s.Fill), s.Height(28), s.PaddingLeft(8), s.PaddingRight(8),
+									s.Radius(theme.RadiusLG), s.Background(theme.CFill6), s.Align(s.Center),
+								).Children(func() {
+									ui.Text(func() string { return c.previewCommand() }).Style(theme.FCode, s.SingleLine(true), s.TextColor(theme.CInk))
 								})
+							}, s.Shrink(0))
+						})
+					})
+					theme.Hairline(false)
+
+					ui.Column().Style(
+						s.Width(s.Fill), s.Height(56), s.Shrink(0),
+						s.PaddingLeft(20), s.PaddingRight(20), s.PaddingBottom(12), s.Justify(s.End),
+					).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Height(44), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(func() {
+							ui.Spacer()
+							theme.Button(c.app.TLoc(loc, i18n.KeyCommonCancel), theme.ButtonSecondary, func() {
+								c.editorErr.Set("")
+								c.editorOpen.Set(false)
 							})
+							theme.Button(c.app.TLoc(loc, i18n.KeyCommonSave), theme.ButtonSecondary, func() {
+								c.save(false)
+							}).Disabled(func() bool { return !validMemo.Get() })
+							theme.Button(c.app.TLoc(loc, i18n.KeyForwardsSaveAndStart), theme.ButtonPrimary, func() {
+								c.save(true)
+							}).Disabled(func() bool { return !validMemo.Get() })
 						})
 					})
 				})
-			},
-			func() {
-				theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
-					c.editorOpen.Set(false)
-				})
-				theme.Button(func() string { return c.app.T(i18n.KeyCommonSave) }, theme.ButtonSecondary, func() {
-					c.save(false)
-				})
-				theme.Button(func() string { return c.app.T(i18n.KeyForwardsSaveAndStart) }, theme.ButtonPrimary, func() {
-					c.save(true)
-				})
-			},
-		)
-	})
-}
-
-func (c *forwardsController) machinesDigest() string {
-	var b strings.Builder
-	for _, m := range c.app.Machines.Get() {
-		b.WriteString(m.ID.String())
-		b.WriteByte(':')
-		b.WriteString(m.Name)
-		b.WriteByte(':')
-		b.WriteString(m.RemoteAddress)
-		b.WriteByte(';')
-	}
-	return b.String()
-}
-
-func (c *forwardsController) machinePickerOptions() []theme.Option[string] {
-	all := c.app.Machines.Peek()
-	if len(all) == 0 {
-		return []theme.Option[string]{{Value: "", Label: "No servers available"}}
-	}
-	opts := make([]theme.Option[string], 0, len(all))
-	for _, m := range all {
-		name := strings.TrimSpace(m.Name)
-		if name == "" {
-			name = m.RemoteAddress
-		}
-		opts = append(opts, theme.Option[string]{
-			Value: m.ID.String(),
-			Label: name,
-			Icon:  theme.IconServer,
+			})
 		})
-	}
-	return opts
-}
-
-func (c *forwardsController) previewCommand() string {
-	bp, err1 := strconv.Atoi(strings.TrimSpace(c.bindPort.Get()))
-	tp, err2 := strconv.Atoi(strings.TrimSpace(c.targetPort.Get()))
-	th := strings.TrimSpace(c.targetHost.Get())
-	rawMID := strings.TrimSpace(c.machineID.Get())
-	if err1 != nil || err2 != nil || bp < 1 || bp > 65535 || tp < 1 || tp > 65535 || th == "" || rawMID == "" {
-		return ""
-	}
-	mid, err := uuid.Parse(rawMID)
-	if err != nil {
-		return ""
-	}
-	pf := domain.PortForward{
-		ID:                 uuid.Nil,
-		ForwardOrientation: c.orientation.Get(),
-		BindPort:           bp,
-		TargetHost:         th,
-		TargetPort:         tp,
-		UsingMachine:       &mid,
-	}
-	return c.sshForwardCommand(pf)
+	})
 }
 
 func forwardDirectionBadge(orient domain.ForwardOrientation) (string, theme.IconName, theme.TagStyle) {

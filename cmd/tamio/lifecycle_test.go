@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image/png"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -218,62 +221,289 @@ func TestBuildTrayMenuItems(t *testing.T) {
 }
 
 func TestBuildDesktopAppMenu(t *testing.T) {
-	var localCalls, newServerCalls, settingsCalls, updateCalls, sidebarCalls, closeCalls int
+	calls := map[string]int{}
+	bump := func(name string) func() { return func() { calls[name]++ } }
 	var navigated []state.Route
 	cb := appMenuCallbacks{
-		onNewLocalTerminal: func() { localCalls++ },
-		onNewServer:        func() { newServerCalls++ },
-		onOpenSettings:     func() { settingsCalls++ },
-		onCheckUpdates:     func() { updateCalls++ },
-		onToggleSidebar:    func() { sidebarCalls++ },
+		locale:             i18n.LocaleEN,
+		onNewLocalTerminal: bump("local"),
+		onNewServer:        bump("newServer"),
+		onOpenTerminals:    bump("openTerminals"),
+		onOpenSettings:     bump("settings"),
+		onOpenBackup:       bump("backup"),
+		onOpenMCP:          bump("mcp"),
+		onCheckUpdates:     bump("updates"),
+		onToggleSidebar:    bump("sidebar"),
+		onFind:             bump("find"),
+		onToggleSnippets:   bump("snippetsPanel"),
+		onMainWindow:       bump("mainWindow"),
 		onNavigate:         func(route state.Route) { navigated = append(navigated, route) },
-		onCloseTabOrWindow: func() { closeCalls++ },
+		onCloseWindow:      bump("closeWindow"),
 	}
 
-	macMenu := buildDesktopAppMenu("darwin", cb)
-	if macMenu == nil {
-		t.Fatal("buildDesktopAppMenu(darwin) returned nil")
+	assertSep := func(t *testing.T, it *mygo.MenuItem) {
+		t.Helper()
+		if it.Type != mygo.MenuItemSeparator {
+			t.Fatalf("expected separator, got %+v", it)
+		}
 	}
-	items := macMenu.Items()
-	if len(items) != 5 || items[0].Role != mygo.RoleAppMenu {
-		t.Fatalf("macOS top-level menu items = %d (first role=%q), want 5 starting with RoleAppMenu", len(items), items[0].Role)
-	}
-	fileItems := items[1].Submenu
-	viewItems := items[3].Submenu
-	if fileItems[0].Accelerator != "Cmd+T" || fileItems[1].Accelerator != "Cmd+N" || fileItems[6].Accelerator != "Cmd+W" {
-		t.Fatalf("unexpected macOS File accelerators: %q, %q, %q", fileItems[0].Accelerator, fileItems[1].Accelerator, fileItems[6].Accelerator)
-	}
-	if viewItems[0].Accelerator != "Ctrl+Cmd+S" || viewItems[2].Accelerator != "Cmd+1" {
-		t.Fatalf("unexpected macOS View accelerators: %q, %q", viewItems[0].Accelerator, viewItems[2].Accelerator)
-	}
-
-	fileItems[0].Click(fileItems[0], nil)
-	fileItems[1].Click(fileItems[1], nil)
-	fileItems[3].Click(fileItems[3], nil)
-	fileItems[4].Click(fileItems[4], nil)
-	fileItems[6].Click(fileItems[6], nil)
-	viewItems[0].Click(viewItems[0], nil)
-	viewItems[2].Click(viewItems[2], nil) // Home
-	viewItems[8].Click(viewItems[8], nil) // Files
-	if localCalls != 1 || newServerCalls != 1 || settingsCalls != 1 || updateCalls != 1 || closeCalls != 1 || sidebarCalls != 1 {
-		t.Fatalf("menu callbacks: local=%d srv=%d settings=%d updates=%d close=%d sidebar=%d", localCalls, newServerCalls, settingsCalls, updateCalls, closeCalls, sidebarCalls)
-	}
-	if len(navigated) != 2 || navigated[0] != state.RouteHome || navigated[1] != state.RouteFiles {
-		t.Fatalf("navigated = %+v, want [home files]", navigated)
+	assertItem := func(t *testing.T, it *mygo.MenuItem, label, accel string, role mygo.MenuRole) {
+		t.Helper()
+		if it.Type == mygo.MenuItemSeparator {
+			t.Fatalf("expected item %q, got separator", label)
+		}
+		if it.Label != label || it.Accelerator != accel || it.Role != role {
+			t.Fatalf("item = {Label:%q Accel:%q Role:%q}, want {%q %q %q}", it.Label, it.Accelerator, it.Role, label, accel, role)
+		}
+		if strings.Contains(it.Label, "Tamio") {
+			t.Fatalf("menu label must use Tamigo branding, not Tamio: %q", it.Label)
+		}
 	}
 
-	linuxMenu := buildDesktopAppMenu("linux", cb)
-	linuxItems := linuxMenu.Items()
-	if len(linuxItems) != 4 || linuxItems[0].Label != "File" {
-		t.Fatalf("linux top-level menu items = %d (first=%q), want 4 starting with File", len(linuxItems), linuxItems[0].Label)
-	}
-	linuxFile := linuxItems[0].Submenu
-	if linuxFile[0].Accelerator != "Ctrl+Shift+T" || linuxFile[1].Accelerator != "Ctrl+Shift+N" || linuxFile[6].Accelerator != "Ctrl+Shift+W" {
-		t.Fatalf("linux/windows must use Ctrl+Shift to avoid stealing terminal Ctrl+W/T/N, got %q, %q, %q", linuxFile[0].Accelerator, linuxFile[1].Accelerator, linuxFile[6].Accelerator)
-	}
-	if linuxItems[2].Submenu[0].Accelerator != "Ctrl+Shift+S" || linuxItems[2].Submenu[2].Accelerator != "Ctrl+Shift+1" {
-		t.Fatalf("unexpected linux View accelerators: %q, %q", linuxItems[2].Submenu[0].Accelerator, linuxItems[2].Submenu[2].Accelerator)
-	}
+	t.Run("darwin EN structure and native roles", func(t *testing.T) {
+		menu := buildDesktopAppMenu("darwin", cb)
+		if menu == nil {
+			t.Fatal("buildDesktopAppMenu(darwin) returned nil")
+		}
+		top := menu.Items()
+		if len(top) != 5 {
+			t.Fatalf("darwin top-level count = %d, want 5", len(top))
+		}
+		assertItem(t, top[0], "Tamigo", "", mygo.RoleAppMenu)
+		assertItem(t, top[1], "File", "", mygo.RoleFileMenu)
+		assertItem(t, top[2], "Edit", "", mygo.RoleEditMenu)
+		assertItem(t, top[3], "View", "", mygo.RoleViewMenu)
+		assertItem(t, top[4], "Window", "", mygo.RoleWindowMenu)
+
+		app := top[0].Submenu
+		if len(app) != 14 {
+			t.Fatalf("App submenu len = %d, want 14: %+v", len(app), app)
+		}
+		assertItem(t, app[0], "About Tamigo", "", mygo.RoleAbout)
+		assertItem(t, app[1], "Check for Updates…", "", "")
+		assertSep(t, app[2])
+		assertItem(t, app[3], "Settings…", "Cmd+,", "")
+		assertItem(t, app[4], "Backup & Sync…", "", "")
+		assertItem(t, app[5], "MCP Server…", "", "")
+		assertSep(t, app[6])
+		assertItem(t, app[7], "Services", "", mygo.RoleServices)
+		if app[7].Submenu == nil || app[7].Type != mygo.MenuItemSubmenu {
+			t.Fatal("Services item must keep an explicit non-nil submenu so setServicesMenu: fires")
+		}
+		assertSep(t, app[8])
+		assertItem(t, app[9], "Hide Tamigo", "Cmd+H", mygo.RoleHide)
+		assertItem(t, app[10], "Hide Others", "Alt+Cmd+H", mygo.RoleHideOthers)
+		assertItem(t, app[11], "Show All", "", mygo.RoleUnhide)
+		assertSep(t, app[12])
+		assertItem(t, app[13], "Quit Tamigo", "Cmd+Q", mygo.RoleQuit)
+
+		file := top[1].Submenu
+		if len(file) != 5 {
+			t.Fatalf("File submenu len = %d, want 5", len(file))
+		}
+		assertItem(t, file[0], "New Server…", "Cmd+Shift+N", "")
+		assertItem(t, file[1], "Open Terminals…", "Cmd+Shift+T", "")
+		assertItem(t, file[2], "New Local Terminal", "Cmd+T", "")
+		assertSep(t, file[3])
+		assertItem(t, file[4], "Close Window", "Cmd+W", mygo.RoleClose)
+		if file[4].Click != nil {
+			t.Fatal("darwin Close Window must use native RoleClose (performClose:), not Click, so OnClose keep-alive runs")
+		}
+
+		edit := top[2].Submenu
+		if len(edit) != 9 {
+			t.Fatalf("Edit submenu len = %d, want 9", len(edit))
+		}
+		assertItem(t, edit[0], "Undo", "CmdOrCtrl+Z", mygo.RoleUndo)
+		assertItem(t, edit[3], "Cut", "CmdOrCtrl+X", mygo.RoleCut)
+		assertItem(t, edit[4], "Copy", "CmdOrCtrl+C", mygo.RoleCopy)
+		assertItem(t, edit[5], "Paste", "CmdOrCtrl+V", mygo.RolePaste)
+		assertItem(t, edit[6], "Select All", "CmdOrCtrl+A", mygo.RoleSelectAll)
+		assertItem(t, edit[8], "Find…", "Cmd+F", "")
+
+		view := top[3].Submenu
+		if len(view) != 11 {
+			t.Fatalf("View submenu len = %d, want 11", len(view))
+		}
+		assertItem(t, view[0], "Toggle Sidebar", "Ctrl+Cmd+S", "")
+		assertItem(t, view[2], "Home", "Cmd+1", "")
+		assertItem(t, view[3], "Servers", "Cmd+2", "")
+		assertItem(t, view[4], "Identities", "Cmd+3", "")
+		assertItem(t, view[5], "Snippets", "Cmd+4", "")
+		assertItem(t, view[6], "Port Forward", "Cmd+5", "")
+		assertSep(t, view[7])
+		assertItem(t, view[8], "Toggle Full Screen", "Ctrl+Cmd+F", mygo.RoleToggleFullScreen)
+		assertSep(t, view[9])
+		assertItem(t, view[10], "Toggle Snippet Panel", "Alt+Cmd+S", "")
+		for _, gone := range []string{"Terminal", "Files"} {
+			for _, it := range view {
+				if it.Label == gone {
+					t.Fatalf("View menu must not keep old %q nav shortcut", gone)
+				}
+			}
+		}
+
+		win := top[4].Submenu
+		if len(win) != 6 {
+			t.Fatalf("Window submenu len = %d, want 6", len(win))
+		}
+		assertItem(t, win[0], "Minimize", "CmdOrCtrl+M", mygo.RoleMinimize)
+		assertItem(t, win[1], "Zoom", "", mygo.RoleZoom)
+		assertSep(t, win[2])
+		assertItem(t, win[3], "Main Window", "Cmd+0", "")
+		assertSep(t, win[4])
+		assertItem(t, win[5], "Bring All to Front", "", mygo.RoleFront)
+
+		// Native role items rely on AppKit selectors; custom items carry Click.
+		for _, native := range []*mygo.MenuItem{app[0], app[7], app[9], app[10], app[11], app[13], file[4], edit[0], edit[3], view[8], win[0], win[1], win[5]} {
+			if native.Click != nil {
+				t.Fatalf("native role item %q must not set Click (AppKit selector handles it)", native.Label)
+			}
+		}
+		for _, custom := range []*mygo.MenuItem{app[1], app[3], app[4], app[5], file[0], file[1], file[2], edit[8], view[0], view[10], win[3]} {
+			if custom.Click == nil {
+				t.Fatalf("custom item %q missing Click handler", custom.Label)
+			}
+		}
+	})
+
+	t.Run("darwin Click dispatch counts", func(t *testing.T) {
+		clear(calls)
+		navigated = nil
+		top := buildDesktopAppMenu("darwin", cb).Items()
+		clickAll := func(items []*mygo.MenuItem) {
+			for _, it := range items {
+				if it.Click != nil {
+					it.Click(it, nil)
+				}
+			}
+		}
+		clickAll(top[0].Submenu)
+		clickAll(top[1].Submenu)
+		clickAll(top[2].Submenu)
+		clickAll(top[3].Submenu)
+		clickAll(top[4].Submenu)
+
+		wantCounts := map[string]int{
+			"local": 1, "newServer": 1, "openTerminals": 1, "settings": 1,
+			"backup": 1, "mcp": 1, "updates": 1, "sidebar": 1, "find": 1,
+			"snippetsPanel": 1, "mainWindow": 1, "closeWindow": 0,
+		}
+		for k, want := range wantCounts {
+			if calls[k] != want {
+				t.Fatalf("callback %s called %d times, want %d (all=%v)", k, calls[k], want, calls)
+			}
+		}
+		wantNav := []state.Route{state.RouteHome, state.RouteServers, state.RouteIdentities, state.RouteSnippets, state.RoutePortForward}
+		if !slices.Equal(navigated, wantNav) {
+			t.Fatalf("navigated routes = %v, want %v", navigated, wantNav)
+		}
+	})
+
+	t.Run("darwin zh-CN labels", func(t *testing.T) {
+		zh := cb
+		zh.locale = i18n.LocaleZHCN
+		top := buildDesktopAppMenu("darwin", zh).Items()
+		assertItem(t, top[0].Submenu[0], "关于 Tamigo", "", mygo.RoleAbout)
+		assertItem(t, top[0].Submenu[3], "设置…", "Cmd+,", "")
+		assertItem(t, top[0].Submenu[4], "备份与同步…", "", "")
+		assertItem(t, top[0].Submenu[5], "MCP 服务…", "", "")
+		assertItem(t, top[0].Submenu[13], "退出 Tamigo", "Cmd+Q", mygo.RoleQuit)
+		assertItem(t, top[1].Submenu[0], "新建服务器…", "Cmd+Shift+N", "")
+		assertItem(t, top[1].Submenu[1], "批量打开终端…", "Cmd+Shift+T", "")
+		assertItem(t, top[1].Submenu[2], "新建本地终端", "Cmd+T", "")
+		assertItem(t, top[1].Submenu[4], "关闭窗口", "Cmd+W", mygo.RoleClose)
+		assertItem(t, top[2].Submenu[0], "撤销", "CmdOrCtrl+Z", mygo.RoleUndo)
+		assertItem(t, top[2].Submenu[8], "查找…", "Cmd+F", "")
+		assertItem(t, top[3].Submenu[2], "概览", "Cmd+1", "")
+		assertItem(t, top[3].Submenu[6], "端口转发", "Cmd+5", "")
+		assertItem(t, top[3].Submenu[8], "切换全屏", "Ctrl+Cmd+F", mygo.RoleToggleFullScreen)
+		assertItem(t, top[3].Submenu[10], "切换片段面板", "Alt+Cmd+S", "")
+		assertItem(t, top[4].Submenu[3], "主窗口", "Cmd+0", "")
+		assertItem(t, top[4].Submenu[5], "前置全部窗口", "", mygo.RoleFront)
+	})
+
+	t.Run("non-darwin linux structure accelerators and dispatch", func(t *testing.T) {
+		clear(calls)
+		navigated = nil
+		top := buildDesktopAppMenu("linux", cb).Items()
+		if len(top) != 4 {
+			t.Fatalf("linux top-level count = %d, want 4 (File, Edit, View, Window)", len(top))
+		}
+		assertItem(t, top[0], "File", "", mygo.RoleFileMenu)
+		assertItem(t, top[1], "Edit", "", mygo.RoleEditMenu)
+		assertItem(t, top[2], "View", "", mygo.RoleViewMenu)
+		assertItem(t, top[3], "Window", "", mygo.RoleWindowMenu)
+
+		file := top[0].Submenu
+		if len(file) != 10 {
+			t.Fatalf("linux File submenu len = %d, want 10", len(file))
+		}
+		assertItem(t, file[0], "New Server…", "Ctrl+Shift+N", "")
+		assertItem(t, file[1], "Open Terminals…", "Ctrl+Shift+O", "")
+		assertItem(t, file[2], "New Local Terminal", "Ctrl+Shift+T", "")
+		assertSep(t, file[3])
+		assertItem(t, file[4], "Settings…", "Ctrl+,", "")
+		assertItem(t, file[5], "Backup & Sync…", "", "")
+		assertItem(t, file[6], "MCP Server…", "", "")
+		assertItem(t, file[7], "Check for Updates…", "", "")
+		assertSep(t, file[8])
+		assertItem(t, file[9], "Close Window", "Ctrl+Shift+W", "")
+
+		edit := top[1].Submenu
+		assertItem(t, edit[8], "Find…", "Ctrl+Shift+F", "")
+
+		view := top[2].Submenu
+		assertItem(t, view[0], "Toggle Sidebar", "Ctrl+Shift+S", "")
+		for i, name := range []string{"Home", "Servers", "Identities", "Snippets", "Port Forward"} {
+			assertItem(t, view[2+i], name, fmt.Sprintf("Ctrl+Shift+%d", i+1), "")
+		}
+		assertItem(t, view[10], "Toggle Snippet Panel", "Ctrl+Alt+S", "")
+
+		win := top[3].Submenu
+		assertItem(t, win[3], "Main Window", "Ctrl+Shift+0", "")
+
+		// Non-darwin Close Window and Bring All to Front run via Click (no double close from performRole).
+		file[9].Click(file[9], nil)
+		win[5].Click(win[5], nil)
+		if calls["closeWindow"] != 1 || calls["mainWindow"] != 1 {
+			t.Fatalf("linux closeWindow=%d mainWindow=%d, want 1 each", calls["closeWindow"], calls["mainWindow"])
+		}
+
+		// Every callback wrapped so nil callbacks are safe to click.
+		emptyTop := buildDesktopAppMenu("linux", appMenuCallbacks{}).Items()
+		for _, m := range emptyTop {
+			for _, it := range m.Submenu {
+				if it.Click != nil {
+					it.Click(it, nil)
+				}
+			}
+		}
+	})
+
+	t.Run("locale default and fail-fast lookup", func(t *testing.T) {
+		if got := menuLabel(i18n.KeyMenuSettings, ""); got != "Settings…" {
+			t.Fatalf("menuLabel empty locale = %q, want Settings…", got)
+		}
+		m := buildDesktopAppMenu("darwin", appMenuCallbacks{}).Items()
+		assertItem(t, m[0].Submenu[3], "Settings…", "Cmd+,", "")
+		for _, tc := range []struct {
+			key i18n.Key
+			loc i18n.Locale
+		}{
+			{i18n.Key("menu.__missing__"), i18n.LocaleEN},
+			{i18n.KeyMenuSettings, i18n.Locale("bogus")},
+		} {
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Fatalf("menuLabel(%q, %q) must panic on lookup error", tc.key, tc.loc)
+					}
+				}()
+				_ = menuLabel(tc.key, tc.loc)
+			}()
+		}
+	})
 }
 
 func TestBackgroundApprovalWakeAndTrayRefreshHooks(t *testing.T) {

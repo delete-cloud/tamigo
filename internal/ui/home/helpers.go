@@ -268,13 +268,12 @@ func MachineGroups(machines []domain.Machine) []string {
 	seen := make(map[string]struct{})
 	groups := make([]string, 0)
 	for _, m := range machines {
-		g := strings.TrimSpace(m.Group)
-		if g == "" {
+		if m.Group == "" {
 			continue
 		}
-		if _, ok := seen[g]; !ok {
-			seen[g] = struct{}{}
-			groups = append(groups, g)
+		if _, ok := seen[m.Group]; !ok {
+			seen[m.Group] = struct{}{}
+			groups = append(groups, m.Group)
 		}
 	}
 	slices.Sort(groups)
@@ -284,10 +283,54 @@ func MachineGroups(machines []domain.Machine) []string {
 // FilterMachines filters machines by group ("" matches all) and search query.
 func FilterMachines(machines []domain.Machine, groupFilter, query string) []domain.Machine {
 	g := strings.TrimSpace(groupFilter)
+	raw := "all"
+	if g != "" {
+		raw = "group:" + g
+	}
+	return filterMachinesByGroup(machines, resolveGroupFilter(raw, machines), query)
+}
+
+func groupFilterIncludes(resolved string, m domain.Machine) bool {
+	switch {
+	case resolved == "" || resolved == "all":
+		return true
+	case resolved == "ungrouped":
+		return m.Group == ""
+	case strings.HasPrefix(resolved, "group:"):
+		return m.Group == strings.TrimPrefix(resolved, "group:")
+	default:
+		return true
+	}
+}
+
+func resolveGroupFilter(raw string, machines []domain.Machine) string {
+	if raw == "" || raw == "all" {
+		return "all"
+	}
+	if raw == "ungrouped" {
+		for _, m := range machines {
+			if m.Group == "" {
+				return "ungrouped"
+			}
+		}
+		return "all"
+	}
+	if strings.HasPrefix(raw, "group:") {
+		g := strings.TrimPrefix(raw, "group:")
+		for _, m := range machines {
+			if m.Group == g {
+				return raw
+			}
+		}
+	}
+	return "all"
+}
+
+func filterMachinesByGroup(machines []domain.Machine, resolvedFilter, query string) []domain.Machine {
 	q := strings.TrimSpace(query)
 	out := make([]domain.Machine, 0, len(machines))
 	for _, m := range machines {
-		if g != "" && !strings.EqualFold(strings.TrimSpace(m.Group), g) {
+		if !groupFilterIncludes(resolvedFilter, m) {
 			continue
 		}
 		if q != "" && !m.MatchesSearch(q) {
@@ -296,6 +339,17 @@ func FilterMachines(machines []domain.Machine, groupFilter, query string) []doma
 		out = append(out, m)
 	}
 	return out
+}
+
+// homeGridColumns computes Tamio's flow columns (min item width 240, gap 12) and item width.
+func homeGridColumns(width float32) (int, float32) {
+	w := width
+	if w <= 0 {
+		w = 960
+	}
+	cols := max(1, int(math.Floor(float64((w+12)/(240+12)))))
+	itemW := (w - float32(cols-1)*12) / float32(cols)
+	return cols, itemW
 }
 
 // MachineHasCredentials reports whether m can attempt SSH telemetry (either via

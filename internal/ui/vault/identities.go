@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
@@ -52,6 +53,7 @@ type identitiesController struct {
 	detailPublicKey    *ui.Signal[string]
 	detailReplacingKey *ui.Signal[bool]
 	detailHasGenKey    *ui.Signal[bool]
+	detailLoadedKey    *ui.Signal[bool]
 	detailErr          *ui.Signal[string]
 	// detailGenPrivKey stays completely outside the UI tree so PEM material is NEVER rendered.
 	detailGenPrivKey     string
@@ -71,6 +73,7 @@ type identitiesController struct {
 	privateKeyInput      *ui.Signal[string]
 	publicKeyView        *ui.Signal[string]
 	hasGeneratedKey      *ui.Signal[bool]
+	editorLoadedKey      *ui.Signal[bool]
 	generatedPrivateKey  string
 	generatedAppliedPass string
 	editorErr            *ui.Signal[string]
@@ -89,6 +92,32 @@ type identitiesController struct {
 	keygenAppliedPassphrase string
 
 	confirm *ui.Signal[*theme.Confirm]
+
+	openKeyFileDialog    func() ([]string, error)
+	editorReplacingKey   *ui.Signal[bool]
+	editorAllowsPassword bool
+	detailAgentSource    *ui.Signal[string]
+	editorAgentSource    *ui.Signal[string]
+	detailBaselinePub    string
+
+	keyFileGenMu sync.Mutex
+	keyFileGen   map[*ui.Signal[string]]uint64
+}
+
+func (c *identitiesController) bumpKeyFileGen(privSig *ui.Signal[string]) uint64 {
+	c.keyFileGenMu.Lock()
+	defer c.keyFileGenMu.Unlock()
+	if c.keyFileGen == nil {
+		c.keyFileGen = make(map[*ui.Signal[string]]uint64)
+	}
+	c.keyFileGen[privSig]++
+	return c.keyFileGen[privSig]
+}
+
+func (c *identitiesController) keyFileGenCurrent(privSig *ui.Signal[string], gen uint64) bool {
+	c.keyFileGenMu.Lock()
+	defer c.keyFileGenMu.Unlock()
+	return c.keyFileGen[privSig] == gen
 }
 
 func newIdentitiesController(app *state.AppState) *identitiesController {
@@ -108,6 +137,7 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 		detailPublicKey:    ui.NewSignal(""),
 		detailReplacingKey: ui.NewSignal(false),
 		detailHasGenKey:    ui.NewSignal(false),
+		detailLoadedKey:    ui.NewSignal(false),
 		detailErr:          ui.NewSignal(""),
 		editorOpen:         ui.NewSignal(false),
 		editingID:          ui.NewSignal(uuid.Nil),
@@ -121,6 +151,7 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 		privateKeyInput:    ui.NewSignal(""),
 		publicKeyView:      ui.NewSignal(""),
 		hasGeneratedKey:    ui.NewSignal(false),
+		editorLoadedKey:    ui.NewSignal(false),
 		editorErr:          ui.NewSignal(""),
 		keygenOpen:         ui.NewSignal(false),
 		keygenName:         ui.NewSignal("Ed25519 Key"),
@@ -131,6 +162,9 @@ func newIdentitiesController(app *state.AppState) *identitiesController {
 		keygenHasKey:       ui.NewSignal(false),
 		keygenErr:          ui.NewSignal(""),
 		confirm:            ui.NewSignal[*theme.Confirm](nil),
+		editorReplacingKey: ui.NewSignal(true),
+		detailAgentSource:  ui.NewSignal("system"),
+		editorAgentSource:  ui.NewSignal("system"),
 	}
 }
 
@@ -149,6 +183,8 @@ func authModeFromRedacted(red domain.RedactedIdentity) identAuthMode {
 }
 
 func (c *identitiesController) loadDetail(red domain.RedactedIdentity) {
+	c.bumpKeyFileGen(c.detailPrivKey)
+	c.bumpKeyFileGen(c.detailPublicKey)
 	c.detailID.Set(red.ID)
 	c.detailName.Set(red.Name)
 	c.detailUsername.Set(red.Username)
@@ -161,9 +197,20 @@ func (c *identitiesController) loadDetail(red domain.RedactedIdentity) {
 	c.detailAgent.load(red, c.detailPublicKey)
 	c.detailReplacingKey.Set(!red.HasPrivateKey)
 	c.detailHasGenKey.Set(false)
+	c.detailLoadedKey.Set(false)
 	c.detailGenPrivKey = ""
 	c.detailGenAppliedPass = ""
 	c.detailErr.Set("")
+	c.detailBaselinePub = c.detailPublicKey.Peek()
+	src := "system"
+	if authModeFromRedacted(red) == identMode1Password {
+		src = "1password"
+	} else if c.detailAgent.custom.Peek() {
+		src = "custom"
+	}
+	if c.detailAgentSource.Peek() != src {
+		c.detailAgentSource.Set(src)
+	}
 }
 
 func (c *identitiesController) saveDetail() {
@@ -208,14 +255,29 @@ func (c *identitiesController) saveDetail() {
 	c.detailGenPrivKey = ""
 	c.detailGenAppliedPass = ""
 	c.detailHasGenKey.Set(false)
+	c.detailLoadedKey.Set(false)
+	c.bumpKeyFileGen(c.detailPrivKey)
+	c.bumpKeyFileGen(c.detailPublicKey)
 	c.detailReplacingKey.Set(false)
 	c.detailErr.Set("")
 	if updated, ok := c.app.IdentityByID(id); ok {
 		c.detailAgent.load(updated, c.detailPublicKey)
+		c.detailReplacingKey.Set(!updated.HasPrivateKey)
+		c.detailBaselinePub = updated.PublicKey
+		src := "system"
+		if authModeFromRedacted(updated) == identMode1Password {
+			src = "1password"
+		} else if c.detailAgent.custom.Peek() {
+			src = "custom"
+		}
+		if c.detailAgentSource.Peek() != src {
+			c.detailAgentSource.Set(src)
+		}
 	}
 }
 
 func (c *identitiesController) generateDetailEd25519() {
+	c.bumpKeyFileGen(c.detailPrivKey)
 	comment := strings.TrimSpace(c.detailName.Peek())
 	if comment == "" {
 		comment = "tamigo"
@@ -226,17 +288,21 @@ func (c *identitiesController) generateDetailEd25519() {
 		c.detailErr.Set("Ed25519 keygen failed: " + err.Error())
 		return
 	}
+	c.bumpKeyFileGen(c.detailPublicKey)
 	c.detailGenPrivKey = privPEM
 	c.detailGenAppliedPass = passphrase
 	c.detailPrivKey.Set("")
 	c.detailPublicKey.Set(strings.TrimSpace(pubAuth))
 	c.detailHasGenKey.Set(true)
+	c.detailLoadedKey.Set(false)
 	c.detailMode.Set(identModeKey)
 	c.detailErr.Set("")
 	c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesKeygenToast), theme.ToneOK)
 }
 
 func (c *identitiesController) openCreate() {
+	c.bumpKeyFileGen(c.privateKeyInput)
+	c.bumpKeyFileGen(c.publicKeyView)
 	c.keygenOpen.Set(false)
 	c.editingID.Set(uuid.Nil)
 	c.name.Set("")
@@ -248,13 +314,21 @@ func (c *identitiesController) openCreate() {
 	c.privateKeyInput.Set("")
 	c.editorAgent.load(domain.RedactedIdentity{}, c.publicKeyView)
 	c.hasGeneratedKey.Set(false)
+	c.editorLoadedKey.Set(false)
 	c.generatedPrivateKey = ""
 	c.generatedAppliedPass = ""
 	c.editorErr.Set("")
+	c.editorReplacingKey.Set(true)
+	c.editorAllowsPassword = false
+	if c.editorAgentSource.Peek() != "system" {
+		c.editorAgentSource.Set("system")
+	}
 	c.editorOpen.Set(true)
 }
 
 func (c *identitiesController) openEdit(red domain.RedactedIdentity) {
+	c.bumpKeyFileGen(c.privateKeyInput)
+	c.bumpKeyFileGen(c.publicKeyView)
 	c.keygenOpen.Set(false)
 	c.editingID.Set(red.ID)
 	c.name.Set(red.Name)
@@ -267,13 +341,26 @@ func (c *identitiesController) openEdit(red domain.RedactedIdentity) {
 	c.privateKeyInput.Set("")
 	c.editorAgent.load(red, c.publicKeyView)
 	c.hasGeneratedKey.Set(false)
+	c.editorLoadedKey.Set(false)
 	c.generatedPrivateKey = ""
 	c.generatedAppliedPass = ""
 	c.editorErr.Set("")
+	c.editorReplacingKey.Set(!red.HasPrivateKey)
+	c.editorAllowsPassword = red.AuthKind == domain.IdentityAuthPassword
+	src := "system"
+	if authModeFromRedacted(red) == identMode1Password {
+		src = "1password"
+	} else if c.editorAgent.custom.Peek() {
+		src = "custom"
+	}
+	if c.editorAgentSource.Peek() != src {
+		c.editorAgentSource.Set(src)
+	}
 	c.editorOpen.Set(true)
 }
 
 func (c *identitiesController) generateEd25519InEditor() {
+	c.bumpKeyFileGen(c.privateKeyInput)
 	comment := strings.TrimSpace(c.name.Peek())
 	if comment == "" {
 		comment = strings.TrimSpace(c.username.Peek())
@@ -287,11 +374,13 @@ func (c *identitiesController) generateEd25519InEditor() {
 		c.editorErr.Set("Ed25519 keygen failed: " + err.Error())
 		return
 	}
+	c.bumpKeyFileGen(c.publicKeyView)
 	c.generatedPrivateKey = privPEM
 	c.generatedAppliedPass = passphrase
 	c.privateKeyInput.Set("")
 	c.publicKeyView.Set(strings.TrimSpace(pubAuth))
 	c.hasGeneratedKey.Set(true)
+	c.editorLoadedKey.Set(false)
 	c.authMode.Set(identModeKey)
 	c.editorErr.Set("")
 	c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesKeygenToast), theme.ToneOK)
@@ -343,6 +432,9 @@ func (c *identitiesController) saveEditor() {
 	c.generatedPrivateKey = ""
 	c.generatedAppliedPass = ""
 	c.hasGeneratedKey.Set(false)
+	c.editorLoadedKey.Set(false)
+	c.bumpKeyFileGen(c.privateKeyInput)
+	c.bumpKeyFileGen(c.publicKeyView)
 	c.editorErr.Set("")
 	c.editorOpen.Set(false)
 	c.selectedID.Set(id)
@@ -394,15 +486,30 @@ func (c *identitiesController) loadKeyFileInto(
 	passSig *ui.Signal[string],
 	errSig *ui.Signal[string],
 	clearGen func(),
+	onLoaded func(),
 ) {
+	// Each import is bound to the draft generation it started in so a late
+	// picker/read completion cannot write into another identity or a closed sheet.
+	gen := c.bumpKeyFileGen(privSig)
 	uiCtx := ui.Current()
+	openDialog := c.openKeyFileDialog
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Title: "Select SSH Private Key File",
-		})
+		var paths []string
+		var err error
+		if openDialog != nil {
+			paths, err = openDialog()
+		} else {
+			paths, err = mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Title: "Select SSH Private Key File",
+			})
+		}
 		if err != nil {
 			msg := "Key file picker failed: " + err.Error()
-			uiCtx.Post(func() { errSig.Set(msg) })
+			uiCtx.Post(func() {
+				if c.keyFileGenCurrent(privSig, gen) {
+					errSig.Set(msg)
+				}
+			})
 			return
 		}
 		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
@@ -411,26 +518,52 @@ func (c *identitiesController) loadKeyFileInto(
 		raw, err := os.ReadFile(paths[0])
 		if err != nil {
 			msg := "Read key file failed: " + err.Error()
-			uiCtx.Post(func() { errSig.Set(msg) })
+			uiCtx.Post(func() {
+				if c.keyFileGenCurrent(privSig, gen) {
+					errSig.Set(msg)
+				}
+			})
 			return
 		}
 		pemText := strings.TrimSpace(string(raw))
 		if pemText == "" {
-			uiCtx.Post(func() { errSig.Set("Selected key file is empty") })
+			uiCtx.Post(func() {
+				if c.keyFileGenCurrent(privSig, gen) {
+					errSig.Set("Selected key file is empty")
+				}
+			})
 			return
 		}
 		uiCtx.Post(func() {
-			if clearGen != nil {
-				clearGen()
+			if !c.keyFileGenCurrent(privSig, gen) {
+				return
 			}
-			privSig.Set(pemText)
-			if pub, pErr := tssh.PublicKeyFromPrivate(pemText, passSig.Peek()); pErr == nil {
-				pubSig.Set(strings.TrimSpace(pub))
-			}
-			errSig.Set("")
-			c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesLoadedKeyToast), theme.ToneOK)
+			c.applyLoadedKeyFile(pemText, privSig, pubSig, passSig, errSig, clearGen, onLoaded)
 		})
 	}()
+}
+
+func (c *identitiesController) applyLoadedKeyFile(
+	pemText string,
+	privSig, pubSig, passSig, errSig *ui.Signal[string],
+	clearGen func(),
+	onLoaded func(),
+) {
+	if clearGen != nil {
+		clearGen()
+	}
+	privSig.Set(pemText)
+	if pub, pErr := tssh.PublicKeyFromPrivate(pemText, passSig.Peek()); pErr == nil {
+		// Installing a public half derived from the imported private key also
+		// supersedes any standalone public-key import still in flight.
+		c.bumpKeyFileGen(pubSig)
+		pubSig.Set(strings.TrimSpace(pub))
+	}
+	if onLoaded != nil {
+		onLoaded()
+	}
+	errSig.Set("")
+	c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesLoadedKeyToast), theme.ToneOK)
 }
 
 func reEncryptPEMWithPassphrase(rawPEM, oldPassphrase, comment, newPassphrase string) (string, error) {
@@ -566,8 +699,8 @@ func (c *identitiesController) persistIdentity(
 	}
 
 	ident.Username = strings.TrimSpace(username)
-	ident.Group = strings.TrimSpace(group)
-	ident.Comment = strings.TrimSpace(comment)
+	ident.Group = group
+	ident.Comment = comment
 	ident.SetName(strings.TrimSpace(name))
 
 	switch mode {
@@ -669,6 +802,43 @@ func (c *identitiesController) machinesUsingIdentity(id uuid.UUID) []string {
 	return names
 }
 
+func (c *identitiesController) machinesUsingIdentityPeek(id uuid.UUID) []string {
+	idStr := id.String()
+	var names []string
+	for _, m := range c.app.Machines.Peek() {
+		if m.AssociatedIdentity != nil && *m.AssociatedIdentity == idStr {
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = m.RemoteAddress
+			}
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func (c *identitiesController) commitDetailIfValid() {
+	id := c.detailID.Peek()
+	if id == uuid.Nil {
+		return
+	}
+	red, ok := c.app.IdentityByID(id)
+	if !ok || !identParityDetailDirty(c, red, true) {
+		return
+	}
+	m := c.detailMode.Peek()
+	priv := c.detailPrivKey.Peek()
+	kept := (red.HasPrivateKey && !c.detailReplacingKey.Peek() && strings.TrimSpace(priv) == "") || c.detailHasGenKey.Peek()
+	_, _, valid := identParityEvalProblem(c.app.Locale.Peek(), c.app, m, priv, kept, c.detailPassword.Peek(), red.HasPassword)
+	if !valid {
+		return
+	}
+	if m == identModeSSHAgent && c.detailAgent.custom.Peek() && strings.TrimSpace(c.detailAgent.path.Peek()) == "" {
+		return
+	}
+	c.saveDetail()
+}
+
 func (c *identitiesController) page() ui.Element {
 	sharedMemo := ui.NewMemoFunc(func() []domain.RedactedIdentity {
 		all := c.app.Identities.Get()
@@ -682,20 +852,24 @@ func (c *identitiesController) page() ui.Element {
 	}, nil)
 
 	filteredMemo := ui.NewMemoFunc(func() []domain.RedactedIdentity {
-		q := strings.ToLower(strings.TrimSpace(c.query.Get()))
+		q := strings.ToLower(c.query.Get())
 		all := sharedMemo.Get()
 		out := make([]domain.RedactedIdentity, 0, len(all))
 		for _, id := range all {
 			if q != "" {
-				hay := strings.ToLower(id.DisplayName + " " + id.Group + " " + id.Comment + " " + id.Username + " " + id.KeyAlgorithm)
-				if !strings.Contains(hay, q) {
+				if !strings.Contains(strings.ToLower(id.Name), q) &&
+					!strings.Contains(strings.ToLower(id.Group), q) &&
+					!strings.Contains(strings.ToLower(id.Comment), q) {
 					continue
 				}
 			}
 			out = append(out, id)
 		}
 		slices.SortFunc(out, func(a, b domain.RedactedIdentity) int {
-			return strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName))
+			if c := strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName)); c != 0 {
+				return c
+			}
+			return strings.Compare(a.DisplayName, b.DisplayName)
 		})
 		return out
 	}, nil)
@@ -704,8 +878,7 @@ func (c *identitiesController) page() ui.Element {
 		items := filteredMemo.Get()
 		byGroup := make(map[string][]domain.RedactedIdentity)
 		for _, id := range items {
-			g := strings.TrimSpace(id.Group)
-			byGroup[g] = append(byGroup[g], id)
+			byGroup[id.Group] = append(byGroup[id.Group], id)
 		}
 		names := make([]string, 0, len(byGroup))
 		for g := range byGroup {
@@ -718,13 +891,23 @@ func (c *identitiesController) page() ui.Element {
 			if b == "" && a != "" {
 				return -1
 			}
-			return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+			if c := strings.Compare(strings.ToLower(a), strings.ToLower(b)); c != 0 {
+				return c
+			}
+			return strings.Compare(a, b)
 		})
 		buckets := make([]identityGroupBucket, 0, len(names))
 		for _, name := range names {
+			items := byGroup[name]
+			slices.SortFunc(items, func(a, b domain.RedactedIdentity) int {
+				if c := strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName)); c != 0 {
+					return c
+				}
+				return strings.Compare(a.DisplayName, b.DisplayName)
+			})
 			buckets = append(buckets, identityGroupBucket{
 				Name:       name,
-				Identities: byGroup[name],
+				Identities: items,
 			})
 		}
 		return buckets
@@ -732,26 +915,37 @@ func (c *identitiesController) page() ui.Element {
 
 	effectiveSelectedID := ui.NewMemo(func() uuid.UUID {
 		cur := c.selectedID.Get()
-		items := filteredMemo.Get()
-		for _, id := range items {
+		for _, id := range sharedMemo.Get() {
 			if id.ID == cur {
 				return cur
 			}
 		}
-		if len(items) > 0 {
-			return items[0].ID
+		for _, b := range groupedMemo.Get() {
+			if len(b.Identities) > 0 {
+				return b.Identities[0].ID
+			}
 		}
 		return uuid.Nil
 	})
 
 	// Hydrate detail editor whenever selection changes (write-only safe).
 	ui.Watch(effectiveSelectedID.Get, func(id, _ uuid.UUID) {
+		if c.selectedID.Peek() != id {
+			c.selectedID.Set(id)
+		}
 		if id == uuid.Nil {
-			c.detailID.Set(uuid.Nil)
+			c.bumpKeyFileGen(c.detailPrivKey)
+			c.bumpKeyFileGen(c.detailPublicKey)
+			if c.detailID.Peek() != uuid.Nil {
+				c.detailID.Set(uuid.Nil)
+			}
+			c.detailErr.Set("")
 			return
 		}
-		if red, ok := c.app.IdentityByID(id); ok {
-			c.loadDetail(red)
+		if c.detailID.Peek() != id {
+			if red, ok := c.app.IdentityByID(id); ok {
+				c.loadDetail(red)
+			}
 		}
 	})
 
@@ -763,6 +957,9 @@ func (c *identitiesController) page() ui.Element {
 			c.generatedPrivateKey = ""
 			c.generatedAppliedPass = ""
 			c.hasGeneratedKey.Set(false)
+			c.editorLoadedKey.Set(false)
+			c.bumpKeyFileGen(c.privateKeyInput)
+			c.bumpKeyFileGen(c.publicKeyView)
 		}
 	})
 	ui.Watch(c.keygenOpen.Get, func(open, _ bool) {
@@ -773,6 +970,8 @@ func (c *identitiesController) page() ui.Element {
 			c.keygenHasKey.Set(false)
 		}
 	})
+	identParityBindAgentSource(c.detailAgentSource, c.detailMode, c.detailAgent)
+	identParityBindAgentSource(c.editorAgentSource, c.authMode, c.editorAgent)
 
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
@@ -780,52 +979,90 @@ func (c *identitiesController) page() ui.Element {
 	})
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
-			tb := theme.ToolbarSpec{
-				Trailing: func() {
-					theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesGenEd25519), theme.IconSparkles, theme.ButtonSecondary, theme.ButtonRegular, c.openKeygen)
-				},
-				Primary: &theme.ToolbarAction{
+		type toolbarKey struct {
+			loc     i18n.Locale
+			compact bool
+		}
+		tbKey := ui.NewMemo(func() toolbarKey {
+			return toolbarKey{loc: c.app.Locale.Get(), compact: isCompact.Get()}
+		})
+		ui.DynamicOn(tbKey.Get, func(tk toolbarKey) {
+			loc := tk.loc
+			var primary *theme.ToolbarAction
+			if tk.compact {
+				primary = &theme.ToolbarAction{
 					Title:   c.app.TLoc(loc, i18n.KeyIdentitiesNewKey),
 					Icon:    theme.IconPlus,
 					Primary: true,
 					OnClick: c.openCreate,
-				},
+				}
+			}
+			tb := theme.ToolbarSpec{
+				Primary:      primary,
 				Search:       c.query,
 				SearchPrompt: c.app.TLoc(loc, i18n.KeyIdentitiesSearch),
+				Trailing: func() {
+					theme.ToolbarPrimary(c.app.TLoc(loc, "common.new"), theme.IconPlus, c.openCreate).
+						Label(c.app.TLoc(loc, i18n.KeyIdentitiesNewKey)).
+						Tooltip(c.app.TLoc(loc, i18n.KeyIdentitiesNewKey))
+				},
 				Compact: &theme.CompactBar{
 					Title: func() string { return c.app.TLoc(loc, i18n.KeyNavIdentities) },
 					Trailing: func() {
 						theme.MoreButton(c.app.TLoc(loc, i18n.KeyHomeMoreActions), func(m *ui.Menu) {
-							m.Item(c.app.TLoc(loc, i18n.KeyIdentitiesGenEd25519)).Icon(theme.MenuIcon(theme.IconSparkles)).OnClick(c.openKeygen)
+							m.Item(c.app.TPeek(i18n.KeyIdentitiesGenEd25519)).Icon(theme.MenuIcon(theme.IconSparkles)).OnClick(c.openKeygen)
 						})
 					},
 				},
 			}
 
-			theme.PageScaffold("", tb, true, func() {
-				theme.DesktopPageTitle(c.app.TLoc(loc, i18n.KeyNavIdentities))
-			}, func() {
-				ui.Show(func() bool { return len(sharedMemo.Get()) == 0 }, func() {
-					theme.EmptyStateIcon(
-						theme.IconKeyRound,
-						c.app.TLoc(loc, i18n.KeyIdentitiesEmptyTitle),
-						c.app.TLoc(loc, i18n.KeyIdentitiesEmptyDesc),
-						c.app.TLoc(loc, i18n.KeyIdentitiesNewKey),
-						c.openCreate,
-					)
-				}, func() {
-					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
-						theme.EmptyStateIcon(
-							theme.IconSearch,
-							c.app.TLoc(loc, i18n.KeyCommonNoMatches),
-							c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
-							"",
-							nil,
-						)
+			theme.Toolbar(tb)
+			ui.Column().Style(
+				s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+				s.PaddingLeft(theme.S6), s.PaddingRight(theme.S6),
+				s.PaddingTop(theme.S3), s.PaddingBottom(theme.S6),
+			).Children(func() {
+				ui.Show(func() bool { return !isCompact.Get() }, func() {
+					ui.Text(c.app.TLoc(loc, "identities.parity.title")).Style(theme.FPageTitle, s.Height(30), s.SingleLine(true))
+				})
+				ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MarginTop(func() float32 {
+					if isCompact.Get() {
+						return theme.S2
+					}
+					return theme.S5
+				})).Children(func() {
+					ui.Show(func() bool { return len(sharedMemo.Get()) == 0 }, func() {
+						ui.Show(isCompact, func() {
+							theme.EmptyStateIcon(
+								theme.IconUser,
+								c.app.TLoc(loc, "identities.parity.empty_title"),
+								c.app.TLoc(loc, "identities.parity.empty_desc"),
+								c.app.TLoc(loc, i18n.KeyIdentitiesNewKey),
+								c.openCreate,
+							)
+						}, func() {
+							theme.CardChrome(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
+									theme.Icon(theme.IconUser, 28, theme.CInkTertiary)
+									ui.Text(c.app.TLoc(loc, "identities.parity.empty_title")).Style(theme.FBodyStrong)
+									ui.Text(c.app.TLoc(loc, "identities.parity.empty_desc")).Style(theme.FHelp, s.TextAlign(s.Center))
+									theme.Button(c.app.TLoc(loc, i18n.KeyIdentitiesNewKey), theme.ButtonPrimary, c.openCreate)
+								})
+							}, s.Width(s.Fill), s.Height(240))
+						})
 					}, func() {
 						ui.Show(isCompact, func() {
-							c.compactList(loc, filteredMemo)
+							ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+								theme.EmptyStateIcon(
+									theme.IconSearch,
+									c.app.TLoc(loc, i18n.KeyCommonNoMatches),
+									c.app.TLoc(loc, i18n.KeyCommonTryAnotherSearch),
+									"",
+									nil,
+								)
+							}, func() {
+								c.compactList(loc, filteredMemo)
+							})
 						}, func() {
 							c.desktopSplit(loc, groupedMemo, effectiveSelectedID)
 						})
@@ -841,348 +1078,185 @@ func (c *identitiesController) page() ui.Element {
 }
 
 func (c *identitiesController) desktopSplit(loc i18n.Locale, groupedMemo *ui.Memo[[]identityGroupBucket], selectedMemo *ui.Memo[uuid.UUID]) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(theme.S4)).Children(func() {
-		// Left 320pt Identity List Card
-		ui.Box().Style(s.Width(320), s.Shrink(0)).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(theme.S4)).Children(func() {
+		ui.Box().Style(s.Width(320), s.Shrink(0), s.Height(s.Fill)).Children(func() {
 			theme.CardChrome(func() {
-				ui.For(groupedMemo, func(b identityGroupBucket) string { return b.Name }, func(b identityGroupBucket) {
-					bucket := b
-					groupTitle := bucket.Name
-					if groupTitle == "" {
-						groupTitle = c.app.TLoc(loc, i18n.KeyCommonDefault)
-					}
-					ui.Row().Style(s.Width(s.Fill), s.PaddingX(theme.S3), s.PaddingTop(theme.S2), s.PaddingBottom(theme.S1)).Children(func() {
-						theme.CapsLabel(groupTitle, s.Color{})
+				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill)).Children(func() {
+						ui.Show(func() bool {
+							n := 0
+							for _, b := range groupedMemo.Get() {
+								n += len(b.Identities)
+							}
+							return n == 0
+						}, func() {
+							ui.Row().Style(s.Width(s.Fill), s.PaddingX(theme.S2), s.PaddingY(theme.S2)).Children(func() {
+								theme.HelpText(c.app.TLoc(loc, i18n.KeyCommonNoMatches), false)
+							})
+						})
+						ui.For(groupedMemo, func(b identityGroupBucket) string { return b.Name }, func(b identityGroupBucket) {
+							if b.Name != "" {
+								ui.Row().Style(s.Width(s.Fill), s.Height(24), s.PaddingLeft(theme.S2), s.Align(s.Center)).Children(func() {
+									theme.CapsLabel(b.Name, theme.CInkTertiary)
+								})
+							}
+							for _, item := range b.Identities {
+								c.listRow(loc, item, selectedMemo)
+							}
+						})
 					})
-					for _, item := range bucket.Identities {
-						c.listRow(loc, item, selectedMemo)
-					}
 				})
-			}, s.Padding(theme.S2))
+			}, s.Padding(theme.S2), s.Grow(1), s.Height(s.Fill))
 		})
 
-		// Right Detail Card
-		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-			ui.DynamicOn(selectedMemo.Get, func(selID uuid.UUID) {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+			ui.DynamicOn(func() identParityMetaKey {
+				selID := selectedMemo.Get()
+				k := identParityMetaKey{id: selID}
 				if selID == uuid.Nil {
-					theme.EmptyStateIcon(theme.IconKeyRound, c.app.TLoc(loc, i18n.KeyIdentitiesSelectTitle), c.app.TLoc(loc, i18n.KeyIdentitiesSelectDesc), "", nil)
-					return
+					return k
 				}
-				red, ok := c.app.IdentityByID(selID)
-				if !ok {
-					theme.EmptyStateIcon(theme.IconKeyRound, c.app.TLoc(loc, i18n.KeyIdentitiesSelectTitle), c.app.TLoc(loc, i18n.KeyIdentitiesSelectDesc), "", nil)
-					return
+				for _, r := range c.app.Identities.Get() {
+					if r.ID == selID {
+						k.hasKey, k.hasPass, k.usesAgent = r.HasPrivateKey, r.HasPassword, r.UsesAgent
+						k.kind, k.alg, k.pub = r.AuthKind, r.KeyAlgorithm, r.PublicKey
+						break
+					}
 				}
-				c.detailCard(loc, red)
+				return k
+			}, func(k identParityMetaKey) {
+				if k.id != uuid.Nil {
+					if red, ok := c.app.IdentityByID(k.id); ok {
+						c.detailCard(loc, red)
+						return
+					}
+				}
+				theme.CardChrome(func() {
+					theme.EmptyStateIcon(theme.IconKeyRound, c.app.TLoc(loc, i18n.KeyIdentitiesSelectTitle), c.app.TLoc(loc, i18n.KeyIdentitiesSelectDesc), "", nil)
+				}, s.Grow(1), s.Height(s.Fill))
 			})
 		})
 	})
 }
 
 func (c *identitiesController) listRow(loc i18n.Locale, red domain.RedactedIdentity, selectedMemo *ui.Memo[uuid.UUID]) {
-	item := red
-	icon := identityIcon(item)
-	title, subtitle := c.app.IdentityLabels(loc, item)
+	title, subtitle := identParityRowLabels(loc, c.app, red)
+	icon := identParityRowIcon(red)
 
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.MinHeight(46),
-		s.PaddingX(theme.S3),
-		s.PaddingY(theme.S1),
-		s.Radius(theme.RadiusLG),
-		s.Align(s.Center),
-		s.Gap(theme.S2),
-		s.Cursor(s.CursorPointer),
-		s.Background(func() s.Color {
-			if selectedMemo.Get() == item.ID {
-				return theme.CRowSelected
-			}
-			return s.Transparent
-		}),
-		s.Hover(s.Background(theme.CRowHover)),
-	).OnClick(func() {
-		c.selectedID.Set(item.ID)
-	}).ContextMenu(func(m *ui.Menu) {
-		m.Item(c.app.TPeek(i18n.KeyCommonDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
-			c.duplicateIdentity(item.ID)
-		})
-		if item.PublicKey != "" {
-			pub := item.PublicKey
-			m.Item(c.app.TPeek(i18n.KeyServersCopyPublicKey)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-				ui.Current().WriteClipboard(pub)
-				c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
-			})
+	ui.Row().Style(s.Width(s.Fill), s.Height(44), s.Shrink(0), s.PaddingX(theme.S1), s.PaddingY(1)).OnClick(func() {
+		if c.selectedID.Peek() == red.ID {
+			return
 		}
+		c.commitDetailIfValid()
+		c.selectedID.Set(red.ID)
+	}).ContextMenu(func(m *ui.Menu) {
+		app := c.app
+		m.Item(app.TPeek("identities.parity.duplicate")).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+			c.duplicateIdentity(red.ID)
+		})
+		m.Item(app.TPeek("identities.parity.copy_public_key")).Icon(theme.MenuIcon(theme.IconCopy)).Disabled(red.PublicKey == "").OnClick(func() {
+			c.copyPublicKey(red.PublicKey)
+		})
 		m.Separator()
-		m.Item(c.app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
-			c.askDeleteIdentity(item)
+		m.Item(app.TPeek("identities.parity.delete_menu")).Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() {
+			c.askDeleteIdentity(red)
 		})
 	}).Children(func() {
-		theme.SymbolTile(icon, 28, item.AuthKind == domain.IdentityAuthKey)
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-			ui.Text(title).Style(theme.FBodyStrong, s.SingleLine(true))
-			if subtitle != "" {
-				ui.Text(subtitle).Style(theme.FHelp, s.SingleLine(true))
-			}
+		ui.Row().Style(
+			s.Width(s.Fill), s.Height(s.Fill), s.Radius(7),
+			s.PaddingLeft(theme.S2), s.PaddingRight(theme.S2), s.Align(s.Center), s.Gap(theme.S2), s.Cursor(s.CursorPointer),
+			s.Background(func() s.Color {
+				if selectedMemo.Get() == red.ID {
+					return theme.CRowSelected
+				}
+				return s.Transparent
+			}),
+			s.Hover(s.Background(theme.CRowHover)),
+		).Children(func() {
+			theme.SymbolTile(icon, 26, true)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text(title).Style(theme.FBodyStrong, s.SingleLine(true))
+				if subtitle != "" {
+					ui.Text(subtitle).Style(theme.FHelp, s.SingleLine(true))
+				}
+			})
 		})
-		ui.Text(func() string {
-			n := len(c.machinesUsingIdentity(item.ID))
-			if n == 1 {
-				return c.app.TLoc(loc, i18n.KeyIdentitiesServerCountOne)
-			}
-			return c.app.TfLoc(loc, i18n.KeyIdentitiesServerCountMany, n)
-		}).Style(theme.FHelp, theme.FTabular, s.Shrink(0))
 	})
 }
 
 func (c *identitiesController) detailCard(loc i18n.Locale, red domain.RedactedIdentity) {
-	item := red
-	theme.Card(func() {
-		// Top usage line + quick actions
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-			ui.Text(func() string {
-				users := c.machinesUsingIdentity(item.ID)
-				if len(users) == 0 {
-					return c.app.TLoc(loc, i18n.KeyIdentitiesUnused)
-				}
-				if len(users) <= 3 {
-					return c.app.TfLoc(loc, i18n.KeyIdentitiesUsedBy, strings.Join(users, ", "))
-				}
-				return c.app.TfLoc(loc, i18n.KeyIdentitiesUsedByMore, strings.Join(users[:3], ", "), len(users)-3)
-			}).Style(theme.FHelp)
-
-			ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-				theme.IconButton(theme.IconPencil, c.app.TLoc(loc, i18n.KeyIdentitiesEditInSheet), theme.ButtonGhost, theme.ButtonSmall, func() {
-					if latest, ok := c.app.IdentityByID(item.ID); ok {
-						c.openEdit(latest)
-					}
-				})
-				theme.IconButton(theme.IconCopyPlus, c.app.TLoc(loc, i18n.KeyCommonDuplicate), theme.ButtonGhost, theme.ButtonSmall, func() {
-					c.duplicateIdentity(item.ID)
-				})
-				theme.IconButton(theme.IconTrash, c.app.TLoc(loc, i18n.KeyCommonDelete), theme.ButtonGhost, theme.ButtonSmall, func() {
-					c.askDeleteIdentity(item)
-				})
-			})
-		})
-
-		// Write-only secret status badges (reactive to vault saves)
-		ui.DynamicOn(func() string {
-			for _, cur := range c.app.Identities.Get() {
-				if cur.ID == item.ID {
-					return fmt.Sprintf("%s|%s|%s|%t|%t|%t|%s", cur.Username, cur.Group, cur.AgentName, cur.UsesAgent, cur.HasPrivateKey, cur.HasPassword, cur.KeyAlgorithm)
-				}
-			}
-			return ""
-		}, func(_ string) {
-			if latest, ok := c.app.IdentityByID(item.ID); ok {
-				c.writeOnlyBadgesRow(loc, latest)
-			}
-		})
-
-		ui.Show(func() bool { return c.detailErr.Get() != "" }, func() {
-			ui.Row().Style(errorBannerStyle).Children(func() {
-				theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-				ui.Text(c.detailErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-			})
-		})
-
-		theme.Hairline(false)
-
-		// Inline form fields
-		ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-				fieldBlock(c.app.TLoc(loc, i18n.KeyCommonName), func() {
-					theme.TextField(c.detailName, "Deploy Key", false).Label("Identity Name")
-				})
-			})
-			ui.Column().Style(s.Width(160), s.Shrink(0)).Children(func() {
-				fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesDefaultUser), func() {
-					theme.TextField(c.detailUsername, domain.DefaultSSHUsername, true).Label("Default Username")
-				})
-			})
-			ui.Column().Style(s.Width(140), s.Shrink(0)).Children(func() {
-				fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
-					theme.TextField(c.detailGroup, c.app.TLoc(loc, i18n.KeyCommonDefault), false).Label("Identity Group")
-				})
-			})
-		})
-
-		fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesAuth), func() {
-			theme.Segmented(c.detailMode, []theme.Option[identAuthMode]{
-				{Value: identModeKey, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthKey)},
-				{Value: identModeSSHAgent, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthAgent)},
-				{Value: identMode1Password, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuth1Password)},
-				{Value: identModePassword, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthPassword)},
-			}, true)
-		})
-
-		ui.DynamicOn(c.detailMode.Get, func(mode identAuthMode) {
-			switch mode {
-			case identModeSSHAgent, identMode1Password:
-				c.agentFields(loc, mode, c.detailAgent)
-			case identModePassword:
-				fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPasswordWriteOnly), func() {
-					theme.TextField(c.detailPassword, c.app.TLoc(loc, i18n.KeyIdentitiesPasswordPlaceholder), true).
-						Password(true).
-						Label("Detail Password")
-				})
-			default: // identModeKey
-				// Sealed private key row vs write-only replacement box
-				ui.Show(func() bool { return item.HasPrivateKey && !c.detailReplacingKey.Get() }, func() {
-					fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPrivateKey), func() {
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Height(40),
-							s.PaddingX(theme.S3),
-							s.Radius(theme.RadiusLG),
-							s.Background(theme.CSurfaceSunken),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(theme.S2),
-						).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-								theme.Icon(theme.IconLock, 13, s.Palette.TextMuted)
-								ui.Text("••••••").Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
-								algoLabel := c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyWriteOnly)
-								if item.KeyAlgorithm != "" {
-									algoLabel = c.app.TfLoc(loc, i18n.KeyIdentitiesAlgoPrivKeyWriteOnly, strings.ToUpper(item.KeyAlgorithm))
-								}
-								ui.Text(algoLabel).Style(theme.FBody)
-							})
-							theme.SmallButton(c.app.TLoc(loc, i18n.KeyIdentitiesReplace), theme.ButtonSecondary, func() {
-								c.detailReplacingKey.Set(true)
-							})
+	revertOpacity := func() float32 {
+		if identParityDetailDirty(c, red, false) {
+			return 1
+		}
+		return 0.45
+	}
+	onRevert := func() {
+		if !identParityDetailDirty(c, red, true) {
+			return
+		}
+		if latest, ok := c.app.IdentityByID(red.ID); ok {
+			c.loadDetail(latest)
+		}
+	}
+	saveOpacity := func() float32 {
+		if identParityDetailDirty(c, red, false) && identParityDetailValid(c, red, false) {
+			return 1
+		}
+		return 0.45
+	}
+	onSave := func() {
+		if !identParityDetailDirty(c, red, true) {
+			return
+		}
+		c.saveDetail()
+	}
+	theme.CardChrome(func() {
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S4), s.Padding(theme.S4)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+					ui.Text(func() string {
+						return identParityUsageText(loc, c.app, c.machinesUsingIdentity(red.ID))
+					}).Style(theme.FHelp, s.MaxLines(2), s.Grow(1), s.MinWidth(0))
+					theme.MoreButton(c.app.TLoc(loc, "identities.parity.more"), func(m *ui.Menu) {
+						app := c.app
+						m.Item(app.TPeek("identities.parity.duplicate")).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+							c.duplicateIdentity(red.ID)
 						})
-					})
-				}, func() {
-					fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyPEM), func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
-							ui.Show(c.detailHasGenKey, func() {
-								theme.Tag(c.app.TLoc(loc, i18n.KeyIdentitiesNewEd25519Sealed), theme.IconLock, theme.TagSuccess)
-							})
-							ui.TextArea(c.detailPrivKey).
-								Placeholder(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyPlaceholder)).
-								Lines(3, 5).
-								Label("Detail Private Key").
-								Style(
-									s.Width(s.Fill),
-									s.Font("monospace"),
-									s.FontSize(theme.FontCode),
-									s.Radius(theme.RadiusLG),
-									s.Background(theme.CFill6),
-									s.BorderWidth(0.5),
-									s.BorderColor(theme.CFill8),
-								)
-							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-								theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesGenKeyBtn), theme.IconSparkles, theme.ButtonSecondary, theme.ButtonSmall, c.generateDetailEd25519)
-								theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesLoadKeyFile), theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, func() {
-									c.loadKeyFileInto(c.detailPrivKey, c.detailPublicKey, c.detailPassword, c.detailErr, func() {
-										c.detailGenPrivKey = ""
-										c.detailGenAppliedPass = ""
-										c.detailHasGenKey.Set(false)
-									})
-								})
-								if item.HasPrivateKey {
-									theme.SmallButton(c.app.TLoc(loc, i18n.KeyIdentitiesKeepExisting), theme.ButtonGhost, func() {
-										c.detailPrivKey.Set("")
-										c.detailGenPrivKey = ""
-										c.detailGenAppliedPass = ""
-										c.detailHasGenKey.Set(false)
-										c.detailReplacingKey.Set(false)
-									})
-								}
-							})
+						m.Separator()
+						m.Item(app.TPeek("identities.parity.delete_menu")).Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() {
+							target := red
+							if l, ok := app.IdentityByID(red.ID); ok {
+								target = l
+							}
+							c.askDeleteIdentity(target)
+						})
+						m.Separator()
+						m.Item(app.TPeek(i18n.KeyIdentitiesEditInSheet)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+							if l, ok := app.IdentityByID(red.ID); ok {
+								c.openEdit(l)
+							}
+						})
+						m.Item(app.TPeek(i18n.KeyIdentitiesGenEd25519)).Icon(theme.MenuIcon(theme.IconSparkles)).OnClick(func() {
+							c.openKeygen()
 						})
 					})
 				})
 
-				ui.Show(func() bool { return strings.TrimSpace(c.detailPublicKey.Get()) != "" }, func() {
-					fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPublicKeyAuth), func() {
-						theme.Box(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-								ui.Text(c.detailPublicKey).Style(theme.FCode, s.Grow(1), s.MinWidth(0))
-								theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-									ui.Current().WriteClipboard(c.detailPublicKey.Peek())
-									c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
-								})
-							})
-						})
-					})
+				refs := identParityFormRefs{name: c.detailName, username: c.detailUsername, group: c.detailGroup, comment: c.detailComment, mode: c.detailMode, password: c.detailPassword, privKey: c.detailPrivKey, pubKey: c.detailPublicKey, replacingKey: c.detailReplacingKey, hasGenKey: c.detailHasGenKey, fileLoaded: c.detailLoadedKey, agent: c.detailAgent, agentSource: c.detailAgentSource, err: c.detailErr}
+				opts := identParityFormOpts{nameLabel: "Identity Name", groupLabel: "Identity Group", privAreaLabel: "Detail Private Key", passLabel: "Detail Passphrase", commentLabel: "Identity Comment", storedAlg: red.KeyAlgorithm, allowsPassword: red.AuthKind == domain.IdentityAuthPassword, storedKey: red.HasPrivateKey, storedPass: red.HasPassword, isCompact: false, authOptions: identParityAuthOptions(loc, c.app, red.AuthKind == domain.IdentityAuthPassword), generateFn: c.generateDetailEd25519, clearGenExtra: func() { c.detailGenPrivKey = "" }}
+				c.identParityFormFields(loc, opts, refs)
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+					theme.Button(c.app.TLoc(loc, i18n.KeyCommonRevert), theme.ButtonSecondary, onRevert).Style(s.Opacity(revertOpacity))
+					theme.Button(c.app.TLoc(loc, i18n.KeyCommonSave), theme.ButtonPrimary, onSave).Style(s.Opacity(saveOpacity))
 				})
-
-				fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPassphraseOpt), func() {
-					theme.TextField(c.detailPassword, c.app.TLoc(loc, i18n.KeyIdentitiesPassphrasePlaceholder), true).
-						Password(true).
-						Label("Detail Passphrase")
-				})
-			}
-		})
-
-		fieldBlock(c.app.TLoc(loc, i18n.KeyCommonComment), func() {
-			theme.TextField(c.detailComment, c.app.TLoc(loc, i18n.KeyIdentitiesCommentPlaceholder), false).Label("Identity Comment")
-		})
-
-		// Footer: Revert + Save
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(theme.S2), s.PaddingTop(theme.S2)).Children(func() {
-			theme.Button(c.app.TLoc(loc, i18n.KeyCommonRevert), theme.ButtonSecondary, func() {
-				if latest, ok := c.app.IdentityByID(item.ID); ok {
-					c.loadDetail(latest)
-				}
 			})
-			theme.Button(func() string { return c.app.T(i18n.KeyCommonSave) }, theme.ButtonPrimary, c.saveDetail)
 		})
-	})
-}
-
-func (c *identitiesController) writeOnlyBadgesRow(loc i18n.Locale, red domain.RedactedIdentity) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1), s.Wrap(true)).Children(func() {
-		if red.Username != "" {
-			theme.Tag("user: "+red.Username, theme.IconUser, theme.TagNeutral)
-		}
-		if red.Group != "" {
-			theme.Tag(red.Group, "", theme.TagAccent)
-		}
-		if red.UsesAgent {
-			name := red.AgentName
-			if name == "" {
-				name = c.app.TLoc(loc, i18n.KeyIdentitiesAuthAgent)
-			}
-			theme.Tag(name, theme.IconShieldCheck, theme.TagAccent)
-		}
-		if red.HasPrivateKey {
-			label := c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyStored)
-			if red.KeyAlgorithm != "" {
-				label = "Key · " + strings.ToUpper(red.KeyAlgorithm)
-			}
-			theme.Tag(label, theme.IconKeyRound, theme.TagSuccess)
-		}
-		if red.HasPassword {
-			theme.Tag(c.app.TLoc(loc, i18n.KeyIdentitiesPasswordStored), theme.IconLock, theme.TagSuccess)
-		}
-	})
+	}, s.Grow(1), s.Height(s.Fill), s.MinWidth(0))
 }
 
 func (c *identitiesController) editorDialog() {
-	// Scrub write-only secret buffers whenever modal dialogs close (including Esc / backdrop click).
-	ui.Watch(c.editorOpen.Get, func(open, _ bool) {
-		if !open {
-			c.passwordInput.Set("")
-			c.privateKeyInput.Set("")
-			c.generatedPrivateKey = ""
-			c.generatedAppliedPass = ""
-			c.hasGeneratedKey.Set(false)
-		}
-	})
-	ui.Watch(c.keygenOpen.Get, func(open, _ bool) {
-		if !open {
-			c.keygenPrivatePEM = ""
-			c.keygenAppliedPassphrase = ""
-			c.keygenPassphrase.Set("")
-			c.keygenHasKey.Set(false)
-		}
-	})
-
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompactSize(winSize.Get())
@@ -1223,184 +1297,61 @@ func (c *identitiesController) editorDialog() {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Px(520)
+				return s.Px(540)
 			}),
 			s.Height(func() s.Length {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Auto
+				return s.Px(600)
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Px(740)
+				return s.Px(600)
 			}),
+			s.Radius(theme.RadiusLG),
+			s.Background(theme.CSurfaceSolid),
 			s.Overflow(s.Clip),
 			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
 			s.Enter(s.Opacity(0), s.Scale(0.96)),
 			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		loc := c.app.Locale.Peek()
-		title := c.app.TLoc(loc, i18n.KeyIdentitiesNewSSHKey)
-		if c.editingID.Peek() != uuid.Nil {
-			title = c.app.TLoc(loc, i18n.KeyIdentitiesEditIdentity)
-		}
-		theme.Sheet(
-			title,
-			c.app.TLoc(loc, i18n.KeyIdentitiesSecretsLead),
-			func() {
-				ui.ScrollView().Style(
-					s.Width(s.Fill),
-					s.Grow(1),
-					s.MinHeight(0),
-					s.MaxHeight(func() s.Length {
-						if isCompact.Get() {
-							return s.Fill
-						}
-						return s.Px(480)
-					}),
-				).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
-							ui.Row().Style(errorBannerStyle).Children(func() {
-								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-								ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-							})
-						})
-
-						fieldPair(0, 130, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonName), func() {
-								theme.TextField(c.name, "Deploy Key", false).Label("Sheet Identity Name")
-							})
-						}, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
-								theme.TextField(c.group, "Ops", false).Label("Sheet Identity Group")
-							})
-						})
-
-						fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesDefaultUser), func() {
-							theme.TextField(c.username, domain.DefaultSSHUsername, true).Label("Sheet Username")
-						})
-
-						fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesCredentialType), func() {
-							theme.Segmented(c.authMode, []theme.Option[identAuthMode]{
-								{Value: identModeKey, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthKey)},
-								{Value: identModeSSHAgent, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthAgent)},
-								{Value: identMode1Password, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuth1Password)},
-								{Value: identModePassword, Label: c.app.TLoc(loc, i18n.KeyIdentitiesAuthPassword)},
-							}, true)
-						})
-
-						ui.DynamicOn(c.authMode.Get, func(mode identAuthMode) {
-							if mode == identModeSSHAgent || mode == identMode1Password {
-								c.agentFields(loc, mode, c.editorAgent)
-							}
-						})
-
-						ui.Show(func() bool {
-							m := c.authMode.Get()
-							return m == identModePassword || m == identModeKey
-						}, func() {
-							fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPassOrPhraseWriteOnly), func() {
-								theme.TextField(c.passwordInput, c.app.TLoc(loc, i18n.KeyIdentitiesSecretPlaceholder), true).
-									Password(true).
-									Label("Sheet Password")
-							})
-						})
-
-						ui.Show(func() bool { return c.authMode.Get() == identModeKey }, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-									ui.Text(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyPEM)).Style(theme.FHelp, s.FontWeight(s.Medium)).AccessHidden(true)
-									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-										theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesLoadKeyFile), theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, func() {
-											c.loadKeyFileInto(c.privateKeyInput, c.publicKeyView, c.passwordInput, c.editorErr, func() {
-												c.generatedPrivateKey = ""
-												c.generatedAppliedPass = ""
-												c.hasGeneratedKey.Set(false)
-											})
-										})
-										theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesGenKeyBtn), theme.IconSparkles, theme.ButtonSecondary, theme.ButtonSmall, c.generateEd25519InEditor)
-									})
-								})
-
-								ui.Show(c.hasGeneratedKey, func() {
-									theme.Tag(c.app.TLoc(loc, i18n.KeyIdentitiesEd25519SealedReady), theme.IconLock, theme.TagSuccess)
-								})
-
-								ui.TextArea(c.privateKeyInput).
-									Capitalize(ui.CapitalizeNone).
-									Autocorrect(false).
-									Placeholder(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeyPlaceholder)).
-									Lines(3, 5).
-									Label("Private Key").
-									Style(
-										s.Width(s.Fill),
-										s.Font("monospace"),
-										s.FontSize(theme.FontCode),
-										s.Radius(theme.RadiusLG),
-										s.Background(theme.CFill6),
-										s.BorderWidth(0.5),
-										s.BorderColor(theme.CFill8),
-									)
-
-								ui.Show(func() bool { return strings.TrimSpace(c.publicKeyView.Get()) != "" }, func() {
-									theme.Box(func() {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-											theme.CapsLabel(c.app.TLoc(loc, i18n.KeyIdentitiesPublicKey), s.Color{})
-											theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), theme.IconCopy, theme.ButtonGhost, theme.ButtonSmall, func() {
-												ui.Current().WriteClipboard(c.publicKeyView.Peek())
-												c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
-											})
-										})
-										ui.Text(c.publicKeyView).Style(theme.FCode)
-									})
-								})
-							})
-						})
-
-						fieldBlock(c.app.TLoc(loc, i18n.KeyCommonComment), func() {
-							theme.TextField(c.comment, c.app.TLoc(loc, i18n.KeyIdentitiesCommentPlaceholder), false).Label("Comment")
-						})
-					})
+		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
+			title := c.app.TLoc(loc, i18n.KeyIdentitiesNewSSHKey)
+			if c.editingID.Peek() != uuid.Nil {
+				title = c.app.TLoc(loc, i18n.KeyIdentitiesEditIdentity)
+			}
+			identParitySheetFrame(title, isCompact.Get, func() {
+				ui.DynamicOn(isCompact.Get, func(comp bool) {
+					storedAlg := ""
+					storedKey, storedPass := false, false
+					if ed, ok := c.app.IdentityByID(c.editingID.Peek()); ok {
+						storedAlg, storedKey, storedPass = ed.KeyAlgorithm, ed.HasPrivateKey, ed.HasPassword
+					}
+					refs := identParityFormRefs{name: c.name, username: c.username, group: c.group, comment: c.comment, mode: c.authMode, password: c.passwordInput, privKey: c.privateKeyInput, pubKey: c.publicKeyView, replacingKey: c.editorReplacingKey, hasGenKey: c.hasGeneratedKey, fileLoaded: c.editorLoadedKey, agent: c.editorAgent, agentSource: c.editorAgentSource, err: c.editorErr}
+					authOpts := identParityAuthOptions(loc, c.app, c.editorAllowsPassword)
+					if comp {
+						authOpts = identParityCompactAuthOptions(loc, c.app)
+					}
+					opts := identParityFormOpts{nameLabel: "Sheet Identity Name", groupLabel: "Sheet Identity Group", privAreaLabel: "Private Key", passLabel: "Sheet Password", commentLabel: "Comment", storedAlg: storedAlg, allowsPassword: c.editorAllowsPassword, storedKey: storedKey, storedPass: storedPass, isCompact: comp, authOptions: authOpts, generateFn: c.generateEd25519InEditor, clearGenExtra: func() { c.generatedPrivateKey = "" }}
+					c.identParityFormFields(loc, opts, refs)
 				})
-			},
-			func() {
-				theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
+			}, func() {
+				theme.Button(c.app.TLoc(loc, i18n.KeyCommonCancel), theme.ButtonSecondary, func() {
 					c.passwordInput.Set("")
 					c.privateKeyInput.Set("")
-					c.generatedPrivateKey = ""
 					c.editorOpen.Set(false)
 				})
-				theme.Button(func() string { return c.app.T(i18n.KeyCommonSave) }, theme.ButtonPrimary, c.saveEditor)
-			},
-		)
+				theme.Button(c.app.TLoc(loc, i18n.KeyCommonSave), theme.ButtonPrimary, c.saveEditor)
+			})
+		})
 	})
 }
 
 func (c *identitiesController) keygenDialog() {
-	// Scrub write-only secret buffers whenever modal dialogs close (including Esc / backdrop click).
-	ui.Watch(c.editorOpen.Get, func(open, _ bool) {
-		if !open {
-			c.passwordInput.Set("")
-			c.privateKeyInput.Set("")
-			c.generatedPrivateKey = ""
-			c.generatedAppliedPass = ""
-			c.hasGeneratedKey.Set(false)
-		}
-	})
-	ui.Watch(c.keygenOpen.Get, func(open, _ bool) {
-		if !open {
-			c.keygenPrivatePEM = ""
-			c.keygenAppliedPassphrase = ""
-			c.keygenPassphrase.Set("")
-			c.keygenHasKey.Set(false)
-		}
-	})
-
 	winSize := ui.Current().Size()
 	isCompact := ui.NewMemo(func() bool {
 		return theme.IsCompactSize(winSize.Get())
@@ -1441,20 +1392,22 @@ func (c *identitiesController) keygenDialog() {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Px(520)
+				return s.Px(540)
 			}),
 			s.Height(func() s.Length {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Auto
+				return s.Px(600)
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Px(740)
+				return s.Px(600)
 			}),
+			s.Radius(theme.RadiusCard),
+			s.Background(theme.CSurfaceSolid),
 			s.Overflow(s.Clip),
 			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
 			s.Enter(s.Opacity(0), s.Scale(0.96)),
@@ -1478,48 +1431,48 @@ func (c *identitiesController) keygenDialog() {
 					}),
 				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-					ui.Show(func() bool { return c.keygenErr.Get() != "" }, func() {
-						ui.Row().Style(errorBannerStyle).Children(func() {
-							theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-							ui.Text(c.keygenErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
+						ui.Show(func() bool { return c.keygenErr.Get() != "" }, func() {
+							ui.Row().Style(errorBannerStyle).Children(func() {
+								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+								ui.Text(c.keygenErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
+							})
 						})
-					})
 
-					fieldPair(0, 140, func() {
-						fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesKeyName), func() {
-							theme.TextField(c.keygenName, "Ed25519 Key", false).Label("Key Name")
+						fieldPair(0, 140, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesKeyName), func() {
+								theme.TextField(c.keygenName, "Ed25519 Key", false).Label("Key Name")
+							})
+						}, func() {
+							fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
+								theme.TextField(c.keygenGroup, "Ops", false).Label("Key Group")
+							})
 						})
-					}, func() {
-						fieldBlock(c.app.TLoc(loc, i18n.KeyCommonGroup), func() {
-							theme.TextField(c.keygenGroup, "Ops", false).Label("Key Group")
+
+						fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesKeyComment), func() {
+							theme.TextField(c.keygenComment, "ops@tamigo", true).Label("Key Comment")
 						})
-					})
 
-					fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesKeyComment), func() {
-						theme.TextField(c.keygenComment, "ops@tamigo", true).Label("Key Comment")
-					})
+						fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPassphraseOpt), func() {
+							theme.TextField(c.keygenPassphrase, c.app.TLoc(loc, i18n.KeyIdentitiesPassphrasePlaceholder), true).
+								Password(true).
+								Label("Key Passphrase")
+						})
 
-					fieldBlock(c.app.TLoc(loc, i18n.KeyIdentitiesPassphraseOpt), func() {
-						theme.TextField(c.keygenPassphrase, c.app.TLoc(loc, i18n.KeyIdentitiesPassphrasePlaceholder), true).
-							Password(true).
-							Label("Key Passphrase")
-					})
-
-					ui.Show(c.keygenHasKey, func() {
-						theme.Box(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
-								theme.Tag(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeySealed), theme.IconLock, theme.TagSuccess)
-								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-									theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesRegenerate), theme.IconRefreshCW, theme.ButtonGhost, theme.ButtonSmall, c.runKeygen)
-									theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-										ui.Current().WriteClipboard(c.keygenPublicKey.Peek())
-										c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
+						ui.Show(c.keygenHasKey, func() {
+							theme.Box(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2)).Children(func() {
+									theme.Tag(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeySealed), theme.IconLock, theme.TagSuccess)
+									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
+										theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesRegenerate), theme.IconRefreshCW, theme.ButtonGhost, theme.ButtonSmall, c.runKeygen)
+										theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
+											ui.Current().WriteClipboard(c.keygenPublicKey.Peek())
+											c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
+										})
 									})
 								})
+								ui.Text(c.keygenPublicKey).Style(theme.FCode)
 							})
-							ui.Text(c.keygenPublicKey).Style(theme.FCode)
 						})
-					})
 					})
 				})
 			},
@@ -1531,7 +1484,7 @@ func (c *identitiesController) keygenDialog() {
 				})
 				theme.Button(func() string { return c.app.T(i18n.KeyIdentitiesSaveToIdent) }, theme.ButtonPrimary, c.saveKeygen)
 			},
-		)
+		).Style(s.Height(s.Fill))
 	})
 }
 

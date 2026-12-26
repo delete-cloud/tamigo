@@ -140,11 +140,22 @@ func TestFilesDefaultCollisionIsAskAndPromptsOnConflict(t *testing.T) {
 	}
 
 	// 5. Folder copied onto existing folder merges directly without prompting.
+	// Use an unmounted controller so step 4's real upload finishing in the background
+	// cannot fire SetOnFinish -> RefreshPane and leave Right.Loading true mid-assertion.
+	mergeCtrl := files.NewController(st, files.WithLocalRoot(localDir))
+	defer mergeCtrl.CloseAll()
+	mergeCtrl.Right.Kind.Set(files.PaneRemote)
+	mergeCtrl.Right.MachineID.Set(m.ID)
+	mergeCtrl.Right.CurrentPath.Set("/srv")
+	mergeCtrl.Right.Entries.Set([]sftp.FileEntry{
+		{Name: "notes.txt", Path: "/srv/notes.txt", IsDir: false},
+		{Name: "logs", Path: "/srv/logs", IsDir: true},
+	})
 	localSub := filepath.Join(localDir, "logs")
 	if err := os.MkdirAll(localSub, 0o700); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	dirJobID, err := ctrl.TransferEntry(ctrl.Left, ctrl.Right, sftp.FileEntry{
+	dirJobID, err := mergeCtrl.TransferEntry(mergeCtrl.Left, mergeCtrl.Right, sftp.FileEntry{
 		Name: "logs", Path: localSub, IsDir: true,
 	})
 	if err != nil {
@@ -153,7 +164,7 @@ func TestFilesDefaultCollisionIsAskAndPromptsOnConflict(t *testing.T) {
 	if dirJobID == uuid.Nil {
 		t.Fatal("expected directory-onto-directory transfer to enqueue immediately (merge) without conflict modal")
 	}
-	if ctrl.PendingConflict.Peek() != nil {
+	if mergeCtrl.PendingConflict.Peek() != nil {
 		t.Fatal("unexpected conflict prompt for directory merge")
 	}
 }

@@ -48,12 +48,45 @@ func searchPrompt(spec ToolbarSpec) string {
 	return spec.SearchPrompt
 }
 
+var desktopSidebarSlide *ui.Animated
+
+// BindDesktopSidebarSlide connects the desktop shell's sidebar slide animation so
+// page toolbars keep leading controls clear of the window controls and the sidebar
+// toggle button throughout the slide (Tamio ToolbarLeadingAlignedHost).
+func BindDesktopSidebarSlide(slide *ui.Animated) {
+	desktopSidebarSlide = slide
+}
+
+// DesktopSidebarToggleLeft returns the window X of the persistent sidebar toggle
+// button in the 52pt desktop toolbar band, right after the window controls.
+func DesktopSidebarToggleLeft() float32 {
+	left := ui.Current().TitleBar().Get().Left
+	if left > 0 {
+		return left + S2
+	}
+	return S4
+}
+
 func desktopToolbar(spec ToolbarSpec) ui.Element {
+	leadLeft := func() float32 { return S4 }
+	if slide := desktopSidebarSlide; slide != nil {
+		leadLeft = func() float32 {
+			t := (slide.Get() + SidebarSpan) / SidebarSpan
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			collapsedLead := DesktopSidebarToggleLeft() + ControlHeight + S2
+			return collapsedLead*(1-t) + S4*t
+		}
+	}
 	return ui.Row().DragWindow().Style(
 		s.Width(s.Fill),
 		s.Height(ToolbarBand),
 		s.Shrink(0),
-		s.PaddingX(S4),
+		s.PaddingLeft(leadLeft),
+		s.PaddingRight(S4),
 		s.Align(s.Center),
 		s.Gap(S3),
 	).Children(func() {
@@ -94,7 +127,14 @@ func desktopToolbar(spec ToolbarSpec) ui.Element {
 				}
 			}
 			if spec.Search != nil {
-				SearchField(spec.Search, searchPrompt(spec), 200)
+				searchEl := SearchField(spec.Search, searchPrompt(spec), 200)
+				lastFocusReq := FocusSearchRequests.Peek()
+				ui.Watch(FocusSearchRequests.Get, func(req, _ int) {
+					if req != lastFocusReq {
+						lastFocusReq = req
+						searchEl.Focus()
+					}
+				})
 			}
 		})
 	})

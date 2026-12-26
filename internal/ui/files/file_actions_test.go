@@ -45,8 +45,22 @@ func newFileTester(t *testing.T, root string) (*Controller, *ui.Tester) {
 	}, 1280, 820)
 	t.Cleanup(tt.Close)
 	t.Cleanup(c.CloseAll)
+	tt.SetSystemMenus(true)
 	tt.Frame()
 	return c, tt
+}
+
+func chooseContextItem(t *testing.T, tt *ui.Tester, rowLabel string, path ...string) {
+	t.Helper()
+	if rowLabel != "" {
+		if err := tt.RightClick(rowLabel); err != nil {
+			t.Fatalf("RightClick(%q): %v", rowLabel, err)
+		}
+	}
+	if err := tt.ChooseMenuItem(path...); err != nil {
+		t.Fatalf("ChooseMenuItem(%v): %v", path, err)
+	}
+	tt.Frame()
 }
 
 func pointFor(t *testing.T, tt *ui.Tester, label string) ui.Point {
@@ -88,7 +102,7 @@ func TestFileMultipleSelectionTrashRefusalAndVisibility(t *testing.T) {
 		}
 		return os.Rename(p, filepath.Join(bin, filepath.Base(p)))
 	}
-	click("Delete a.txt", 0)
+	chooseContextItem(t, tt, "a.txt", trPeek(c.app, i18n.KeyFilesDeleteEllipsis))
 	if !slices.Contains(tt.Texts(), "Move 2 items to Trash?") {
 		t.Fatalf("prompt %v", tt.Texts())
 	}
@@ -102,7 +116,7 @@ func TestFileMultipleSelectionTrashRefusalAndVisibility(t *testing.T) {
 	tt.Frame()
 	click("a.txt", 0)
 	click("d.txt", ui.Cmd)
-	click("Delete d.txt", 0)
+	chooseContextItem(t, tt, "d.txt", trPeek(c.app, i18n.KeyFilesDeleteEllipsis))
 	click("Move to Trash", 0)
 	if !slices.Equal(trashed, []string{a, d}) || !strings.Contains(c.Left.Error.Peek(), "trash refused") {
 		t.Fatalf("trash %v %q", trashed, c.Left.Error.Peek())
@@ -145,9 +159,7 @@ func TestFileDragCopiesSelectionToLocalFolderAndPeer(t *testing.T) {
 			}
 		}
 	}
-	if err := tt.Click("Transfer first.txt"); err != nil {
-		t.Fatal(err)
-	}
+	chooseContextItem(t, tt, "first.txt", trfPeek(c.app, i18n.KeyFilesCopyTo, paneSourceNamePeek(c, c.Right)))
 	if !waitUntil(tt, func() bool { _, err := os.Stat(filepath.Join(peer, "first.txt")); return err == nil }) {
 		t.Fatalf("peer copy %+v", c.QueueJobs.Peek())
 	}

@@ -134,7 +134,12 @@ func TestIdentityAgentRefreshAndPick(t *testing.T) {
 	if got.PublicKey != lines[1] || got.AgentSocket == nil || *got.AgentSocket != path {
 		t.Fatal("did not save selected key and socket")
 	}
-	click("Edit in Sheet")
+	click("More")
+	tt.Frame()
+	if err := tt.ChooseMenuItem("Edit in Sheet"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if c.editorAgent.selected.Peek() != lines[1] || !tt.HasText(menu[2]) {
 		t.Fatal("sheet did not load latest selection")
 	}

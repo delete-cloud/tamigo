@@ -136,7 +136,7 @@ func TestCompactIdentitiesTapEditsAndDeleteNamesServers(t *testing.T) {
 	onScreen(t, tt, 360, longName, more)
 
 	choose(t, tt, more, "删除")
-	if !tt.HasText("用于 alpha") || len(app.Identities.Peek()) != 1 {
+	if !tt.HasText("有 1 台服务器正在使用此凭证，删除后将尝试自动匹配凭证。") || len(app.Identities.Peek()) != 1 {
 		t.Fatalf("the question should name the server: %v", tt.Texts())
 	}
 	tap(t, tt, "取消")

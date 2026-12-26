@@ -12,22 +12,17 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// Split the long Appearance page on phones. Keep the desktop category names
-// and search terms for destinations shared by both layouts.
-var mobileCategories = func() []settingsCategory {
-	byID := make(map[string]settingsCategory)
-	for _, c := range settingsCategories {
-		byID[c.id] = c
-	}
-	appearance := byID[tabAppearance]
-	appearance.keywords = "theme light dark system frosted glass language english chinese 主题 深色 浅色"
-	return []settingsCategory{
-		appearance,
-		{id: tabTerminal, icon: theme.IconSquareTerminal, labelEN: "Terminal & Files", labelZH: "终端与文件", keywords: "font size ghostty cursor contrast minimum osc52 clipboard copy select option alt auto open confirm hidden 字号 光标 复制 剪贴板 隐藏"},
-		{id: tabSecurity, icon: theme.IconShieldCheck, labelEN: "Monitor & Security", labelZH: "监控与安全", keywords: "interval biometric app lock fingerprint touch id face id 指纹 应用锁 生物识别 锁定 刷新"},
-		byID[tabSSH], byID[tabBackup], byID[tabMCP], byID[tabAbout],
-	}
-}()
+// Split the long Appearance page on phones. Phone destinations keep their
+// established labels and touch groupings, separate from the desktop tree.
+var mobileCategories = []settingsCategory{
+	{id: tabAppearance, icon: theme.IconSettings, labelEN: "Appearance", labelZH: "外观与语言", keywords: "appearance theme light dark system frosted glass liquid glass language english chinese 主题 深色 浅色 外观 语言 液态玻璃 毛玻璃"},
+	{id: tabTerminal, icon: theme.IconSquareTerminal, labelEN: "Terminal & Files", labelZH: "终端与文件", keywords: "font size ghostty cursor contrast minimum osc52 clipboard copy select option alt auto open confirm hidden 字号 光标 复制 剪贴板 隐藏 终端"},
+	{id: tabSecurity, icon: theme.IconShieldCheck, labelEN: "Monitor & Security", labelZH: "监控与安全", keywords: "monitor security interval biometric app lock fingerprint touch id face id 指纹 应用锁 生物识别 锁定 刷新 监控 安全"},
+	{id: tabSSH, icon: theme.IconNetwork, labelEN: "SSH & Known Hosts", labelZH: "SSH 与已知主机", keywords: "ssh connection timeout tofu known hosts fingerprint host key forget 连接 主机 密钥"},
+	{id: tabBackup, icon: theme.IconCloud, labelEN: "OpenDAL Backup", labelZH: "OpenDAL 加密备份", keywords: "backup sync opendal s3 r2 webdav sftp fs icloud oss cos b2 gdrive dropbox onedrive passphrase encrypt legacy v2 备份 同步"},
+	{id: tabMCP, icon: theme.IconSparkles, labelEN: "MCP & Approvals", labelZH: "MCP 与审批", keywords: "mcp tamigo-mcp agent claude code codex toml cursor skill install approvals revoke activity log 审批 授权"},
+	{id: tabAbout, icon: theme.IconInfo, labelEN: "About", labelZH: "关于", keywords: "about app log diagnostic version update license attributions tamigo 关于 日志 诊断 更新 版本"},
+}
 
 func renderMobileCategories(app *state.AppState, loc i18n.Locale, query string, selectCategory func(string)) {
 	matched := matchingCategories(mobileCategories, query)

@@ -107,11 +107,13 @@ func TestHomeDesktopCardSelection(t *testing.T) {
 	if err := tt.RightClick("GAMMA"); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(tt.Menu(), "Copy Addresses") || slices.Contains(tt.Menu(), "Edit Server") {
+	if !slices.Contains(tt.Menu(), "Copy Addresses (2)") || slices.Contains(tt.Menu(), "Edit…") {
 		t.Fatalf("wrong actions for selected card: %v", tt.Menu())
 	}
-	tt.CloseMenu()
-	click("Copy Addresses", 0)
+	if err := tt.ChooseMenuItem("Copy Addresses (2)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if got := tt.Clipboard(); got != "10.0.0.1\n10.0.0.3" {
 		t.Fatalf("copied %q", got)
 	}
@@ -124,14 +126,14 @@ func TestHomeDesktopCardSelection(t *testing.T) {
 		t.Fatal("right-clicking another server should switch to that server")
 	}
 	click("GAMMA", ui.Cmd)
-	click("Delete", 0)
+	click("Delete…", 0)
 	expect("Cancel")
 	click("Cancel", 0)
 	expect("2 selected")
-	click("Delete", 0)
 	click("East", 0)
-	if slices.Contains(tt.Texts(), "Cancel") || len(app.Machines.Peek()) != 3 || app.SelectedMachineID.Peek() == nil {
-		t.Fatalf("filtering failed to narrow selection and cancel deletion: %v", tt.Texts())
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "Cancel") || slices.Contains(tt.Texts(), "2 selected") || len(app.Machines.Peek()) != 3 || app.SelectedMachineID.Peek() == nil {
+		t.Fatalf("filtering failed to narrow selection: %v", tt.Texts())
 	}
 	click("ALPHA", ui.Cmd)
 	expect("2 selected")
@@ -156,16 +158,19 @@ func TestHomeDesktopCardSelection(t *testing.T) {
 	expect("Cancel")
 	tt.Resize(390, 844)
 	tt.Frame()
+	tt.Frame()
 	tt.Resize(1280, 800)
+	tt.Frame()
 	tt.Frame()
 	if slices.Contains(tt.Texts(), "Cancel") || slices.Contains(tt.Texts(), "2 selected") {
 		t.Fatal("desktop selection or delete confirmation survived switching to compact mode")
 	}
 	click("BETA", ui.Cmd)
 	click("ALPHA", ui.Cmd)
-	click("Delete", 0)
+	click("Delete…", 0)
 	expect("Cancel")
 	click("Delete", 0)
+	tt.Frame()
 	if machines := app.Machines.Peek(); len(machines) != 1 || machines[0].Group != "West" {
 		t.Fatalf("expected only hidden West server to remain")
 	}

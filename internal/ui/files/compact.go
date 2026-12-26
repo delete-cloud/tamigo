@@ -15,6 +15,40 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	mswipeParityKeyOpenMonitor           i18n.Key = "mswipe.parity.open_monitor"
+	mswipeParityKeyOpenFiles             i18n.Key = "mswipe.parity.open_files"
+	mswipeParityKeyDuplicate             i18n.Key = "mswipe.parity.duplicate"
+	mswipeParityKeyCopyAddress           i18n.Key = "mswipe.parity.copy_address"
+	mswipeParityKeyCopySSHCommand        i18n.Key = "mswipe.parity.copy_ssh_command"
+	mswipeParityKeyForgetHostKeyEllipsis i18n.Key = "mswipe.parity.forget_host_key_ellipsis"
+	mswipeParityKeyForget                i18n.Key = "mswipe.parity.forget"
+	mswipeParityKeyCopyPublicKey         i18n.Key = "mswipe.parity.copy_public_key"
+	mswipeParityKeyRunEllipsis           i18n.Key = "mswipe.parity.run_ellipsis"
+	mswipeParityKeyCopyCommand           i18n.Key = "mswipe.parity.copy_command"
+	mswipeParityKeyContinue              i18n.Key = "mswipe.parity.continue"
+	mswipeParityKeyCopyName              i18n.Key = "mswipe.parity.copy_name"
+	mswipeParityKeyCopyPath              i18n.Key = "mswipe.parity.copy_path"
+	mswipeParityKeyRename                i18n.Key = "mswipe.parity.rename"
+	mswipeParityKeyDownload              i18n.Key = "mswipe.parity.download"
+	mswipeParityKeyTooLargeToEdit        i18n.Key = "mswipe.parity.too_large_to_edit"
+	mswipeParityKeyNoServer              i18n.Key = "mswipe.parity.no_server"
+	mswipeParityKeyDuplicateTitle        i18n.Key = "mswipe.parity.duplicate_title"
+	mswipeParityKeyDeleteNamedTitle      i18n.Key = "mswipe.parity.delete_named_title"
+	mswipeParityKeyDeleteServersTitle    i18n.Key = "mswipe.parity.delete_servers_title"
+	mswipeParityKeyDeleteForwardsNote    i18n.Key = "mswipe.parity.delete_forwards_note"
+	mswipeParityKeyForgetHostKeyTitle    i18n.Key = "mswipe.parity.forget_host_key_title"
+	mswipeParityKeyForgetHostKeyMsg      i18n.Key = "mswipe.parity.forget_host_key_msg"
+	mswipeParityKeyDeleteIdentityTitle   i18n.Key = "mswipe.parity.delete_identity_title"
+	mswipeParityKeyIdentityUsersOne      i18n.Key = "mswipe.parity.identity_users_one"
+	mswipeParityKeyIdentityUsersMany     i18n.Key = "mswipe.parity.identity_users_many"
+	mswipeParityKeyIdentityNoUsers       i18n.Key = "mswipe.parity.identity_no_users"
+	mswipeParityKeySnippetEmpty          i18n.Key = "mswipe.parity.snippet_empty"
+	mswipeParityKeyDeleteSnippetUntitled i18n.Key = "mswipe.parity.delete_snippet_untitled"
+	mswipeParityKeyDeleteForwardTitle    i18n.Key = "mswipe.parity.delete_forward_title"
+	mswipeParityKeyConfirmDeleteFile     i18n.Key = "mswipe.parity.confirm_delete_file"
+)
+
 // compactNow reports whether the page is laid out for a phone, for code that
 // is mounted again when that changes.
 func compactNow() bool { return theme.IsCompactSize(ui.Current().Size().Peek()) }
@@ -220,52 +254,158 @@ func renderCompactEntry(app *state.AppState, ctrl *Controller, pane *PaneState, 
 		meta = append(meta, perm)
 	}
 	selected := func() bool { return pane.SelectedPaths.Get()[entry.Path] }
+	delReq := ui.NewSignal[*theme.MSwipeConfirm](nil)
+	other := ctrl.Right
+	if pane.ID == "left" {
+		other = ctrl.Left
+	}
 
-	return ui.Row().Style(
-		s.Width(s.Fill),
-		s.Align(s.Center),
-		s.Radius(theme.RadiusLG),
-		s.Background(func() s.Color {
-			if selected() {
-				return theme.CRowSelected
-			}
-			return s.Transparent
-		}),
-	).ContextMenu(menu).Children(func() {
-		ui.ButtonBase().Label(entry.Name).Style(
-			s.Grow(1),
-			s.MinWidth(0),
-			s.MinHeight(56),
-			s.PaddingLeft(theme.S3),
-			s.Direction(s.Horizontal),
+	col := ui.Column().Style(s.Width(s.Fill))
+	col.Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
 			s.Align(s.Center),
-			s.Gap(theme.S3),
 			s.Radius(theme.RadiusLG),
-			s.Background(s.Transparent),
-			s.BorderWidth(0),
-			s.Pressed(s.Background(theme.CFill7)),
-		).OnClick(func() {
-			ctrl.focusPane(pane)
-			if entry.IsDir && len(ctrl.visibleSelection(pane)) == 0 {
-				ctrl.selectEntry(pane, entry, 0)
-				return
-			}
-			ctrl.selectEntry(pane, entry, ui.Cmd)
-		}).Children(func() {
-			ui.Box().Style(s.Width(24), s.Height(24), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-				ui.Show(selected, func() {
-					theme.Icon(theme.IconCircleCheck, 22, theme.CAccent)
-				}, func() {
-					theme.Icon(FileIcon(entry), 22, color)
+			s.Background(func() s.Color {
+				if selected() {
+					return theme.CRowSelected
+				}
+				return s.Transparent
+			}),
+		).ContextMenu(func(m *ui.Menu) { mswipeParityFileContextMenu(app, ctrl, pane, other, entry, m, delReq) }).Children(func() {
+			ui.ButtonBase().Label(entry.Name).Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.MinHeight(56),
+				s.PaddingLeft(theme.S3),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(theme.S3),
+				s.Radius(theme.RadiusLG),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Pressed(s.Background(theme.CFill7)),
+			).OnClick(func() {
+				ctrl.focusPane(pane)
+				if entry.IsDir && len(ctrl.visibleSelection(pane)) == 0 {
+					ctrl.Navigate(pane, entry.Path)
+					return
+				}
+				ctrl.selectEntry(pane, entry, ui.Cmd)
+			}).Children(func() {
+				ui.Box().Style(s.Width(24), s.Height(24), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Show(selected, func() {
+						theme.Icon(theme.IconCircleCheck, 22, theme.CAccent)
+					}, func() {
+						theme.Icon(FileIcon(entry), 22, color)
+					})
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
+					ui.Text(entry.Name).Style(s.FontSize(16), s.TextColor(s.Palette.Text), s.SingleLine(true), s.MaxWidth(s.Fill))
+					ui.Text(strings.Join(meta, " · ")).Style(theme.FHelp, theme.FTabular, s.SingleLine(true), s.MaxWidth(s.Fill))
 				})
 			})
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
-				ui.Text(entry.Name).Style(s.FontSize(16), s.TextColor(s.Palette.Text), s.SingleLine(true), s.MaxWidth(s.Fill))
-				ui.Text(strings.Join(meta, " · ")).Style(theme.FHelp, theme.FTabular, s.SingleLine(true), s.MaxWidth(s.Fill))
+			theme.MoreButton(func() string { return fileLabel(app, "More actions for ", "更多操作：") + entry.Name }, func(m *ui.Menu) {
+				mswipeParityFileMoreMenu(app, ctrl, pane, other, entry, m)
 			})
 		})
-		theme.MoreButton(func() string { return fileLabel(app, "More actions for ", "更多操作：") + entry.Name }, menu)
+		theme.MSwipeConfirmDialog(delReq)
 	})
+	return col
+}
+
+func mswipeParityFileContextMenu(app *state.AppState, ctrl *Controller, pane, other *PaneState, entry sftp.FileEntry, m *ui.Menu, delReq *ui.Signal[*theme.MSwipeConfirm]) {
+	// FileTransferView.swift.txt:356-409: flat items, no separators among Tamio items.
+	if entry.IsDir {
+		m.Item(app.TPeek(i18n.KeyCommonOpen)).Icon(theme.MenuIcon(theme.IconArrowRight)).OnClick(func() {
+			ctrl.focusPane(pane)
+			ctrl.Navigate(pane, entry.Path)
+		})
+	} else {
+		tooLarge := entry.Size > sftp.DefaultMaxEditFileBytes
+		editable := !tooLarge && pane.Kind.Peek() == PaneRemote
+		label := app.TPeek(i18n.KeyCommonEdit)
+		if tooLarge {
+			label = app.TPeek(mswipeParityKeyTooLargeToEdit)
+		}
+		m.Item(label).Icon(theme.MenuIcon(theme.IconPencil)).Disabled(!editable).OnClick(func() {
+			if editable {
+				ctrl.OpenRemoteEditor(pane, entry.Path)
+			}
+		})
+	}
+	m.Item(app.TPeek(mswipeParityKeyCopyName)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		ui.Current().WriteClipboard(entry.Name)
+		app.ShowToast(fileLabel(app, "Copied name", "已复制名称"), theme.ToneOK)
+	})
+	m.Item(app.TPeek(mswipeParityKeyCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		ui.Current().WriteClipboard(entry.Path)
+		app.ShowToast(app.TPeek(i18n.KeyFilesCopiedPath), theme.ToneOK)
+	})
+	m.Item(app.TPeek(mswipeParityKeyRename)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+		mswipeParityStartRename(ctrl, pane, entry)
+	})
+	if pane.Kind.Peek() == PaneRemote && other != nil {
+		m.Item(app.TPeek(mswipeParityKeyDownload)).Icon(theme.MenuIcon(theme.IconDownload)).OnClick(func() {
+			ctrl.copySelection(pane, other, entry)
+		})
+	}
+	m.Item(app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		delReq.Set(&theme.MSwipeConfirm{
+			Title:       app.TfPeek(mswipeParityKeyConfirmDeleteFile, entry.Path),
+			Cancel:      app.TPeek(i18n.KeyCommonCancel),
+			Action:      app.TPeek(mswipeParityKeyContinue),
+			Destructive: true,
+			OnConfirm:   func() { ctrl.deleteEntries(pane, []sftp.FileEntry{entry}) },
+		})
+	})
+	// Tamigo extras after a separator.
+	m.Separator()
+	m.Item(fileLabel(app, "Select", "选择")).Checked(pane.SelectedPaths.Peek()[entry.Path]).OnClick(func() {
+		ctrl.focusPane(pane)
+		ctrl.selectEntry(pane, entry, ui.Cmd)
+	})
+	if other != nil {
+		m.Item(app.TPeek(i18n.KeyFilesCopyToPeer)).OnClick(func() { ctrl.copySelection(pane, other, entry) })
+	}
+	m.Item(app.TPeek(i18n.KeyFilesNewFolderEllipsis)).OnClick(func() {
+		ctrl.focusPane(pane)
+		pane.NewFolderOpen.Set(true)
+	})
+	m.Item(app.TPeek(i18n.KeyCommonRefresh)).OnClick(func() { ctrl.RefreshPane(pane) })
+}
+
+func mswipeParityStartRename(ctrl *Controller, pane *PaneState, entry sftp.FileEntry) {
+	ctrl.focusPane(pane)
+	pane.RenameTarget.Set(entry.Path)
+	pane.RenameName.Set(entry.Name)
+}
+
+func mswipeParityFileMoreMenu(app *state.AppState, ctrl *Controller, pane, other *PaneState, entry sftp.FileEntry, m *ui.Menu) {
+	// Keeps exact "Rename…" / "Delete…" contract labels from TestCompactFilesMenusAndBarsFit.
+	m.Item(app.TPeek(i18n.KeyFilesRenameEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+		mswipeParityStartRename(ctrl, pane, entry)
+	})
+	m.Item(app.TPeek(mswipeParityKeyCopyName)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		ui.Current().WriteClipboard(entry.Name)
+		app.ShowToast(fileLabel(app, "Copied name", "已复制名称"), theme.ToneOK)
+	})
+	m.Item(app.TPeek(mswipeParityKeyCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		ui.Current().WriteClipboard(entry.Path)
+		app.ShowToast(app.TPeek(i18n.KeyFilesCopiedPath), theme.ToneOK)
+	})
+	m.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		pane.ConfirmDelete.Set(ctrl.actionEntries(pane, entry)) // inline ConfirmDelete bar ("Permanently delete ...?")
+	})
+	m.Separator()
+	if other != nil {
+		m.Item(app.TPeek(i18n.KeyFilesCopyToPeer)).OnClick(func() { ctrl.copySelection(pane, other, entry) })
+	}
+	m.Item(app.TPeek(i18n.KeyFilesNewFolderEllipsis)).OnClick(func() {
+		ctrl.focusPane(pane)
+		pane.NewFolderOpen.Set(true)
+	})
+	m.Item(app.TPeek(i18n.KeyCommonRefresh)).OnClick(func() { ctrl.RefreshPane(pane) })
 }
 
 // visibleSelection returns the selected files that the filter leaves shown.

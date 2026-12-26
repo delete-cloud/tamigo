@@ -74,6 +74,8 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 				func() string { return app.T(i18n.KeyShellNoActiveDesc) }, "", nil)
 			return
 		}
+		openRowID := ui.NewSignal("")
+		closeTitle := app.TLoc(cur.loc, i18n.KeyCommonClose)
 		var terms, monitors, panes []func()
 		for _, o := range c.owners.Peek() {
 			for i, tab := range o.terminals {
@@ -100,8 +102,7 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 						}
 						return theme.ToneWarn
 					}
-					closeLabel := fmt.Sprintf("%s %s #%d", app.TPeek(i18n.KeyCommonClose), tab.HostLabel, i+1)
-					renderMobileSessionRow(theme.IconSquareTerminal, title, detail, tone, closeLabel, func() {
+					renderMobileSessionRow("term-"+tab.ID, openRowID, theme.IconSquareTerminal, title, detail, tone, closeTitle, func() {
 						if c.term.FindTab(tab.ID) == tab {
 							c.term.SelectTab(tab.ID)
 							open(state.RouteTerminal)
@@ -111,15 +112,14 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 			}
 			if o.monitorID != uuid.Nil {
 				monitors = append(monitors, func() {
-					renderMobileSessionRow(theme.IconActivity, func() string { return o.title }, nil, nil,
-						app.TPeek(i18n.KeyCommonClose)+" "+app.TPeek(i18n.KeyNavMonitor)+" "+o.title, func() {
-							if app.MonitorSessionID(o.machineID) == o.monitorID {
-								app.SetActiveSessionMachine(&o.machineID)
-								open(state.RouteMonitor)
-							}
-						}, func() {
-							c.request(&sessionClose{count: 1, monitors: map[uuid.UUID]uuid.UUID{o.machineID: o.monitorID}})
-						})
+					renderMobileSessionRow("mon-"+o.monitorID.String(), openRowID, theme.IconActivity, func() string { return o.title }, nil, nil, closeTitle, func() {
+						if app.MonitorSessionID(o.machineID) == o.monitorID {
+							app.SetActiveSessionMachine(&o.machineID)
+							open(state.RouteMonitor)
+						}
+					}, func() {
+						c.request(&sessionClose{count: 1, monitors: map[uuid.UUID]uuid.UUID{o.machineID: o.monitorID}})
+					})
 				})
 			}
 			for _, target := range o.panes {
@@ -128,19 +128,18 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 					if target.pane == c.files.Left {
 						side = i18n.KeyFilesLeftPane
 					}
-					renderMobileSessionRow(theme.IconFolder, func() string { return o.title }, func() string { return app.T(side) }, nil,
-						app.TPeek(i18n.KeyCommonClose)+" "+app.TPeek(side)+" "+o.title, func() {
-							if target.pane.SessionID.Peek() == target.session && target.pane.MachineID.Peek() == target.machine {
-								c.files.ShowPane(target.pane)
-								app.SetActiveSessionMachine(&target.machine)
-								open(state.RouteFiles)
-							}
-						}, func() {
-							p := &sessionClose{count: 1, panes: []paneSession{target}}
-							if !c.mobileEditorOpen(p) {
-								c.request(p)
-							}
-						})
+					renderMobileSessionRow("pane-"+target.session.String(), openRowID, theme.IconFolder, func() string { return o.title }, func() string { return app.T(side) }, nil, closeTitle, func() {
+						if target.pane.SessionID.Peek() == target.session && target.pane.MachineID.Peek() == target.machine {
+							c.files.ShowPane(target.pane)
+							app.SetActiveSessionMachine(&target.machine)
+							open(state.RouteFiles)
+						}
+					}, func() {
+						p := &sessionClose{count: 1, panes: []paneSession{target}}
+						if !c.mobileEditorOpen(p) {
+							c.request(p)
+						}
+					})
 				})
 			}
 		}
@@ -157,39 +156,55 @@ func (c *sidebarSessions) renderMobileList(open func(state.Route)) {
 	})
 }
 
-// renderMobileSessionRow renders one open session: the row reopens it, the
-// trailing button, set apart by a divider, closes it.
-func renderMobileSessionRow(icon theme.IconName, title, detail func() string, tone func() theme.Tone, closeLabel string, open, closeSession func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.PaddingRight(theme.S1)).Children(func() {
-		ui.ButtonBase().Style(
-			s.Grow(1),
-			s.MinWidth(0),
-			s.MinHeight(60),
-			s.PaddingLeft(theme.S4),
-			s.PaddingRight(theme.S2),
-			s.PaddingY(theme.S2),
-			s.Direction(s.Horizontal),
-			s.Align(s.Center),
-			s.Gap(theme.S3),
-			s.Background(s.Transparent),
-			s.BorderWidth(0),
-			s.Cursor(s.CursorPointer),
-			s.Pressed(s.Background(theme.CFill7)),
-		).OnClick(open).Children(func() {
-			theme.SymbolTile(icon, 32, true)
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
-				ui.Text(title).Style(theme.FBody, s.SingleLine(true), s.MaxWidth(s.Fill))
-				if detail != nil {
-					ui.Show(func() bool { return detail() != "" }, func() {
-						ui.Text(detail).Style(theme.FHelp, theme.FTabular, s.SingleLine(true), s.MaxWidth(s.Fill))
+// renderMobileSessionRow renders one open session in native Tamio mobile style:
+// the row reopens it, a left swipe reveals the trailing Close action.
+func renderMobileSessionRow(rowID string, openRowID *ui.Signal[string], icon theme.IconName, title, detail func() string, tone func() theme.Tone, closeTitle string, open, closeSession func()) {
+	theme.MSwipeRow(theme.MSwipeRowOptions{
+		ID:        rowID,
+		OpenRowID: openRowID,
+		Trailing: []theme.MSwipeAction{{
+			Label:      closeTitle,
+			Icon:       theme.IconX,
+			Background: s.LightDark(s.Hex("#FF3B30"), s.Hex("#FF453A")),
+			Foreground: theme.COnAccent,
+			Width:      88,
+			OnTap:      closeSession,
+		}},
+		FullSwipe:  true,
+		Background: s.Palette.Surface,
+		Radius:     0,
+		Content: func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+				ui.ButtonBase().Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.MinHeight(60),
+					s.PaddingLeft(theme.S4),
+					s.PaddingRight(theme.S3),
+					s.PaddingY(theme.S2),
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Gap(theme.S3),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Cursor(s.CursorPointer),
+					s.Pressed(s.Background(theme.CFill7)),
+				).OnClick(open).Children(func() {
+					theme.SymbolTile(icon, 32, true)
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
+						ui.Text(title).Style(theme.FBody, s.SingleLine(true), s.MaxWidth(s.Fill))
+						if detail != nil {
+							ui.Show(func() bool { return detail() != "" }, func() {
+								ui.Text(detail).Style(theme.FHelp, theme.FTabular, s.SingleLine(true), s.MaxWidth(s.Fill))
+							})
+						}
 					})
-				}
+					if tone != nil {
+						theme.DynamicStatusDot(tone, 8)
+					}
+					theme.Icon(theme.IconChevronRight, 14, theme.CInkTertiary)
+				})
 			})
-			if tone != nil {
-				theme.DynamicStatusDot(tone, 8)
-			}
-		})
-		ui.Box().Style(s.Width(1), s.Height(24), s.Shrink(0), s.Background(s.Palette.Border))
-		theme.IconButton(theme.IconX, closeLabel, theme.ButtonGhost, theme.ButtonRegular, closeSession)
+		},
 	})
 }

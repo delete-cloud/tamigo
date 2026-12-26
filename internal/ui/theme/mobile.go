@@ -68,6 +68,7 @@ func SafeAreaPadding(extra float32) s.Attr {
 type BackNav struct {
 	Label func() string
 	Go    func()
+	Plain func() bool
 }
 
 type mobileChrome struct {
@@ -75,6 +76,79 @@ type mobileChrome struct {
 	visible     func() bool
 	glass       func() bool
 	bottomInset func() float32
+	policyFn    func() MNavParityHeaderPolicy
+	policyGen   int
+	innerBack   *BackNav
+	innerGen    int
+}
+
+type MNavParityNavAction struct {
+	Icon    IconName
+	Label   func() string
+	Enabled func() bool
+	OnClick func()
+}
+
+type MNavParityHeaderPolicy struct {
+	PlainPrimary  bool
+	BeforePrimary *MNavParityNavAction
+}
+
+func mnavChromeForCurrent() *mobileChrome {
+	if v, ok := mobileWindows.Load(ui.Current()); ok {
+		return v.(*mobileChrome)
+	}
+	return nil
+}
+
+func MNavParityProvideHeaderPolicy(fn func() MNavParityHeaderPolicy) {
+	shell := mnavChromeForCurrent()
+	if shell == nil {
+		return
+	}
+	shell.policyGen++
+	myGen := shell.policyGen
+	shell.policyFn = fn
+	ui.OnCleanup(func() {
+		if shell.policyGen == myGen {
+			shell.policyFn = nil
+		}
+	})
+}
+
+func MNavParityCurrentPolicy() MNavParityHeaderPolicy {
+	shell := mnavChromeForCurrent()
+	if shell != nil && shell.policyFn != nil {
+		return shell.policyFn()
+	}
+	return MNavParityHeaderPolicy{}
+}
+
+func MNavParityInnerBack() (BackNav, bool) {
+	shell := mnavChromeForCurrent()
+	if shell != nil && shell.innerBack != nil {
+		return *shell.innerBack, true
+	}
+	return BackNav{}, false
+}
+
+func mnavParityPublishInnerBack(back *BackNav) {
+	if back == nil {
+		return
+	}
+	shell := mnavChromeForCurrent()
+	if shell == nil {
+		return
+	}
+	shell.innerGen++
+	myGen := shell.innerGen
+	b := *back
+	shell.innerBack = &b
+	ui.OnCleanup(func() {
+		if shell.innerGen == myGen {
+			shell.innerBack = nil
+		}
+	})
 }
 
 var mobileWindows sync.Map // *ui.Context -> *mobileChrome
@@ -111,12 +185,13 @@ func mobileBodyPadding() float32 {
 // CompactBar customises a ToolbarSpec's phone header. Zero fields fall back
 // to the desktop slots.
 type CompactBar struct {
-	Title     func() string
-	Subtitle  func() string
-	TitleMenu func(m *ui.Menu) // makes the title a menu button
-	Back      *BackNav         // overrides the shell's back target
-	Trailing  func()           // replaces Trailing
-	Filters   func()           // first row of the scrolling list, below the fixed search field
+	Title        func() string
+	Subtitle     func() string
+	SubtitleMono bool             // 15pt title over 11pt mono subtitle, centered without chevron
+	TitleMenu    func(m *ui.Menu) // makes the title a menu button
+	Back         *BackNav         // overrides the shell's back target
+	Trailing     func()           // replaces Trailing
+	Filters      func()           // first row of the scrolling list, below the fixed search field
 }
 
 var (
@@ -193,6 +268,11 @@ func mobileHeader(spec ToolbarSpec) {
 	namedBack := trailing == nil && spec.Primary == nil
 
 	ui.Column().Style(s.Width(s.Fill), s.Shrink(0)).Children(func() {
+		ui.Show(func() bool { return bar.Back != nil }, func() {
+			ui.Box().Style(s.Width(0), s.Height(0)).Children(func() {
+				mnavParityPublishInnerBack(bar.Back)
+			})
+		})
 		ui.Row().Style(
 			mobileBarStyle,
 			s.Height(func() float32 {
@@ -213,12 +293,36 @@ func mobileHeader(spec ToolbarSpec) {
 				ui.Show(showBack, func() { mobileBackButton(nav, namedBack) })
 			}
 			mobileTitle(spec, bar, showBack)
-			if trailing != nil {
-				ui.Row().Style(s.Align(s.Center), s.Shrink(0)).Children(trailing)
-			}
-			if act := spec.Primary; act != nil {
-				mobilePrimary(act)
-			}
+			ui.DynamicOn(MNavParityCurrentPolicy, func(pol MNavParityHeaderPolicy) {
+				if trailing != nil {
+					ui.Row().Style(s.Align(s.Center), s.Shrink(0)).Children(trailing)
+				}
+				if na := pol.BeforePrimary; na != nil && na.OnClick != nil {
+					enabled := na.Enabled
+					if enabled == nil {
+						enabled = func() bool { return true }
+					}
+					ui.Show(enabled, func() {
+						ui.ButtonBase().Label(na.Label).Tooltip(na.Label).Style(
+							buttonStyleFor(ButtonGhost, ButtonRegular),
+							s.Width(ControlHeight),
+							s.Height(ControlHeight),
+							s.Padding(0),
+							s.Shrink(0),
+							touchIcon,
+						).OnClick(na.OnClick).Children(func() {
+							Icon(na.Icon, 14, s.Color{}).Style(touchGlyph)
+						})
+					})
+				}
+				if act := spec.Primary; act != nil {
+					if pol.PlainPrimary {
+						mnavParityPlainPrimary(act)
+					} else {
+						mobilePrimary(act)
+					}
+				}
+			})
 		})
 		if spec.Search != nil {
 			ui.Box().Style(s.Width(s.Fill), s.PaddingX(S4), s.PaddingBottom(S2)).Children(func() {
@@ -233,16 +337,18 @@ func mobileBackButton(nav BackNav, named bool) {
 	if label == nil {
 		label = func() string { return "Back" }
 	}
+	plain := func() bool { return nav.Plain != nil && nav.Plain() }
 	btn := ui.ButtonBase().Label(label).Style(
 		s.Height(TouchTarget),
 		s.MinWidth(TouchTarget),
 		s.MaxWidth(150),
 		s.PaddingRight(func() float32 {
-			if named {
+			if plain() || named {
 				return S2
 			}
 			return 0
 		}),
+		s.When(plain, s.PaddingX(S2)),
 		s.Direction(s.Horizontal),
 		s.Align(s.Center),
 		s.Justify(s.Center),
@@ -254,15 +360,46 @@ func mobileBackButton(nav BackNav, named bool) {
 		s.Cursor(s.CursorPointer),
 		s.Pressed(s.Background(CFill7)),
 	).Children(func() {
-		Icon(IconChevronLeft, 24, CAccent)
-		if named {
-			ui.Text(label).Style(s.FontSize(16), s.TextColor(CAccent), s.SingleLine(true), s.MinWidth(0))
-		}
+		ui.DynamicOn(plain, func(isPlain bool) {
+			if isPlain {
+				ui.Text(label).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(CAccent), s.SingleLine(true))
+				return
+			}
+			Icon(IconChevronLeft, 24, CAccent)
+			if named {
+				ui.Text(label).Style(s.FontSize(16), s.TextColor(CAccent), s.SingleLine(true), s.MinWidth(0))
+			}
+		})
 	})
 	btn.OnClick(nav.Go)
 	// Advertise Android Back only for the lifetime of this visible back
 	// button. At the root the system should handle Back as usual.
 	ui.Shortcut(0, ui.KeyBack, nav.Go)
+}
+
+func mnavParityPlainPrimary(act *ToolbarAction) {
+	if act.Icon == "" {
+		Button(act.Title, ButtonPrimary, act.OnClick)
+		return
+	}
+	btn := ui.ButtonBase().Label(act.Title).Style(
+		s.Width(TouchTarget),
+		s.Height(TouchTarget),
+		s.Shrink(0),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Radius(RadiusLG),
+		s.Background(s.Transparent),
+		s.BorderWidth(0),
+		s.TextColor(CAccent),
+		s.Cursor(s.CursorPointer),
+		s.Pressed(s.Opacity(0.6)),
+	).Children(func() {
+		Icon(act.Icon, 22, CAccent)
+	})
+	if act.OnClick != nil {
+		btn.OnClick(act.OnClick)
+	}
 }
 
 func mobileTitle(spec ToolbarSpec, bar CompactBar, pushed func() bool) {
@@ -275,14 +412,30 @@ func mobileTitle(spec ToolbarSpec, bar CompactBar, pushed func() bool) {
 		return
 	}
 	text := func() {
+		if bar.SubtitleMono {
+			ui.Column().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Center), s.Gap(1)).Children(func() {
+				ui.Text(bar.Title).Style(
+					s.FontSize(15),
+					s.FontWeight(s.Semibold),
+					s.TextColor(s.Palette.Text),
+					s.SingleLine(true),
+					s.MaxWidth(s.Fill),
+				)
+				if bar.Subtitle != nil {
+					ui.Show(func() bool { return bar.Subtitle() != "" }, func() {
+						ui.Text(bar.Subtitle).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.MaxWidth(s.Fill))
+					})
+				}
+			})
+			return
+		}
 		ui.Column().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Start)).Children(func() {
 			ui.Text(bar.Title).Style(
-				s.FontSize(24),
-				s.FontWeight(s.Bold),
+				s.FontSize(17),
+				s.FontWeight(s.Semibold),
 				s.TextColor(s.Palette.Text),
 				s.SingleLine(true),
 				s.MaxWidth(s.Fill),
-				s.When(pushed, s.FontSize(17), s.FontWeight(s.Semibold)),
 			)
 			if bar.Subtitle != nil {
 				ui.Show(func() bool { return bar.Subtitle() != "" }, func() {
@@ -293,6 +446,12 @@ func mobileTitle(spec ToolbarSpec, bar CompactBar, pushed func() bool) {
 	}
 	if bar.TitleMenu == nil {
 		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(text)
+		return
+	}
+	if bar.SubtitleMono {
+		ui.ButtonBase().Label(bar.Title).Style(mobileTitleBtnStyle, s.Justify(s.Center)).Menu(bar.TitleMenu).Children(func() {
+			text()
+		})
 		return
 	}
 	ui.ButtonBase().Label(bar.Title).Style(mobileTitleBtnStyle).Menu(bar.TitleMenu).Children(func() {

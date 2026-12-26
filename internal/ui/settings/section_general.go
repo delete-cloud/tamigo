@@ -821,37 +821,8 @@ func displayedVersion(app *state.AppState) string {
 	return CurrentAppVersion
 }
 
-func renderAboutSection(app *state.AppState, loc i18n.Locale) {
+func renderSoftwareUpdatesGroup(app *state.AppState, loc i18n.Locale) {
 	appVer := displayedVersion(app)
-
-	// Hero Tamigo identity card (64×64 squircle icon, Tamigo 18pt bold, version mono).
-	theme.Card(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S4)).Children(func() {
-			ui.Box().Style(
-				s.Size(64, 64),
-				s.Shrink(0),
-				s.Radius(16),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Background(theme.CAccentSolid),
-				s.Shadow(s.BoxShadow{Y: 4, Blur: 16, Color: theme.CAccentSolid.Alpha(0.30)}),
-			).Children(func() {
-				theme.Icon(theme.IconSquareTerminal, 32, theme.COnAccent)
-			})
-
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-				ui.Row().Style(rowCenterGapStyle).Children(func() {
-					ui.Text("Tamigo").Style(theme.FSheetTitle)
-					theme.Tag("v"+appVer, "", theme.TagAccent)
-				})
-				theme.HelpText(trLoc(loc,
-					"Cross-platform SSH & AI-Agent Fleet Workspace with Apache OpenDAL E2EE Backup.",
-					"跨平台 SSH 与 AI 智能体集群运维工作台，内置 Apache OpenDAL 端到端加密备份。",
-				), false)
-			})
-		})
-	})
-
 	canInPlaceFor := func(info *updater.ReleaseInfo) bool {
 		return info != nil &&
 			info.UpdateAvailable &&
@@ -1025,6 +996,40 @@ func renderAboutSection(app *state.AppState, loc i18n.Locale) {
 			})
 		})
 	})
+}
+
+func renderAboutSection(app *state.AppState, loc i18n.Locale) {
+	appVer := displayedVersion(app)
+
+	// Hero Tamigo identity card (64×64 squircle icon, Tamigo 18pt bold, version mono).
+	theme.Card(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S4)).Children(func() {
+			ui.Box().Style(
+				s.Size(64, 64),
+				s.Shrink(0),
+				s.Radius(16),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(theme.CAccentSolid),
+				s.Shadow(s.BoxShadow{Y: 4, Blur: 16, Color: theme.CAccentSolid.Alpha(0.30)}),
+			).Children(func() {
+				theme.Icon(theme.IconSquareTerminal, 32, theme.COnAccent)
+			})
+
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+				ui.Row().Style(rowCenterGapStyle).Children(func() {
+					ui.Text("Tamigo").Style(theme.FSheetTitle)
+					theme.Tag("v"+appVer, "", theme.TagAccent)
+				})
+				theme.HelpText(trLoc(loc,
+					"Cross-platform SSH & AI-Agent Fleet Workspace with Apache OpenDAL E2EE Backup.",
+					"跨平台 SSH 与 AI 智能体集群运维工作台，内置 Apache OpenDAL 端到端加密备份。",
+				), false)
+			})
+		})
+	})
+
+	renderSoftwareUpdatesGroup(app, loc)
 	if app != nil {
 		renderAppLog(app, loc)
 	}

@@ -92,7 +92,7 @@ var (
 	)
 	snippetRowStyle = s.Of(
 		s.Width(s.Fill),
-		s.Height(theme.TableRowHeight),
+		s.Height(42),
 		s.PaddingX(theme.S2),
 		s.Gap(theme.S2),
 		s.Radius(theme.RadiusLG),
@@ -218,6 +218,24 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 		}, nil)
 	}
 
+	// Shell keyboard shortcuts (⌘F / ⌥⌘S) bump shared counter signals while
+	// this page is mounted. Watch skips its initial callback value.
+	firstFocus, firstSnippets := true, true
+	ui.Watch(theme.FocusSearchRequests.Get, func(_, _ int) {
+		if firstFocus {
+			firstFocus = false
+			return
+		}
+		ctrl.ToggleFindBar()
+	})
+	ui.Watch(theme.ToggleSnippetPanelRequests.Get, func(_, _ int) {
+		if firstSnippets {
+			firstSnippets = false
+			return
+		}
+		ctrl.ToggleSnippets()
+	})
+
 	toolSig := ui.NewSignal(state.ToolTerminal)
 	if app != nil {
 		ui.Watch(toolSig.Get, func(next, _ state.ServerTool) {
@@ -270,6 +288,9 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 		})
 		renderCloseConfirmModal(app, ctrl)
 		renderPhonePicker(app, ctrl, picker)
+		renderSnippetEditorDialog(app, ctrl)
+		renderBatchRunDialog(app, ctrl)
+		theme.ConfirmDialog(ctrl.SnippetDeleteConfirm)
 	})
 }
 
@@ -313,96 +334,8 @@ func resolveSessionMachineIDPeek(app *state.AppState, ctrl *Controller) uuid.UUI
 func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], isCompact func() bool, compact *theme.CompactBar) {
 	theme.Toolbar(theme.ToolbarSpec{
 		Compact: compact,
-		Leading: func() {
-			ui.Show(func() bool { return activeTabReactive(ctrl) != nil }, func() {
-				theme.StatusDotHalo(func() theme.Tone {
-					if tab := activeTabReactive(ctrl); tab != nil {
-						return StatusTone(tab.Status.Get())
-					}
-					return theme.ToneNeutral
-				})
-
-				// Clean Tamio session selector menu button (no generic browser tab strip).
-				ui.ButtonBase().Label("Switch Session").Tooltip("Switch, duplicate, or close terminal session").Style(sessionSelectorStyle).Menu(func(m *ui.Menu) {
-					tabs := ctrl.Tabs.Peek()
-					activeID := ctrl.ActiveTabID.Peek()
-					for i, t := range tabs {
-						tab := t
-						label := tab.HostLabel
-						if flag := theme.Flag(tab.HostLabel); flag != "" {
-							label = flag + " " + label
-						}
-						if len(tabs) > 1 {
-							label = fmt.Sprintf("%s (%d)", label, i+1)
-						}
-						m.Item(label).
-							Icon(theme.MenuIcon(theme.IconSquareTerminal)).
-							Checked(tab.ID == activeID).
-							OnClick(func() {
-								ctrl.SelectTab(tab.ID)
-							})
-					}
-					if active := ctrl.ActiveTab(); active != nil {
-						m.Separator()
-						m.Item(trPeek(app, i18n.KeyTerminalDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
-							ctrl.DuplicateActiveTab()
-						})
-						m.Item(trPeek(app, i18n.KeyCommonReconnect)).Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
-							ctrl.ReconnectTab(active.ID)
-						})
-						m.Item(trPeek(app, i18n.KeyTerminalCloseSession)).Icon(theme.MenuIcon(theme.IconX)).Danger().OnClick(func() {
-							ctrl.RequestCloseTab(active.ID)
-						})
-					}
-					if app != nil {
-						if machines := app.Machines.Peek(); len(machines) > 0 {
-							m.Separator()
-							m.Submenu(trPeek(app, i18n.KeyTerminalNewSessionOn), func(sub *ui.Menu) {
-								for _, mach := range machines {
-									mc := mach
-									lbl := mc.Name
-									if lbl == "" {
-										lbl = mc.RemoteAddress
-									}
-									if flag := theme.Flag(lbl); flag != "" {
-										lbl = flag + " " + lbl
-									}
-									sub.Item(lbl).Icon(theme.MenuIcon(theme.IconServer)).OnClick(func() {
-										ctrl.OpenTab(mc.ID, "")
-									})
-								}
-							})
-						}
-					}
-				}).Children(func() {
-					ui.Text(func() string {
-						tab := activeTabReactive(ctrl)
-						if tab == nil {
-							return tr(app, i18n.KeyNavTerminal)
-						}
-						name := tab.Title.Get()
-						if name == "" {
-							name = tab.HostLabel
-						}
-						if flag := theme.Flag(tab.HostLabel); flag != "" {
-							return flag + " " + name
-						}
-						return name
-					}).Style(theme.FBodyStrong, s.SingleLine(true))
-					ui.Show(func() bool { return len(ctrl.Tabs.Get()) > 1 }, func() {
-						theme.Tag(func() string {
-							return fmt.Sprintf("%d", len(ctrl.Tabs.Get()))
-						}, "", theme.TagNeutral)
-					})
-					theme.Icon(theme.IconChevronDown, 11, s.Palette.TextMuted)
-				})
-			}, func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-					theme.Icon(theme.IconSquareTerminal, 15, theme.CAccent)
-					ui.Text(func() string { return tr(app, i18n.KeyNavTerminal) }).Style(theme.FBodyStrong, s.SingleLine(true))
-				})
-			})
-		},
+		Search:  nil,
+		Primary: nil,
 		Center: func() {
 			if app == nil {
 				return
@@ -420,74 +353,48 @@ func renderTerminalToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Si
 			})
 		},
 		Trailing: func() {
-			// Font size controls (desktop only).
-			ui.Show(func() bool {
-				return !isCompact() && activeTabReactive(ctrl) != nil
-			}, func() {
-				theme.IconButton(theme.IconTextSmaller, "Smaller Text", theme.ButtonGhost, theme.ButtonRegular, func() {
-					ctrl.AdjustFontSize(-1)
-				})
-				theme.IconButton(theme.IconTextLarger, "Larger Text", theme.ButtonGhost, theme.ButtonRegular, func() {
-					ctrl.AdjustFontSize(1)
-				})
-			})
+			// Tamio's three plain trailing items: Smaller, Larger, Snippets.
+			theme.IconButton(theme.IconTextSmaller, "", theme.ButtonGhost, theme.ButtonRegular, func() {
+				ctrl.AdjustFontSize(-1)
+			}).Label(func() string { return tr(app, i18n.KeyTerminalSmallerText) }).
+				Tooltip(func() string { return tr(app, i18n.KeyTerminalSmallerTextTooltip) })
 
-			// New Terminal session toggle.
-			theme.IconButton(theme.IconPlus, "New Terminal", theme.ButtonGhost, theme.ButtonRegular, func() {
-				ctrl.QuickConnect.Set(!ctrl.QuickConnect.Peek())
-			})
+			theme.IconButton(theme.IconTextLarger, "", theme.ButtonGhost, theme.ButtonRegular, func() {
+				ctrl.AdjustFontSize(1)
+			}).Label(func() string { return tr(app, i18n.KeyTerminalLargerText) }).
+				Tooltip(func() string { return tr(app, i18n.KeyTerminalLargerTextTooltip) })
 
-			// Reconnect (primary capsule when disconnected/error, icon button when live).
-			ui.Show(func() bool { return activeTabReactive(ctrl) != nil }, func() {
-				ui.Show(func() bool {
-					tab := activeTabReactive(ctrl)
-					if tab == nil {
-						return false
-					}
-					st := tab.Status.Get()
-					return st == StatusDisconnected || st == StatusError
-				}, func() {
-					theme.ToolbarPrimary("Reconnect", theme.IconRotateCW, func() {
-						if id := ctrl.ActiveTabID.Peek(); id != "" {
-							ctrl.ReconnectTab(id)
-						}
-					})
-				}, func() {
-					theme.IconButton(theme.IconRotateCW, "Reconnect", theme.ButtonGhost, theme.ButtonRegular, func() {
-						if id := ctrl.ActiveTabID.Peek(); id != "" {
-							ctrl.ReconnectTab(id)
-						}
-					})
-				})
-			})
-
-			// Snippet drawer toggle button (mirrors Tamio's trailing sidebar toggle).
-			ui.ButtonBase().Label("Snippets").Tooltip("Show or hide snippets").Style(
-				s.Width(theme.ControlHeight),
-				s.Height(theme.ControlHeight),
-				s.Radius(theme.RadiusPill),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Shrink(0),
-				s.Cursor(s.CursorPointer),
-				s.Background(func() s.Color {
+			theme.IconButton(theme.IconPanelRight, "", theme.ButtonGhost, theme.ButtonRegular, func() {
+				ctrl.ToggleSnippets()
+			}).Label(func() string { return tr(app, i18n.KeyNavSnippets) }).
+				Tooltip(func() string { return tr(app, i18n.KeyTerminalSnippetsTooltip) }).
+				Style(s.Background(func() s.Color {
 					if ctrl.SnippetDrawer.Get() {
 						return theme.CAccentFill
 					}
 					return s.Transparent
-				}),
-				s.TextColor(func() s.Color {
-					if ctrl.SnippetDrawer.Get() {
-						return theme.CAccent
+				}))
+
+			// Tamio primary action appears only in the closed/disconnected state.
+			ui.Show(func() bool {
+				tab := activeTabReactive(ctrl)
+				if tab == nil {
+					return false
+				}
+				st := tab.Status.Get()
+				return st == StatusDisconnected || st == StatusError
+			}, func() {
+				ui.DynamicOn(appLocaleGet(app).Get, func(loc i18n.Locale) {
+					title := trLoc(app, loc, i18n.KeyCommonReconnect)
+					if tab := ctrl.ActiveTab(); tab != nil && tab.IsLocal {
+						title = trLoc(app, loc, i18n.KeyTerminalNewShell)
 					}
-					return s.Palette.TextMuted
-				}),
-				s.Hover(s.Background(theme.CFill7)),
-				s.Pressed(s.Background(theme.CFill12)),
-			).OnClick(func() {
-				ctrl.SnippetDrawer.Set(!ctrl.SnippetDrawer.Peek())
-			}).Children(func() {
-				theme.Icon(theme.IconPanelRight, 14, s.Color{})
+					theme.ToolbarPrimary(title, theme.IconRotateCW, func() {
+						if id := ctrl.ActiveTabID.Peek(); id != "" {
+							ctrl.ReconnectTab(id)
+						}
+					})
+				})
 			})
 		},
 	})
@@ -692,6 +599,9 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 			tab := t
 			ui.Show(func() bool { return ctrl.ActiveTabID.Get() == tab.ID }, func() {
 				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
+					ui.Show(func() bool { return ctrl.FindBarOpen.Get() }, func() {
+						renderFindBar(app, ctrl)
+					})
 					// Clipped terminal surface (10pt continuous radius on desktop, 0 on mobile).
 					ui.Column().Style(
 						s.Width(s.Fill),
@@ -705,7 +615,9 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 							}
 							return theme.RadiusLG
 						}),
-					).Children(func() {
+					).ContextMenu(func(m *ui.Menu) {
+						ctrl.buildTerminalContextMenu(m, tab)
+					}).Children(func() {
 						// Disconnected banner (Tamio 36pt bar over terminalBg).
 						ui.Show(func() bool {
 							return tab.Status.Get() == StatusDisconnected && tab.HostKeyPrompt.Get() == nil
@@ -715,7 +627,7 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 									theme.Icon(theme.IconPlug, 13, theme.CTerminalMuted)
 									ui.Text(func() string {
 										closedLabel := tr(app, i18n.KeyTerminalConnClosed)
-										if msg := tab.StatusMessage.Get(); msg != "" {
+										if msg := tab.StatusMessage.Get(); msg != "" && msg != closedLabel {
 											return closedLabel + " · " + msg
 										}
 										return closedLabel
@@ -1121,7 +1033,7 @@ func renderSnippetDrawer(app *state.AppState, ctrl *Controller, uiCtx *ui.Contex
 				renderSnippetCard(app, ctrl, uiCtx)
 			})
 		}, func() {
-			ui.Column().Style(snippetPanelWrapStyle).Children(func() {
+			ui.Column().Style(snippetPanelWrapStyle).Label("Snippet Panel").Children(func() {
 				renderSnippetCard(app, ctrl, uiCtx)
 			})
 		})
@@ -1157,10 +1069,14 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 		// Body: empty state or grouped snippet rows.
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Show(func() bool { return len(app.Snippets.Get()) == 0 }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					theme.Icon(theme.IconCodeXML, 26, theme.CInkTertiary)
-					ui.Text(func() string { return tr(app, i18n.KeySnippetsEmptyTitle) }).Style(theme.FBodyStrong, s.MarginTop(theme.S2))
-					ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsEmptyDesc) }).Style(theme.FHelp, s.TextAlign(s.Center), s.MarginTop(theme.S1))
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(theme.S4), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S2)).Children(func() {
+					theme.Icon(theme.IconSquareTerminal, 26, theme.CInkTertiary)
+					ui.Text(func() string { return tr(app, i18n.KeySnippetsEmptyTitle) }).Style(theme.FBodyStrong)
+					ui.Text(func() string { return tr(app, i18n.KeyTerminalSnippetsEmptyDesc) }).Style(theme.FHelp, s.TextAlign(s.Center))
+					ui.Box().Style(s.Height(theme.S2))
+					theme.ButtonWith(func() string { return tr(app, i18n.KeySnippetsNew) }, theme.IconPlus, theme.ButtonPrimary, theme.ButtonSmall, func() {
+						ctrl.OpenSnippetEditor(nil)
+					})
 				})
 			}, func() {
 				rowsFn := func() []snippetRowItem {
@@ -1182,38 +1098,42 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 									return
 								}
 								snippet := it.Snippet
-								name := snippet.Name
-								if name == "" {
-									name = "Untitled"
-								}
 								preview := snippetFirstLine(snippet.Code)
 								// On phones the drawer covers the terminal, so it closes to show
 								// the result, and only the play button runs a command: a finger
 								// resting on the list must not start one on a server.
 								compact := theme.IsCompactSize(ui.Current().Size().Peek())
+								connectedPeek := func() bool {
+									t := ctrl.ActiveTab()
+									return t != nil && t.Status.Peek() == StatusConnected
+								}
 								run := func() {
+									if !connectedPeek() {
+										return
+									}
 									if err := ctrl.SendSnippet(snippet.Code); err == nil && compact {
 										ctrl.SnippetDrawer.Set(false)
 									}
 								}
 								insert := func() {
+									if !connectedPeek() {
+										return
+									}
 									if err := ctrl.InsertSnippet(snippet.Code); err == nil && compact {
 										ctrl.SnippetDrawer.Set(false)
 									}
 								}
 								row := ui.Row().Style(snippetRowStyle).ContextMenu(func(m *ui.Menu) {
-									m.Item(trPeek(app, i18n.KeyTerminalRun)).Icon(theme.MenuIcon(theme.IconPlay)).OnClick(run)
-									m.Item(trPeek(app, i18n.KeyTerminalInsertOnly)).Icon(theme.MenuIcon(theme.IconTerminal)).OnClick(insert)
-									m.Item("Copy Command").Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-										if uiCtx != nil {
-											uiCtx.Clipboard().SetText(snippet.Code)
-										}
-										app.ShowToast("Copied snippet command", theme.ToneOK)
-									})
+									buildSnippetContextMenu(m, app, ctrl, uiCtx, snippet, run, insert)
 								}).Children(func() {
-									theme.SymbolTile(theme.IconCodeXML, 24, false)
+									theme.SymbolTile(snippetSymbolIcon(snippet.Icon()), 24, false)
 									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-										ui.Text(name).Style(theme.FBody, s.SingleLine(true))
+										ui.Text(func() string {
+											if snippet.Name != "" {
+												return snippet.Name
+											}
+											return tr(app, i18n.KeyTerminalUntitled)
+										}).Style(theme.FBody, s.SingleLine(true))
 										ui.Text(preview).Style(
 											s.FontSize(theme.FontCaption),
 											s.Font("monospace"),
@@ -1221,9 +1141,23 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 											s.SingleLine(true),
 										)
 									})
-									playBtn := theme.IconButton(theme.IconPlay, "Run "+name, theme.ButtonGhost, theme.ButtonSmall, run)
-									playBtn.Style(s.TextColor(theme.CAccent))
+									playName := snippet.Name
+									if playName == "" {
+										playName = trPeek(app, i18n.KeyTerminalUntitled)
+									}
+									playBtn := theme.IconButton(theme.IconPlay, "Run "+playName, theme.ButtonGhost, theme.ButtonSmall, run)
+									playBtn.Style(s.TextColor(theme.CAccent)).Disabled(func() bool {
+										t := activeTabReactive(ctrl)
+										return t == nil || t.Status.Get() != StatusConnected
+									})
 								})
+								row.Style(s.Opacity(func() float32 {
+									t := activeTabReactive(ctrl)
+									if t == nil || t.Status.Get() != StatusConnected {
+										return 0.6
+									}
+									return 1
+								}))
 								if compact {
 									row.OnClick(insert)
 								} else {
@@ -1247,13 +1181,13 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 			s.Gap(theme.S2),
 		).Children(func() {
 			ui.Text(func() string {
-				if tab := activeTabReactive(ctrl); tab != nil && tab.Status.Get() != StatusConnected {
+				if tab := activeTabReactive(ctrl); tab == nil || tab.Status.Get() != StatusConnected {
 					return tr(app, i18n.KeyTerminalReconnectToRun)
 				}
 				return app.Tf(i18n.KeyCommonSavedCount, len(app.Snippets.Get()))
 			}).Style(theme.FHelp)
 			theme.SmallButton(func() string { return tr(app, i18n.KeyTerminalNewSnippetEllipsis) }, theme.ButtonSecondary, func() {
-				app.Navigate(state.RouteSnippets)
+				ctrl.OpenSnippetEditor(nil)
 			})
 		})
 	}, s.Height(s.Fill))

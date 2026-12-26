@@ -23,10 +23,6 @@ func (c *Controller) selectEntry(p *PaneState, entry sftp.FileEntry, mods ui.Mod
 		return
 	}
 	toggle, extend := mods&ui.Cmd != 0, mods&ui.Shift != 0
-	if entry.IsDir && !toggle && !extend {
-		c.Navigate(p, entry.Path)
-		return
-	}
 	var order []string
 	for _, e := range c.VisibleEntriesFor(p) {
 		order = append(order, e.Path)

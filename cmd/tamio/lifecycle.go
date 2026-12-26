@@ -47,13 +47,20 @@ type trayCallbacks struct {
 }
 
 type appMenuCallbacks struct {
+	locale             i18n.Locale
 	onNewLocalTerminal func()
 	onNewServer        func()
+	onOpenTerminals    func()
 	onOpenSettings     func()
+	onOpenBackup       func()
+	onOpenMCP          func()
 	onCheckUpdates     func()
 	onToggleSidebar    func()
+	onFind             func()
+	onToggleSnippets   func()
+	onMainWindow       func()
 	onNavigate         func(route state.Route)
-	onCloseTabOrWindow func()
+	onCloseWindow      func()
 }
 
 type rootViewHooks struct {
@@ -61,6 +68,7 @@ type rootViewHooks struct {
 	onTraySync     func(snap traySnapshot)
 	onMounted      func()
 	onMenuBarMount func()
+	onLocaleChange func(i18n.Locale)
 }
 
 func isDesktopOS(goos string) bool {
@@ -337,23 +345,66 @@ func buildTrayMenuItems(snap traySnapshot, cb trayCallbacks) []*mygo.MenuItem {
 	return items
 }
 
+func menuLabel(key i18n.Key, loc i18n.Locale) string {
+	if loc == "" {
+		loc = i18n.LocaleEN
+	}
+	s, err := i18n.Default().Lookup(loc, key)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
+	loc := cb.locale
 	// On macOS, Cmd+<key> never collides with terminal Ctrl+<key> (Ctrl+W/T/N).
 	// On Linux/Windows, app menu shortcuts fire in capture phase before the focused
-	// Ghostty terminal, so use Ctrl+Shift+<key> (including Ctrl+Shift+1..7) to
-	// preserve both Ctrl and Alt/Meta terminal shortcuts.
-	mod := "Ctrl+Shift"
+	// Ghostty terminal, so use Ctrl+Shift+<key> to preserve Ctrl and Alt/Meta keys.
 	navMod := "Ctrl+Shift"
+	settingsAccel := "Ctrl+,"
+	newServerAccel := "Ctrl+Shift+N"
+	openTerminalsAccel := "Ctrl+Shift+O"
+	newLocalTermAccel := "Ctrl+Shift+T"
+	closeWindowAccel := "Ctrl+Shift+W"
+	findAccel := "Ctrl+Shift+F"
 	sidebarAccel := "Ctrl+Shift+S"
+	snippetPanelAccel := "Ctrl+Alt+S"
 	if goos == "darwin" {
-		mod = "Cmd"
 		navMod = "Cmd"
+		settingsAccel = "Cmd+,"
+		newServerAccel = "Cmd+Shift+N"
+		openTerminalsAccel = "Cmd+Shift+T"
+		newLocalTermAccel = "Cmd+T"
+		closeWindowAccel = "Cmd+W"
+		findAccel = "Cmd+F"
 		sidebarAccel = "Ctrl+Cmd+S"
+		snippetPanelAccel = "Alt+Cmd+S"
 	}
 
-	navItem := func(label, digit string, route state.Route) *mygo.MenuItem {
+	call := func(fn func()) func(*mygo.MenuItem, *mygo.Window) {
+		return func(*mygo.MenuItem, *mygo.Window) {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+	item := func(key i18n.Key, accel string, fn func()) *mygo.MenuItem {
 		return &mygo.MenuItem{
-			Label:       label,
+			Label:       menuLabel(key, loc),
+			Accelerator: accel,
+			Click:       call(fn),
+		}
+	}
+	roleItem := func(role mygo.MenuRole, key i18n.Key) *mygo.MenuItem {
+		return &mygo.MenuItem{
+			Role:  role,
+			Label: menuLabel(key, loc),
+		}
+	}
+	navItem := func(key i18n.Key, digit string, route state.Route) *mygo.MenuItem {
+		return &mygo.MenuItem{
+			Label:       menuLabel(key, loc),
 			Accelerator: navMod + "+" + digit,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if cb.onNavigate != nil {
@@ -363,91 +414,141 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 		}
 	}
 
+	// File menu mirrors TamioApp.swift: New Server…, Open Terminals…,
+	// New Local Terminal, separator, Close Window (Cmd+W performClose:, never
+	// closes a terminal tab). On non-darwin platforms without an app menu,
+	// Settings / Backup / MCP / Updates live in File above Close Window.
+	closeItem := &mygo.MenuItem{
+		Label:       menuLabel(i18n.KeyMenuCloseWindow, loc),
+		Accelerator: closeWindowAccel,
+		Click:       call(cb.onCloseWindow),
+	}
+	if goos == "darwin" {
+		closeItem = &mygo.MenuItem{
+			Role:        mygo.RoleClose,
+			Label:       menuLabel(i18n.KeyMenuCloseWindow, loc),
+			Accelerator: closeWindowAccel,
+		}
+	}
+	fileSub := []*mygo.MenuItem{
+		item(i18n.KeyMenuNewServer, newServerAccel, cb.onNewServer),
+		item(i18n.KeyMenuOpenTerminals, openTerminalsAccel, cb.onOpenTerminals),
+		item(i18n.KeyMenuNewLocalTerminal, newLocalTermAccel, cb.onNewLocalTerminal),
+		mygo.Separator(),
+	}
+	if goos != "darwin" {
+		fileSub = append(fileSub,
+			item(i18n.KeyMenuSettings, settingsAccel, cb.onOpenSettings),
+			item(i18n.KeyMenuBackup, "", cb.onOpenBackup),
+			item(i18n.KeyMenuMCP, "", cb.onOpenMCP),
+			item(i18n.KeyMenuCheckUpdates, "", cb.onCheckUpdates),
+			mygo.Separator(),
+		)
+	}
+	fileSub = append(fileSub, closeItem)
 	fileMenu := &mygo.MenuItem{
-		Label: "File",
+		Role:    mygo.RoleFileMenu,
+		Label:   menuLabel(i18n.KeyMenuFile, loc),
+		Submenu: fileSub,
+	}
+
+	// Edit menu: native role selectors on macOS target the first responder
+	// (including Ghostty / search inputs), with Find… appended after a separator.
+	editMenu := &mygo.MenuItem{
+		Role:  mygo.RoleEditMenu,
+		Label: menuLabel(i18n.KeyMenuEdit, loc),
 		Submenu: []*mygo.MenuItem{
-			{
-				Label:       "New Local Terminal",
-				Accelerator: mod + "+T",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					if cb.onNewLocalTerminal != nil {
-						cb.onNewLocalTerminal()
-					}
-				},
-			},
-			{
-				Label:       "New Server…",
-				Accelerator: mod + "+N",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					if cb.onNewServer != nil {
-						cb.onNewServer()
-					}
-				},
-			},
+			roleItem(mygo.RoleUndo, i18n.KeyMenuUndo),
+			roleItem(mygo.RoleRedo, i18n.KeyMenuRedo),
 			mygo.Separator(),
-			{
-				Label:       "Settings…",
-				Accelerator: mod + "+,",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					if cb.onOpenSettings != nil {
-						cb.onOpenSettings()
-					}
-				},
-			},
-			{
-				Label: "Check for Updates…",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					if cb.onCheckUpdates != nil {
-						cb.onCheckUpdates()
-					}
-				},
-			},
+			roleItem(mygo.RoleCut, i18n.KeyMenuCut),
+			roleItem(mygo.RoleCopy, i18n.KeyMenuCopy),
+			roleItem(mygo.RolePaste, i18n.KeyMenuPaste),
+			roleItem(mygo.RoleSelectAll, i18n.KeyMenuSelectAll),
 			mygo.Separator(),
-			{
-				Label:       "Close",
-				Accelerator: mod + "+W",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					if cb.onCloseTabOrWindow != nil {
-						cb.onCloseTabOrWindow()
-					}
-				},
-			},
+			item(i18n.KeyMenuFind, findAccel, cb.onFind),
 		},
 	}
 
+	// View menu stops at Port Forward (⌘5) like Tamio, then Full Screen and
+	// Tamigo's Toggle Snippet Panel enhancement.
+	fullScreenItem := &mygo.MenuItem{
+		Role:        mygo.RoleToggleFullScreen,
+		Label:       menuLabel(i18n.KeyMenuToggleFullScreen, loc),
+		Accelerator: "",
+	}
+	if goos == "darwin" {
+		// Role default on darwin is Ctrl+Cmd+F; set explicitly so the menu tree
+		// matches Tamio regardless of the host building it.
+		fullScreenItem.Accelerator = "Ctrl+Cmd+F"
+	}
 	viewMenu := &mygo.MenuItem{
-		Label: "View",
+		Role:  mygo.RoleViewMenu,
+		Label: menuLabel(i18n.KeyMenuView, loc),
 		Submenu: []*mygo.MenuItem{
-			{
-				Label:       "Toggle Sidebar",
-				Accelerator: sidebarAccel,
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					if cb.onToggleSidebar != nil {
-						cb.onToggleSidebar()
-					}
-				},
-			},
+			item(i18n.KeyMenuToggleSidebar, sidebarAccel, cb.onToggleSidebar),
 			mygo.Separator(),
-			navItem("Home", "1", state.RouteHome),
-			navItem("Servers", "2", state.RouteServers),
-			navItem("Identities", "3", state.RouteIdentities),
-			navItem("Snippets", "4", state.RouteSnippets),
-			navItem("Port Forwards", "5", state.RoutePortForward),
-			navItem("Terminal", "6", state.RouteTerminal),
-			navItem("Files", "7", state.RouteFiles),
+			navItem(i18n.KeyMenuHome, "1", state.RouteHome),
+			navItem(i18n.KeyMenuServers, "2", state.RouteServers),
+			navItem(i18n.KeyMenuIdentities, "3", state.RouteIdentities),
+			navItem(i18n.KeyMenuSnippets, "4", state.RouteSnippets),
+			navItem(i18n.KeyMenuPortForward, "5", state.RoutePortForward),
+			mygo.Separator(),
+			fullScreenItem,
+			mygo.Separator(),
+			item(i18n.KeyMenuSnippetPanel, snippetPanelAccel, cb.onToggleSnippets),
+		},
+	}
+
+	// Window menu: Minimize, Zoom, Main Window (⌘0), Bring All to Front.
+	bringFrontItem := &mygo.MenuItem{
+		Label: menuLabel(i18n.KeyMenuBringAllToFront, loc),
+		Click: call(cb.onMainWindow),
+	}
+	if goos == "darwin" {
+		bringFrontItem = roleItem(mygo.RoleFront, i18n.KeyMenuBringAllToFront)
+	}
+	windowMenu := &mygo.MenuItem{
+		Role:  mygo.RoleWindowMenu,
+		Label: menuLabel(i18n.KeyMenuWindow, loc),
+		Submenu: []*mygo.MenuItem{
+			roleItem(mygo.RoleMinimize, i18n.KeyMenuMinimize),
+			roleItem(mygo.RoleZoom, i18n.KeyMenuZoom),
+			mygo.Separator(),
+			item(i18n.KeyMenuMainWindow, navMod+"+0", cb.onMainWindow),
+			mygo.Separator(),
+			bringFrontItem,
 		},
 	}
 
 	items := []*mygo.MenuItem{}
 	if goos == "darwin" {
-		items = append(items, &mygo.MenuItem{Role: mygo.RoleAppMenu})
+		items = append(items, &mygo.MenuItem{
+			Role:  mygo.RoleAppMenu,
+			Label: "Tamigo",
+			Submenu: []*mygo.MenuItem{
+				roleItem(mygo.RoleAbout, i18n.KeyMenuAbout),
+				item(i18n.KeyMenuCheckUpdates, "", cb.onCheckUpdates),
+				mygo.Separator(),
+				item(i18n.KeyMenuSettings, settingsAccel, cb.onOpenSettings),
+				item(i18n.KeyMenuBackup, "", cb.onOpenBackup),
+				item(i18n.KeyMenuMCP, "", cb.onOpenMCP),
+				mygo.Separator(),
+				{
+					Role:    mygo.RoleServices,
+					Label:   menuLabel(i18n.KeyMenuServices, loc),
+					Submenu: []*mygo.MenuItem{},
+				},
+				mygo.Separator(),
+				roleItem(mygo.RoleHide, i18n.KeyMenuHide),
+				roleItem(mygo.RoleHideOthers, i18n.KeyMenuHideOthers),
+				roleItem(mygo.RoleUnhide, i18n.KeyMenuShowAll),
+				mygo.Separator(),
+				roleItem(mygo.RoleQuit, i18n.KeyMenuQuit),
+			},
+		})
 	}
-	items = append(items,
-		fileMenu,
-		&mygo.MenuItem{Role: mygo.RoleEditMenu},
-		viewMenu,
-		&mygo.MenuItem{Role: mygo.RoleWindowMenu},
-	)
+	items = append(items, fileMenu, editMenu, viewMenu, windowMenu)
 	return mygo.NewMenu(items)
 }
 

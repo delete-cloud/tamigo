@@ -118,10 +118,16 @@ func TestServersMultiSelectDuplicateAndForgetHostKey(t *testing.T) {
 	defer tt.Close()
 	tt.Frame()
 
-	if err := tt.Click("Select All Servers"); err != nil {
-		t.Fatalf("Click(Select All Servers): %v", err)
+	selectAllVisible := func() {
+		t.Helper()
+		if err := tt.Click("alpha"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Frame()
 	}
-	tt.Frame()
+	selectAllVisible()
 	if !tt.HasText("3 selected") {
 		t.Fatalf("expected '3 selected' batch bar, got texts: %v", tt.Texts())
 	}
@@ -140,10 +146,7 @@ func TestServersMultiSelectDuplicateAndForgetHostKey(t *testing.T) {
 		t.Fatalf("Click(All): %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("Select All Servers"); err != nil {
-		t.Fatalf("Click(Select All Servers #2): %v", err)
-	}
-	tt.Frame()
+	selectAllVisible()
 
 	if err := tt.Click("Open Terminals"); err != nil {
 		t.Fatalf("Click(Open Terminals): %v", err)
@@ -155,10 +158,7 @@ func TestServersMultiSelectDuplicateAndForgetHostKey(t *testing.T) {
 	}
 
 	// Re-select all -> Delete Selected must require explicit confirmation.
-	if err := tt.Click("Select All Servers"); err != nil {
-		t.Fatalf("Click(Select All Servers #3): %v", err)
-	}
-	tt.Frame()
+	selectAllVisible()
 	if err := tt.Click("Delete Selected"); err != nil {
 		t.Fatalf("Click(Delete Selected): %v", err)
 	}
@@ -238,7 +238,7 @@ func TestServerSelectionModifiersAndConfirmation(t *testing.T) {
 		t.Fatalf("copied %q", addr)
 	}
 	click("Delete Selected", 0)
-	click("Select beta", 0)
+	click("beta", ui.Cmd)
 	expect("Confirm Delete", false)
 	expect("3 selected", true)
 	click("Delete Selected", 0)
@@ -282,20 +282,22 @@ func TestCompactServerDeleteConfirmation(t *testing.T) {
 	defer tt.Close()
 	tt.SetSystemMenus(true)
 	tt.Frame()
-	for _, name := range []string{"Delete", "Cancel", "Delete", "Confirm Delete"} {
+	for step, confirmBtn := range []string{"Cancel", "Delete"} {
 		if len(app.Machines.Peek()) != 1 {
-			t.Fatalf("deleted before %s", name)
+			t.Fatalf("deleted before step %d", step)
 		}
-		var err error
-		if name == "Delete" {
-			// Delete is only in the row's "…" menu, away from everyday actions.
-			if err = tt.Click("More actions for compact"); err == nil {
-				err = tt.ChooseMenuItem(name)
-			}
-		} else {
-			err = tt.Click(name)
+		if err := tt.Click("More actions for compact"); err != nil {
+			t.Fatal(err)
 		}
-		if err != nil {
+		if err := tt.ChooseMenuItem("Delete…"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		if len(app.Machines.Peek()) != 1 {
+			t.Fatal("deleted before confirmation")
+		}
+		if err := tt.Click(confirmBtn); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()

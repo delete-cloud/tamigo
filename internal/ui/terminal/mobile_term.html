@@ -158,6 +158,7 @@
   var escState = 0; // 0=normal, 1=ESC, 2=CSI, 3=OSC, 4=ESC-charset
   var escBuf = "";
   var composing = false;
+  var appCursorKeys = false;
   var renderScheduled = false;
   var readySent = false;
   var readyInFlight = false;
@@ -377,6 +378,8 @@
             else exitAltScreen(mode === 1049);
           } else if (mode === 25) {
             showCursor = enable;
+          } else if (mode === 1) {
+            appCursorKeys = enable;
           }
         }
       }
@@ -695,6 +698,18 @@
       ime.value = "";
     }
   });
+  // Native paste goes straight to Go's Paste bridge so Go owns bracketed-paste
+  // wrapping and paste protection (single layer; JS never encodes ESC wrappers).
+  function handleNativePaste(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    var text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+    if (!text) return;
+    composing = false;
+    ime.value = "";
+    bridgeCall("Paste", [sessionId, toBase64(text)]);
+  }
+  window.addEventListener("paste", handleNativePaste, true);
   ime.addEventListener("keydown", function (e) {
     if (composing) return;
     if (e.ctrlKey && !e.metaKey && e.key.length === 1) {
@@ -714,10 +729,10 @@
     else if (e.key === "Backspace") { e.preventDefault(); sendInput("\x7f"); }
     else if (e.key === "Tab") { e.preventDefault(); sendInput("\t"); }
     else if (e.key === "Escape") { e.preventDefault(); sendInput("\x1b"); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); sendInput("\x1b[A"); }
-    else if (e.key === "ArrowDown") { e.preventDefault(); sendInput("\x1b[B"); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); sendInput("\x1b[C"); }
-    else if (e.key === "ArrowLeft") { e.preventDefault(); sendInput("\x1b[D"); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); sendInput(appCursorKeys ? "\x1bOA" : "\x1b[A"); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); sendInput(appCursorKeys ? "\x1bOB" : "\x1b[B"); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); sendInput(appCursorKeys ? "\x1bOC" : "\x1b[C"); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); sendInput(appCursorKeys ? "\x1bOD" : "\x1b[D"); }
     else if (e.key === "Home") { e.preventDefault(); sendInput("\x1b[H"); }
     else if (e.key === "End") { e.preventDefault(); sendInput("\x1b[F"); }
     else if (e.key === "PageUp") { e.preventDefault(); sendInput("\x1b[5~"); }
@@ -742,6 +757,63 @@
   window.__tamioTermFocus = function () {
     ime.focus();
   };
+
+  window.__tamioTermGetSelection = function () {
+    try {
+      if (typeof window.getSelection !== "function") return "";
+      var sel = window.getSelection();
+      return sel ? String(sel.toString()) : "";
+    } catch (_) {
+      return "";
+    }
+  };
+
+  window.__tamioTermSelectAll = function () {
+    try {
+      if (typeof document.createRange !== "function" || typeof window.getSelection !== "function") return false;
+      var pre = document.getElementById("screen");
+      if (!pre) return false;
+      var range = document.createRange();
+      range.selectNodeContents(pre);
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // Pinch zoom mirrors Ghostty's 0.1 scale step: 10% distance change is one font step.
+  var pinchStartDist = 0;
+  function mtermParityTouchDist(touches) {
+    var dx = touches[0].clientX - touches[1].clientX;
+    var dy = touches[0].clientY - touches[1].clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  wrap.addEventListener("touchstart", function (e) {
+    if (e.touches && e.touches.length === 2) {
+      pinchStartDist = mtermParityTouchDist(e.touches);
+    } else {
+      pinchStartDist = 0;
+    }
+  });
+  wrap.addEventListener("touchmove", function (e) {
+    if (!pinchStartDist || !e.touches || e.touches.length !== 2) return;
+    e.preventDefault();
+    var dist = mtermParityTouchDist(e.touches);
+    var ratio = dist / pinchStartDist;
+    var steps = 0;
+    while (ratio >= 1.1) { steps++; ratio -= 0.1; }
+    while (ratio <= 0.9) { steps--; ratio += 0.1; }
+    if (steps !== 0) {
+      pinchStartDist = dist;
+      bridgeCall("Zoom", [sessionId, steps]);
+    }
+  }, { passive: false });
+  function mtermParityEndPinch() { pinchStartDist = 0; }
+  wrap.addEventListener("touchend", mtermParityEndPinch);
+  wrap.addEventListener("touchcancel", mtermParityEndPinch);
 
   renderNow();
   if (sessionId) {

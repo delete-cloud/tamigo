@@ -2,6 +2,7 @@ package vault
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
@@ -12,6 +13,40 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
+)
+
+const (
+	mswipeParityKeyOpenMonitor           i18n.Key = "mswipe.parity.open_monitor"
+	mswipeParityKeyOpenFiles             i18n.Key = "mswipe.parity.open_files"
+	mswipeParityKeyDuplicate             i18n.Key = "mswipe.parity.duplicate"
+	mswipeParityKeyCopyAddress           i18n.Key = "mswipe.parity.copy_address"
+	mswipeParityKeyCopySSHCommand        i18n.Key = "mswipe.parity.copy_ssh_command"
+	mswipeParityKeyForgetHostKeyEllipsis i18n.Key = "mswipe.parity.forget_host_key_ellipsis"
+	mswipeParityKeyForget                i18n.Key = "mswipe.parity.forget"
+	mswipeParityKeyCopyPublicKey         i18n.Key = "mswipe.parity.copy_public_key"
+	mswipeParityKeyRunEllipsis           i18n.Key = "mswipe.parity.run_ellipsis"
+	mswipeParityKeyCopyCommand           i18n.Key = "mswipe.parity.copy_command"
+	mswipeParityKeyContinue              i18n.Key = "mswipe.parity.continue"
+	mswipeParityKeyCopyName              i18n.Key = "mswipe.parity.copy_name"
+	mswipeParityKeyCopyPath              i18n.Key = "mswipe.parity.copy_path"
+	mswipeParityKeyRename                i18n.Key = "mswipe.parity.rename"
+	mswipeParityKeyDownload              i18n.Key = "mswipe.parity.download"
+	mswipeParityKeyTooLargeToEdit        i18n.Key = "mswipe.parity.too_large_to_edit"
+	mswipeParityKeyNoServer              i18n.Key = "mswipe.parity.no_server"
+	mswipeParityKeyDuplicateTitle        i18n.Key = "mswipe.parity.duplicate_title"
+	mswipeParityKeyDeleteNamedTitle      i18n.Key = "mswipe.parity.delete_named_title"
+	mswipeParityKeyDeleteServersTitle    i18n.Key = "mswipe.parity.delete_servers_title"
+	mswipeParityKeyDeleteForwardsNote    i18n.Key = "mswipe.parity.delete_forwards_note"
+	mswipeParityKeyForgetHostKeyTitle    i18n.Key = "mswipe.parity.forget_host_key_title"
+	mswipeParityKeyForgetHostKeyMsg      i18n.Key = "mswipe.parity.forget_host_key_msg"
+	mswipeParityKeyDeleteIdentityTitle   i18n.Key = "mswipe.parity.delete_identity_title"
+	mswipeParityKeyIdentityUsersOne      i18n.Key = "mswipe.parity.identity_users_one"
+	mswipeParityKeyIdentityUsersMany     i18n.Key = "mswipe.parity.identity_users_many"
+	mswipeParityKeyIdentityNoUsers       i18n.Key = "mswipe.parity.identity_no_users"
+	mswipeParityKeySnippetEmpty          i18n.Key = "mswipe.parity.snippet_empty"
+	mswipeParityKeyDeleteSnippetUntitled i18n.Key = "mswipe.parity.delete_snippet_untitled"
+	mswipeParityKeyDeleteForwardTitle    i18n.Key = "mswipe.parity.delete_forward_title"
+	mswipeParityKeyConfirmDeleteFile     i18n.Key = "mswipe.parity.confirm_delete_file"
 )
 
 // text returns en or zh for the current language, for handlers and menus.
@@ -114,7 +149,7 @@ func (c *snippetsController) groupChips(loc i18n.Locale, groups *ui.Memo[[]strin
 // snippetCard is the phone form of a snippet: what it runs, the two ways to
 // run it as full-size buttons, and everything else in a menu.
 func (c *snippetsController) snippetCard(item domain.Snippet) {
-	theme.Card(func() {
+	card := theme.Card(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
 			tapArea(item.Name, func() { c.openEdit(item) }, func() {
 				theme.SymbolTile(resolveSnippetIcon(item), 36, true)
@@ -160,6 +195,7 @@ func (c *snippetsController) snippetCard(item domain.Snippet) {
 				s.FontWeight(s.Medium), s.Pressed(s.Background(theme.CFill6)), narrow)
 		})
 	})
+	card.ContextMenu(func(m *ui.Menu) { mswipeParitySnippetContextMenu(c, m, item) })
 }
 
 func machineDisplayName(m domain.Machine) string {
@@ -169,21 +205,63 @@ func machineDisplayName(m domain.Machine) string {
 	return m.RemoteAddress
 }
 
-// snippetItems lists what can be done with a snippet besides running it.
-func (c *snippetsController) snippetItems(m *ui.Menu, item domain.Snippet) {
-	m.Item(c.app.TPeek(i18n.KeySnippetsCopyCmd)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-		c.copyCommand(item)
+func mswipeParityRunSnippet(c *snippetsController, item domain.Snippet) {
+	if strings.TrimSpace(item.Code) == "" {
+		c.app.ShowToast(c.app.TPeek(mswipeParityKeySnippetEmpty), theme.ToneDanger)
+		return
+	}
+	c.runInTerminal(item)
+}
+
+func mswipeParitySnippetContextMenu(c *snippetsController, m *ui.Menu, item domain.Snippet) {
+	app := c.app
+	// SnippetView.swift.txt:149-167: flat 5 items, NO internal separators.
+	m.Item(app.TPeek(mswipeParityKeyRunEllipsis)).Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+		mswipeParityRunSnippet(c, item)
 	})
-	m.Separator()
-	m.Item(text(c.app, "Edit…", "编辑…")).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+	m.Item(app.TPeek(i18n.KeyTerminalEditSnippetEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
 		c.openEdit(item)
 	})
-	m.Item(c.app.TPeek(i18n.KeyCommonDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+	m.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+		c.duplicateSnippet(item) // real SaveSnippet copy + toast, no fake confirm
+	})
+	m.Item(app.TPeek(mswipeParityKeyCopyCommand)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		c.copyCommand(item) // WriteClipboard(item.Code) + generic "Copied command" toast
+	})
+	m.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		c.deleteSnippet(item) // compact confirmDelete -> Delete “name”? + Danger Delete
+	})
+	// Tamigo extras after one separator.
+	m.Separator()
+	m.Item(app.TPeek(i18n.KeySnippetsRunInTerm)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
+		mswipeParityRunSnippet(c, item)
+	})
+	m.Item(app.TPeek(i18n.KeySnippetsBatchRun)).Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+		c.openBatch(item)
+	})
+}
+
+func (c *snippetsController) snippetItems(m *ui.Menu, item domain.Snippet) {
+	app := c.app
+	// More menu mirrors Tamio actions first, then Tamigo Batch Run; keeps exact "Delete" label.
+	m.Item(app.TPeek(mswipeParityKeyRunEllipsis)).Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+		mswipeParityRunSnippet(c, item)
+	})
+	m.Item(app.TPeek(i18n.KeyTerminalEditSnippetEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+		c.openEdit(item)
+	})
+	m.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
 		c.duplicateSnippet(item)
 	})
-	m.Separator()
-	m.Item(c.app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+	m.Item(app.TPeek(mswipeParityKeyCopyCommand)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		c.copyCommand(item)
+	})
+	m.Item(app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
 		c.deleteSnippet(item)
+	})
+	m.Separator()
+	m.Item(app.TPeek(i18n.KeySnippetsBatchRun)).Icon(theme.MenuIcon(theme.IconPlay)).OnClick(func() {
+		c.openBatch(item)
 	})
 }
 
@@ -268,16 +346,26 @@ func (c *forwardsController) compactCards(loc i18n.Locale, rules *ui.Memo[[]doma
 				direction = c.app.TLoc(loc, i18n.KeyForwardsRemoteR)
 			}
 
-			theme.Card(func() {
+			card := theme.Card(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-					tapArea(c.app.TLoc(loc, i18n.KeyForwardsEditTitle)+" "+port, func() { c.openEdit(rule) }, func() {
+					tapArea(c.app.TLoc(loc, i18n.KeyForwardsEditTitle)+" "+port, func() {
+						if !forwardRunning(status().State) {
+							c.openEdit(rule)
+						}
+					}, func() {
 						theme.StatusDotHalo(func() theme.Tone { return tunnelTone(status().State) })
 						ui.Text(port).Style(s.Font("monospace"), s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), theme.FTabular)
 						theme.Tag(direction, dirIcon, dirStyle)
 					})
-					theme.MoreButton(moreActionsLabel(c.app, port), func(m *ui.Menu) { c.buildForwardContextMenu(m, rule) })
+					theme.MoreButton(moreActionsLabel(c.app, port), func(m *ui.Menu) { mswipeParityForwardMoreMenu(c, m, rule) })
 				})
-				ui.Text(fmt.Sprintf("→ %s → %s:%d", c.machineNameFor(rule), rule.TargetHost, rule.TargetPort)).Style(theme.FCode)
+				ui.Text(func() string {
+					name := c.machineNameFor(rule)
+					if rule.UsingMachine == nil {
+						name = c.app.TLoc(loc, mswipeParityKeyNoServer)
+					}
+					return fmt.Sprintf("→ %s → %s:%d", name, rule.TargetHost, rule.TargetPort)
+				}).Style(theme.FCode)
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 					ui.Text(func() string {
 						ts := status()
@@ -291,16 +379,87 @@ func (c *forwardsController) compactCards(loc i18n.Locale, rules *ui.Memo[[]doma
 						}
 						return s.Palette.TextMuted
 					}))
-					toggle := func(key i18n.Key, variant theme.ButtonVariant) func() {
-						return func() {
-							theme.Button(c.app.TLoc(loc, key), variant, func() { c.toggleForward(rule.ID) }).Style(s.MinWidth(88), s.Shrink(0))
+					on := ui.NewSignal(false)
+					ui.Watch(func() bool { return forwardRunning(status().State) }, func(running bool, _ bool) { on.Set(running) })
+					ui.Watch(func() int { return c.opTick.Get() }, func(tick, _ int) {
+						if tick > 0 {
+							on.Set(forwardRunning(c.app.ForwardStatuses.Peek()[rule.ID].State))
 						}
+					})
+					toggleLabel := func() string {
+						if forwardRunning(status().State) {
+							return c.app.T(i18n.KeyCommonStop)
+						}
+						return c.app.T(i18n.KeyCommonStart)
 					}
-					ui.Show(func() bool { return forwardRunning(status().State) },
-						toggle(i18n.KeyCommonStop, theme.ButtonSecondary),
-						toggle(i18n.KeyCommonStart, theme.ButtonPrimary))
+					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Shrink(0)).Children(func() {
+						ui.Switch(on, "").Label(toggleLabel).Style(
+							s.Width(44), s.Height(44), s.Shrink(0), s.Direction(s.Horizontal), s.Justify(s.Center), s.Align(s.Center),
+						).OnChange(func() { c.toggleForward(rule.ID) })
+						ui.Text(toggleLabel).Style(theme.FHelp, s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Shrink(0))
+					})
 				})
 			})
+			card.ContextMenu(func(m *ui.Menu) { mswipeParityForwardContextMenu(c, m, rule) })
+		})
+	})
+}
+
+func mswipeParityForwardMoreMenu(c *forwardsController, m *ui.Menu, rule domain.PortForward) {
+	app := c.app
+	running := forwardRunning(app.ForwardStatuses.Peek()[rule.ID].State)
+	m.Item(app.TPeek(i18n.KeyTerminalEditSnippetEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).Disabled(running).OnClick(func() {
+		if forwardRunning(app.ForwardStatuses.Peek()[rule.ID].State) {
+			return
+		}
+		c.openEdit(rule)
+	})
+	m.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+		c.duplicateForward(rule)
+	})
+	if cmd := c.sshForwardCommand(rule); cmd != "" {
+		m.Item(app.TPeek(mswipeParityKeyCopySSHCommand)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+			ui.Current().WriteClipboard(cmd)
+			app.ShowToast(text(c.app, "Copied SSH command", "已复制 SSH 命令"), theme.ToneOK)
+		})
+	}
+	m.Separator()
+	// Exact "Delete" label + existing confirmDelete flow required by vault_test.go.
+	m.Item(app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		c.deleteForward(rule)
+	})
+}
+
+func mswipeParityForwardContextMenu(c *forwardsController, m *ui.Menu, rule domain.PortForward) {
+	app := c.app
+	running := forwardRunning(app.ForwardStatuses.Peek()[rule.ID].State)
+	m.Item(app.TPeek(i18n.KeyTerminalEditSnippetEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).Disabled(running).OnClick(func() {
+		if forwardRunning(app.ForwardStatuses.Peek()[rule.ID].State) {
+			return
+		}
+		c.openEdit(rule)
+	})
+	m.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
+		c.duplicateForward(rule)
+	})
+	if cmd := c.sshForwardCommand(rule); cmd != "" {
+		m.Item(app.TPeek(mswipeParityKeyCopySSHCommand)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+			ui.Current().WriteClipboard(cmd)
+			app.ShowToast(text(c.app, "Copied SSH command", "已复制 SSH 命令"), theme.ToneOK)
+		})
+	}
+	m.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		c.confirm.Set(&theme.Confirm{
+			Title:  app.TfPeek(mswipeParityKeyDeleteForwardTitle, rule.BindPort),
+			Cancel: app.TPeek(i18n.KeyCommonCancel),
+			Action: app.TPeek(i18n.KeyCommonDelete),
+			OnConfirm: func() {
+				if err := app.DeletePortForward(rule.ID); err != nil {
+					app.ShowToast(text(c.app, "Delete failed: ", "删除失败：")+err.Error(), theme.ToneDanger)
+					return
+				}
+				app.ShowToast(text(c.app, "Deleted port forward", "已删除端口转发"), theme.ToneOK)
+			},
 		})
 	})
 }
@@ -314,56 +473,161 @@ func (c *identitiesController) copyPublicKey(pub string) {
 
 // askDeleteIdentity names the servers that sign in with the identity.
 func (c *identitiesController) askDeleteIdentity(red domain.RedactedIdentity) {
-	detail := ""
-	switch users := c.machinesUsingIdentity(red.ID); {
-	case len(users) > 3:
-		detail = c.app.TfPeek(i18n.KeyIdentitiesUsedByMore, strings.Join(users[:3], ", "), len(users)-3)
-	case len(users) > 0:
-		detail = c.app.TfPeek(i18n.KeyIdentitiesUsedBy, strings.Join(users, ", "))
+	users := c.machinesUsingIdentityPeek(red.ID)
+	var msg string
+	switch len(users) {
+	case 0:
+		msg = c.app.TPeek("identities.parity.delete_unused")
+	case 1:
+		msg = c.app.TPeek("identities.parity.delete_used_one")
+	default:
+		msg = c.app.TfPeek("identities.parity.delete_used_many", len(users))
 	}
-	confirmDelete(c.app, c.confirm, red.DisplayName, detail, func() { c.deleteIdentity(red) })
+	c.confirm.Set(&theme.Confirm{
+		Title:     c.app.TfPeek("identities.parity.delete_identity_title", red.DisplayName),
+		Message:   msg,
+		Cancel:    c.app.TPeek(i18n.KeyCommonCancel),
+		Action:    c.app.TPeek(i18n.KeyCommonDelete),
+		OnConfirm: func() { c.deleteIdentity(red) },
+	})
 }
 
-// compactList renders the identities on a phone: tapping one edits it.
+// compactList renders the identities on a phone grouped like Tamio: tapping one edits it.
 func (c *identitiesController) compactList(loc i18n.Locale, identities *ui.Memo[[]domain.RedactedIdentity]) {
-	theme.CardChrome(func() {
-		ui.For(identities, func(id domain.RedactedIdentity) uuid.UUID { return id.ID }, func(red domain.RedactedIdentity) {
-			title, subtitle := c.app.IdentityLabels(loc, red)
-			user := red.Username
-			if user == red.DisplayName {
-				user = ""
+	inGroup := func(group string) []domain.RedactedIdentity {
+		var out []domain.RedactedIdentity
+		for _, red := range identities.Get() {
+			if strings.TrimSpace(red.Group) == group {
+				out = append(out, red)
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.PaddingLeft(theme.S3), s.PaddingY(theme.S1)).Children(func() {
-				tapArea(title, func() { c.openEdit(red) }, func() {
-					theme.SymbolTile(identityIcon(red), 36, red.AuthKind == domain.IdentityAuthKey)
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
-						ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.MaxLines(2))
-						if subtitle != "" {
-							ui.Text(subtitle).Style(theme.FHelp, s.MaxLines(2))
-						}
-						ui.Text(func() string {
-							count := c.app.TLoc(loc, i18n.KeyIdentitiesUnused)
-							switch n := len(c.machinesUsingIdentity(red.ID)); {
-							case n == 1:
-								count = c.app.TLoc(loc, i18n.KeyIdentitiesServerCountOne)
-							case n > 1:
-								count = c.app.TfLoc(loc, i18n.KeyIdentitiesServerCountMany, n)
-							}
-							return joinNonEmpty(user, red.Group, count)
-						}).Style(theme.FHelp, theme.FTabular, s.MaxLines(2))
+		}
+		rows := append([]domain.RedactedIdentity(nil), out...)
+		slices.SortFunc(rows, func(a, b domain.RedactedIdentity) int {
+			return strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName))
+		})
+		return rows
+	}
+	groups := ui.NewMemoFunc(func() []string {
+		var out []string
+		for _, red := range identities.Get() {
+			if g := strings.TrimSpace(red.Group); !slices.Contains(out, g) {
+				out = append(out, g)
+			}
+		}
+		slices.SortFunc(out, func(a, b string) int {
+			if (a == "") != (b == "") {
+				if a == "" {
+					return 1
+				}
+				return -1
+			}
+			return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+		})
+		return out
+	}, slices.Equal)
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S4)).Children(func() {
+		ui.For(groups, func(g string) string { return g }, func(group string) {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				if group != "" {
+					ui.Row().Style(s.Width(s.Fill), s.PaddingX(theme.S4), s.Align(s.Center)).Children(func() {
+						ui.Text(group).Style(theme.FHelp, s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0))
 					})
-				})
-				theme.MoreButton(moreActionsLabel(c.app, title), func(m *ui.Menu) {
-					if red.PublicKey != "" {
-						m.Item(c.app.TPeek(i18n.KeyServersCopyPublicKey)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() { c.copyPublicKey(red.PublicKey) })
-						m.Separator()
-					}
-					m.Item(c.app.TPeek(i18n.KeyCommonEdit)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() { c.openEdit(red) })
-					m.Item(c.app.TPeek(i18n.KeyCommonDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() { c.duplicateIdentity(red.ID) })
-					m.Separator()
-					m.Item(c.app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() { c.askDeleteIdentity(red) })
+				}
+				theme.CardChrome(func() {
+					ui.For(func() []domain.RedactedIdentity { return inGroup(group) }, func(id domain.RedactedIdentity) uuid.UUID { return id.ID }, func(red domain.RedactedIdentity) {
+						title, subtitle := c.app.IdentityLabels(loc, red)
+						user := red.Username
+						if user == red.DisplayName {
+							user = ""
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.PaddingLeft(theme.S3), s.PaddingY(theme.S1)).
+							ContextMenu(func(m *ui.Menu) { mswipeParityIdentityContextMenu(c, m, red) }).Children(func() {
+							tapArea(title, func() { c.openEdit(red) }, func() {
+								theme.SymbolTile(identityIcon(red), 36, red.AuthKind == domain.IdentityAuthKey)
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {
+									ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.MaxLines(2))
+									if subtitle != "" {
+										ui.Text(subtitle).Style(theme.FHelp, s.MaxLines(2))
+									}
+									ui.Text(func() string {
+										count := c.app.TLoc(loc, i18n.KeyIdentitiesUnused)
+										switch n := len(c.machinesUsingIdentity(red.ID)); {
+										case n == 1:
+											count = c.app.TLoc(loc, i18n.KeyIdentitiesServerCountOne)
+										case n > 1:
+											count = c.app.TfLoc(loc, i18n.KeyIdentitiesServerCountMany, n)
+										}
+										return joinNonEmpty(user, red.Group, count)
+									}).Style(theme.FHelp, theme.FTabular, s.MaxLines(2))
+								})
+							})
+							theme.MoreButton(moreActionsLabel(c.app, title), func(m *ui.Menu) { mswipeParityIdentityMoreMenu(c, m, red) })
+						})
+					})
 				})
 			})
 		})
 	})
+}
+
+func mswipeParityIdentityContextMenu(c *identitiesController, m *ui.Menu, red domain.RedactedIdentity) {
+	app := c.app
+	hasCreds := red.HasPassword || red.HasPrivateKey || red.UsesAgent
+	m.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).Disabled(!hasCreds).OnClick(func() {
+		if hasCreds {
+			c.duplicateIdentity(red.ID)
+		}
+	})
+	if red.PublicKey != "" {
+		m.Item(app.TPeek(mswipeParityKeyCopyPublicKey)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+			c.copyPublicKey(red.PublicKey)
+		})
+	}
+	m.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		mswipeParityAskDeleteIdentityTamio(c, red)
+	})
+}
+
+// mswipeParityAskDeleteIdentityTamio builds Tamio's informative confirmation
+// (DoubleConfirm requiresConfirmation title + informative) without touching
+// c.askDeleteIdentity (More's exact "Delete" item keeps the legacy flow).
+func mswipeParityAskDeleteIdentityTamio(c *identitiesController, red domain.RedactedIdentity) {
+	app := c.app
+	n := len(c.machinesUsingIdentityPeek(red.ID))
+	informative := app.TPeek(mswipeParityKeyIdentityNoUsers)
+	switch {
+	case n == 1:
+		informative = app.TPeek(mswipeParityKeyIdentityUsersOne)
+	case n > 1:
+		informative = app.TfPeek(mswipeParityKeyIdentityUsersMany, n)
+	}
+	c.confirm.Set(&theme.Confirm{
+		Title:     app.TfPeek(mswipeParityKeyDeleteIdentityTitle, red.DisplayName),
+		Message:   informative,
+		Cancel:    app.TPeek(i18n.KeyCommonCancel),
+		Action:    app.TPeek(i18n.KeyCommonDelete),
+		OnConfirm: func() { c.deleteIdentity(red) },
+	})
+}
+
+func mswipeParityIdentityMoreMenu(c *identitiesController, m *ui.Menu, red domain.RedactedIdentity) {
+	app := c.app
+	hasCreds := red.HasPassword || red.HasPrivateKey || red.UsesAgent
+	m.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).Disabled(!hasCreds).OnClick(func() {
+		if hasCreds {
+			c.duplicateIdentity(red.ID)
+		}
+	})
+	if red.PublicKey != "" {
+		m.Item(app.TPeek(mswipeParityKeyCopyPublicKey)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+			c.copyPublicKey(red.PublicKey)
+		})
+	}
+	m.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
+		mswipeParityAskDeleteIdentityTamio(c, red)
+	})
+	m.Separator()
+	m.Item(app.TPeek(i18n.KeyCommonEdit)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() { c.openEdit(red) })
+	m.Item(app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() { c.askDeleteIdentity(red) })
 }

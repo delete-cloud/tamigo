@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,6 +182,13 @@ type Controller struct {
 	SnippetQuery      *ui.Signal[string]
 	QuickConnect      *ui.Signal[bool]
 
+	SnippetEditor        *ui.Signal[*SnippetEditorDraft]
+	SnippetDeleteConfirm *ui.Signal[*theme.Confirm]
+	BatchRun             *ui.Signal[*BatchRunDraft]
+	FindBarOpen          *ui.Signal[bool]
+	FindQuery            *ui.Signal[string]
+	FindStatus           *ui.Signal[TerminalSearchStatus]
+
 	seq               atomic.Uint64
 	mu                sync.Mutex
 	closed            bool
@@ -193,16 +199,22 @@ type Controller struct {
 // NewController constructs a Terminal page controller bound to app.
 func NewController(app *state.AppState, opts ...Option) *Controller {
 	c := &Controller{
-		app:               app,
-		rendererFactory:   newPlatformRenderer,
-		retryDelay:        10 * time.Second,
-		DirectoryReports:  ui.NewSignalFunc(map[uuid.UUID]DirectoryReport{}, nil),
-		Tabs:              ui.NewSignalFunc([]*Tab{}, nil),
-		ActiveTabID:       ui.NewSignal(""),
-		PendingCloseTabID: ui.NewSignal(""),
-		SnippetDrawer:     ui.NewSignal(false),
-		SnippetQuery:      ui.NewSignal(""),
-		QuickConnect:      ui.NewSignal(false),
+		app:                  app,
+		rendererFactory:      newPlatformRenderer,
+		retryDelay:           10 * time.Second,
+		DirectoryReports:     ui.NewSignalFunc(map[uuid.UUID]DirectoryReport{}, nil),
+		Tabs:                 ui.NewSignalFunc([]*Tab{}, nil),
+		ActiveTabID:          ui.NewSignal(""),
+		PendingCloseTabID:    ui.NewSignal(""),
+		SnippetDrawer:        ui.NewSignal(false),
+		SnippetQuery:         ui.NewSignal(""),
+		QuickConnect:         ui.NewSignal(false),
+		SnippetEditor:        ui.NewSignal[*SnippetEditorDraft](nil),
+		SnippetDeleteConfirm: ui.NewSignal[*theme.Confirm](nil),
+		BatchRun:             ui.NewSignal[*BatchRunDraft](nil),
+		FindBarOpen:          ui.NewSignal(false),
+		FindQuery:            ui.NewSignal(""),
+		FindStatus:           ui.NewSignal(TerminalSearchStatus{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -570,6 +582,23 @@ func (c *Controller) connect(tab *Tab, previousSeq uint64, attempt int) {
 				}
 			})
 		},
+		OnZoom: func(steps int, reset bool) {
+			c.post(func() {
+				if isCurrent() {
+					c.handleZoom(steps, reset)
+				}
+			})
+		},
+		OnSearch: func(st TerminalSearchStatus) {
+			c.post(func() {
+				if isCurrent() {
+					c.FindStatus.Set(st)
+				}
+			})
+		},
+		ContextMenu: func(m *ui.Menu) {
+			c.buildTerminalContextMenu(m, tab)
+		},
 	})
 	// Renderer initialization can block. Check again before publishing it
 	// and sending the hook, startup snippet or initial command.
@@ -684,15 +713,31 @@ func (c *Controller) ActiveTab() *Tab {
 // DuplicateActiveTab opens another terminal session on the active tab's server
 // (or another local shell tab when the active tab is local).
 func (c *Controller) DuplicateActiveTab() *Tab {
-	tab := c.ActiveTab()
+	return c.DuplicateTab(c.ActiveTab())
+}
+
+// DuplicateTab opens an independent session on the same server (reuseExisting=false).
+func (c *Controller) DuplicateTab(tab *Tab) *Tab {
 	if tab == nil {
 		return nil
 	}
 	if tab.IsLocal {
+		if c.app != nil {
+			c.app.Navigate(state.RouteTerminal)
+		}
 		return c.OpenLocalTab()
 	}
 	if tab.MachineID == uuid.Nil {
 		return nil
+	}
+	if c.app != nil {
+		m, ok := c.app.MachineByID(tab.MachineID)
+		if !ok {
+			return nil
+		}
+		c.app.Navigate(state.RouteTerminal)
+		c.app.OpenTerminalSnapshot(m, "", false)
+		return tab
 	}
 	return c.OpenTab(tab.MachineID, "")
 }
@@ -814,6 +859,9 @@ func (c *Controller) CloseTab(tabID string) {
 	closing.mu.Lock()
 	closing.closed = true
 	closing.mu.Unlock()
+	if c.FindBarOpen.Peek() && c.ActiveTabID.Peek() == tabID {
+		c.CloseFindBar()
+	}
 	closing.closeActiveResources(0)
 	closing.Renderer.Set(nil)
 
@@ -838,34 +886,31 @@ func (c *Controller) CloseTab(tabID string) {
 	}
 }
 
-// SendSnippet writes snippet code followed by newline into the active tab's PTY.
+// SendSnippet writes snippet code to the active tab using Tamio's run encoding
+// (trimmed, CR line breaks, trailing CR).
 func (c *Controller) SendSnippet(code string) error {
-	tab := c.ActiveTab()
-	if tab == nil {
-		return fmt.Errorf("terminal: no active tab")
-	}
-	if err := tab.SendBytes([]byte(code + "\n")); err != nil {
-		if c.app != nil {
-			c.app.ShowToast(err.Error(), theme.ToneDanger)
-		}
-		return err
-	}
-	return nil
-}
-
-// InsertSnippet writes snippet code without a trailing newline so the user can edit before running.
-func (c *Controller) InsertSnippet(code string) error {
-	tab := c.ActiveTab()
-	if tab == nil {
-		return fmt.Errorf("terminal: no active tab")
-	}
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
+	b := encodeSnippetInput(code, true)
+	if len(b) == 0 {
 		return nil
 	}
-	trimmed = strings.ReplaceAll(trimmed, "\r\n", "\r")
-	trimmed = strings.ReplaceAll(trimmed, "\n", "\r")
-	if err := tab.SendBytes([]byte(trimmed)); err != nil {
+	return c.sendEncodedSnippet(b)
+}
+
+// InsertSnippet writes snippet code without running it (no trailing CR).
+func (c *Controller) InsertSnippet(code string) error {
+	b := encodeSnippetInput(code, false)
+	if len(b) == 0 {
+		return nil
+	}
+	return c.sendEncodedSnippet(b)
+}
+
+func (c *Controller) sendEncodedSnippet(b []byte) error {
+	tab := c.ActiveTab()
+	if tab == nil {
+		return fmt.Errorf("terminal: no active tab")
+	}
+	if err := tab.SendBytes(b); err != nil {
 		if c.app != nil {
 			c.app.ShowToast(err.Error(), theme.ToneDanger)
 		}
@@ -877,14 +922,27 @@ func (c *Controller) InsertSnippet(code string) error {
 // AdjustFontSize steps the persisted terminal font size within [8, 48] and applies
 // it to any active terminal renderer that implements FontSizeSetter.
 func (c *Controller) AdjustFontSize(delta int) {
-	if c.app == nil || delta == 0 {
+	c.handleZoom(delta, false)
+}
+
+// ResetFontSize restores the default 13pt terminal font size.
+func (c *Controller) ResetFontSize() {
+	c.handleZoom(0, true)
+}
+
+// handleZoom implements Tamio's zoom clamp [8, 48] with Reset returning to 13.
+func (c *Controller) handleZoom(steps int, reset bool) {
+	if c.app == nil {
 		return
 	}
 	cur := c.app.Preferences.Peek().TerminalFontSize
 	if cur <= 0 {
 		cur = 13
 	}
-	next := cur + delta
+	next := 13
+	if !reset {
+		next = cur + steps
+	}
 	if next < 8 {
 		next = 8
 	}

@@ -61,13 +61,38 @@ func machineLabel(m domain.Machine) string {
 // to the others, the tools of its server, and a menu with everything else.
 func compactBar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], hasTab bool, picker *ui.Signal[bool]) *theme.CompactBar {
 	bar := &theme.CompactBar{
+		SubtitleMono: true,
 		Title: func() string {
 			if tab := activeTabReactive(ctrl); tab != nil {
 				return sessionName(tab)
 			}
 			return tr(app, i18n.KeyNavTerminal)
 		},
-		Subtitle: func() string { return sessionStatusLine(app, activeTabReactive(ctrl)) },
+		Subtitle: func() string {
+			tab := activeTabReactive(ctrl)
+			if tab == nil {
+				return ""
+			}
+			m := tab.machine
+			identityUser := ""
+			if app != nil {
+				for _, cand := range app.Machines.Get() {
+					if cand.ID == tab.MachineID && tab.MachineID != uuid.Nil {
+						m = cand
+						break
+					}
+				}
+				if id, ok, err := m.AssociatedIdentityID(); err == nil && ok {
+					for _, red := range app.Identities.Get() {
+						if red.ID == id {
+							identityUser = red.Username
+							break
+						}
+					}
+				}
+			}
+			return mtermParitySessionSubtitle(m, identityUser, tab.IsLocal)
+		},
 		Trailing: func() {
 			if app != nil {
 				ui.Show(func() bool { return resolveSessionMachineIDReactive(app, ctrl) != uuid.Nil }, func() {
@@ -106,6 +131,31 @@ func compactBar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.
 		}
 	}
 	return bar
+}
+
+// mtermParitySessionSubtitle formats the machine subtitle as user@host[:port].
+// Port is omitted only for 22 (blank is treated as the default SSH port 22).
+func mtermParitySessionSubtitle(m domain.Machine, identityUser string, isLocal bool) string {
+	if isLocal || m.RemoteAddress == "" {
+		return ""
+	}
+	var id *domain.Identity
+	if strings.TrimSpace(identityUser) != "" {
+		id = &domain.Identity{Username: strings.TrimSpace(identityUser)}
+	}
+	user := m.LoginUsername(id)
+	text := m.RemoteAddress
+	if user != "" {
+		text = user + "@" + m.RemoteAddress
+	}
+	port := strings.TrimSpace(m.RemotePort)
+	if port == "" {
+		port = "22"
+	}
+	if port != "22" {
+		text += ":" + port
+	}
+	return text
 }
 
 func compactSessionMenu(app *state.AppState, ctrl *Controller, picker *ui.Signal[bool], m *ui.Menu) {

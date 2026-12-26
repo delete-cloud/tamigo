@@ -144,40 +144,41 @@ func (c *identitiesController) agentFields(loc i18n.Locale, mode identAuthMode, 
 	ui.OnCleanup(func() { a.result.Set(nil) })
 	ui.Watch(a.path.Get, func(_, _ string) { a.result.Set(nil) })
 	ui.Watch(a.custom.Get, func(_, _ bool) { a.result.Set(nil) })
-	theme.HelpText(c.app.TLoc(loc, i18n.KeyIdentitiesAgentHelp), false)
 	if mode == identModeSSHAgent {
-		theme.Segmented(a.custom, []theme.Option[bool]{
-			{Label: tr("System agent", "系统 Agent")},
-			{Value: true, Label: tr("Other socket", "其他套接字")},
-		}, true)
 		ui.Show(a.custom, func() {
-			label := tr("Agent socket path", "Agent 套接字路径")
-			fieldBlock(label, func() {
-				theme.TextField(a.path, "~/.ssh/agent.sock", true).Label(label)
+			identParityField(c.app.TLoc(loc, "identities.parity.socket"), func() {
+				theme.TextField(a.path, "~/.ssh/agent.sock", true).Label("Agent Socket")
 			})
 		})
 	}
-	fieldBlock(tr("Agent public key", "Agent 公钥"), func() {
-		ui.Dynamic(func() {
-			result := a.result.Get()
-			selected := a.selected.Get()
-			theme.Picker(a.selected, agentKeyOptions(loc, selected, result)).Style(s.Width(s.Fill), s.Overflow(s.Clip))
-			if result == nil {
-				return
-			}
-			switch {
-			case result.loading:
-				ui.Text(tr("Refreshing keys…", "正在刷新公钥…")).Style(theme.FHelp)
-			case errors.Is(result.err, tssh.ErrAgentUnsupported):
-				ui.Text(tr("SSH agent is unavailable on this platform.", "此平台不支持 SSH Agent。")).Style(theme.FHelp)
-			case result.err != nil:
-				ui.Text(tr("Unable to refresh keys. ", "无法刷新公钥。")+result.err.Error()).Style(theme.FHelp, s.TextColor(theme.CDanger))
-			case len(result.lines) == 0:
-				ui.Text(tr("No keys in this agent.", "此 Agent 中没有密钥。")).Style(theme.FHelp)
-			}
-		})
-		theme.ButtonWith(tr("Refresh keys", "刷新公钥"), theme.IconRefreshCW, theme.ButtonSecondary, theme.ButtonSmall, func() {
-			a.refresh(mode, loc)
+	identParityField(c.app.TLoc(loc, "identities.parity.key"), func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+				ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Dynamic(func() {
+						theme.Picker(a.selected, agentKeyOptions(loc, a.selected.Get(), a.result.Get())).Style(s.Width(s.Fill), s.Overflow(s.Clip))
+					})
+				})
+				theme.ButtonWith(tr("Refresh keys", "刷新公钥"), theme.IconRefreshCW, theme.ButtonSecondary, theme.ButtonSmall, func() {
+					a.refresh(mode, loc)
+				})
+			})
+			ui.Dynamic(func() {
+				result := a.result.Get()
+				if result == nil {
+					return
+				}
+				switch {
+				case result.loading:
+					theme.HelpText(tr("Refreshing keys…", "正在刷新公钥…"), false)
+				case errors.Is(result.err, tssh.ErrAgentUnsupported):
+					theme.HelpText(tr("SSH agent is unavailable on this platform.", "此平台不支持 SSH Agent。"), false)
+				case result.err != nil:
+					theme.HelpText(tr("Unable to refresh keys. ", "无法刷新公钥。")+result.err.Error(), true)
+				case len(result.lines) == 0:
+					theme.HelpText(c.app.TLoc(loc, "identities.parity.agent_empty"), false)
+				}
+			})
 		})
 	})
 }

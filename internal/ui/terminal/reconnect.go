@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 	"github.com/google/uuid"
 	xssh "golang.org/x/crypto/ssh"
@@ -51,7 +52,7 @@ func (c *Controller) retryMessage(ctx context.Context, tab *Tab, seq uint64, att
 		return err.Error()
 	}
 	if attempt >= reconnectAttempts {
-		return fmt.Sprintf("%v — could not reconnect after %d attempts", err, attempt)
+		return fmt.Sprintf(trPeek(c.app, i18n.KeyTerminalReconnectAttemptsFailed), err, attempt)
 	}
 	delay := c.retryDelay
 	go func() {
@@ -63,5 +64,5 @@ func (c *Controller) retryMessage(ctx context.Context, tab *Tab, seq uint64, att
 			c.connect(tab, seq, attempt+1)
 		}
 	}()
-	return fmt.Sprintf("%v — reconnecting in %s (%d/%d)", err, delay, attempt+1, reconnectAttempts)
+	return fmt.Sprintf(trPeek(c.app, i18n.KeyTerminalReconnectInFmt), err, delay, attempt+1, reconnectAttempts)
 }

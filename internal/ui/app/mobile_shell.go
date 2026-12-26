@@ -63,20 +63,6 @@ func (o mobileOrigin) resolve(current state.Route) mobileOrigin {
 	return o
 }
 
-// originOf returns where a page opened straight from prev goes back to. A
-// page that is itself pushed is replaced by its hub, so going back never
-// bounces between two pushed pages.
-func originOf(prev state.Route) mobileOrigin {
-	switch {
-	case !mobilePushed(prev):
-		return mobileOrigin{mode: mobileModeRoute, route: prev}
-	case prev.IsSession():
-		return mobileOrigin{mode: mobileModeSessions}
-	default:
-		return mobileOrigin{mode: mobileModeMore}
-	}
-}
-
 // mobilePushed reports whether route is a page below a tab rather than a tab.
 func mobilePushed(route state.Route) bool {
 	switch route {
@@ -98,6 +84,8 @@ func mobileTabBarShown(app *state.AppState, mode *ui.Signal[mobileMode]) bool {
 func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobileMode], origin *ui.Signal[mobileOrigin]) {
 	termCtrl := terminal.Shared(app)
 	sessions := newSidebarSessions(app, termCtrl, files.Shared(app))
+	n := mnavParityNewNav(app, mMode, origin)
+	uiCtx := ui.Current()
 	ui.Watch(app.ActiveRoute.Get, func(route, prev state.Route) {
 		// Session teardown may reset the underlying route to Home, and a
 		// reopened monitor may immediately change it back. Keep the visible
@@ -106,22 +94,24 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 			(sessions.pending.Peek() != nil && route.IsSession())) {
 			return
 		}
-		// The hubs name themselves as the origin before navigating. Switching
-		// between the tools of a session keeps where the session came from.
-		if mMode.Peek() == mobileModeRoute && mobilePushed(route) && !(route.IsSession() && prev.IsSession()) {
-			origin.Set(originOf(prev))
-		}
-		mMode.Set(mobileModeRoute)
+		n.onRoute(route, prev)
 	})
 
 	// Only pop on a nonempty -> empty transition. The Terminal shortcut
-	// intentionally opens the empty quick-connect screen.
-	ui.Watch(func() int { return len(termCtrl.Tabs.Get()) }, func(n, prev int) {
-		if n == 0 && prev > 0 && app.ActiveRoute.Peek() == state.RouteTerminal &&
+	// intentionally opens the empty quick-connect screen. AppState post
+	// methods are deferred via uiCtx.Post so sigMu is never held reentrantly.
+	ui.Watch(func() int { return len(termCtrl.Tabs.Get()) }, func(count, prev int) {
+		if count == 0 && prev > 0 && app.ActiveRoute.Peek() == state.RouteTerminal &&
 			mMode.Peek() == mobileModeRoute && len(app.TerminalRequests.Peek()) == 0 {
+			n.clearHistoryOnly()
 			mMode.Set(mobileModeSessions)
-			app.SetActiveSessionMachine(nil)
-			app.Navigate(state.RouteHome)
+			uiCtx.Post(func() {
+				if app.ActiveRoute.Peek() != state.RouteTerminal || len(termCtrl.Tabs.Peek()) != 0 || mMode.Peek() != mobileModeSessions {
+					return
+				}
+				app.SetActiveSessionMachine(nil)
+				app.Navigate(state.RouteHome)
+			})
 		}
 	})
 
@@ -141,31 +131,35 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 		return r == state.RouteSnippets || r == state.RouteServers
 	}
 	theme.ProvideMobileChrome(theme.BackNav{
-		Label: func() string { return mobileOriginTitle(app, origin.Get().resolve(app.ActiveRoute.Get())) },
-		Go: func() {
-			to := origin.Peek().resolve(app.ActiveRoute.Peek())
-			if to.mode == mobileModeRoute {
-				app.Navigate(to.route)
-				return
+		Label: func() string {
+			cur := app.ActiveRoute.Get()
+			to := origin.Get().resolve(cur)
+			if mnavParityPlainBack(cur, to) {
+				return app.T(i18n.Key("mnav.parity.done"))
 			}
-			mMode.Set(to.mode)
+			return mobileOriginTitle(app, to)
 		},
-	}, func() bool { return mMode.Get() == mobileModeRoute && mobilePushed(app.ActiveRoute.Get()) }, glassOn.Get, func() float32 {
+		Plain: func() bool {
+			return mnavParityPlainBack(app.ActiveRoute.Get(), origin.Get().resolve(app.ActiveRoute.Get()))
+		},
+		Go: n.mnavParityBackHandler,
+	}, n.canShellBack, glassOn.Get, func() float32 {
 		if overlay() {
 			return mobileTabBarHeight + 2*mobileTabMargin
 		}
 		return 0
 	})
+	theme.MNavParityProvideHeaderPolicy(mnavParityHeaderPolicyProvider(app, mMode))
 
 	open := func(from mobileMode) func(state.Route) {
-		return func(route state.Route) {
-			origin.Set(mobileOrigin{mode: from})
-			if app.ActiveRoute.Peek() == route {
-				mMode.Set(mobileModeRoute)
-				return
-			}
-			// The route watcher reveals the destination after Navigate posts.
-			app.Navigate(route)
+		return func(route state.Route) { n.open(from, route) }
+	}
+
+	tryBack := func(dx float32, vx float64, hasSpeed bool) {
+		w := ui.Current().Size().Get().Width
+		minDist := max(float32(64), w*0.25)
+		if dx >= minDist || (hasSpeed && dx >= 24 && vx >= 500) {
+			n.mnavParityBackHandler()
 		}
 	}
 
@@ -173,6 +167,12 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 		ui.Show(glassOn.Get, func() {
 			ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0),
 				ui.GradientFill(ui.LinearGradient{From: s.LightDark(s.Hex("#E6EEFA"), s.Hex("#191E29")), To: s.LightDark(s.Hex("#ECE9FA"), s.Hex("#242034")), Angle: 135})).IgnoreInput(true)
+		})
+		ui.Show(n.canShellBack, func() {
+			ui.Box().Style(s.Width(0), s.Height(0)).Children(func() {
+				ui.Shortcut(0, ui.KeyBack, n.mnavParityBackHandler)
+				ui.Shortcut(0, ui.KeyEscape, n.mnavParityBackHandler)
+			})
 		})
 		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.When(overlay, s.Overflow(s.Clip))).Children(func() {
 			ui.DynamicOn(mMode.Get, func(mode mobileMode) {
@@ -187,13 +187,16 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 			})
 		})
 		ui.Show(func() bool { return mobileTabBarShown(app, mMode) }, func() {
-			renderMobileTabBar(app, sessions, mMode, overlay)
+			renderMobileTabBar(app, sessions, mMode, overlay, n)
+		})
+		ui.Show(mnavParityEdgeEnabled(func() bool { return app.Locked.Get() }, n.canShellBack), func() {
+			mnavParityEdgeStrip(app, mMode, tryBack)
 		})
 	})
 }
 
 // renderMobileTabBar renders Home · Servers · Sessions · Snippets · More.
-func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *ui.Signal[mobileMode], overlay func() bool) {
+func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *ui.Signal[mobileMode], overlay func() bool, nav *mnavParityNav) {
 	onRoute := func(routes ...state.Route) func() bool {
 		return func() bool {
 			if mMode.Get() != mobileModeRoute {
@@ -209,10 +212,7 @@ func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *u
 		}
 	}
 	toRoute := func(route state.Route) func() {
-		return func() {
-			mMode.Set(mobileModeRoute)
-			app.Navigate(route)
-		}
+		return func() { nav.resetToTabRoot(route) }
 	}
 	// Five inline labels need enough usable width for the Sessions badge.
 	// A short split-screen window can be narrower than a landscape phone.
@@ -316,12 +316,12 @@ func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *u
 				return n
 			}, func() bool {
 				return mMode.Get() == mobileModeSessions || mMode.Get() == mobileModeRoute && app.ActiveRoute.Get().IsSession()
-			}, func() { mMode.Set(mobileModeSessions) })
+			}, func() { nav.resetToHub(mobileModeSessions) })
 			tab(theme.IconCodeXML, i18n.KeyNavSnippets, nil, onRoute(state.RouteSnippets), toRoute(state.RouteSnippets))
 			moreRoute := onRoute(state.RouteIdentities, state.RoutePortForward, state.RouteSettings, state.RouteVault)
 			tab(theme.IconEllipsis, i18n.KeyNavMore, nil, func() bool {
 				return mMode.Get() == mobileModeMore || moreRoute()
-			}, func() { mMode.Set(mobileModeMore) })
+			}, func() { nav.resetToHub(mobileModeMore) })
 		})
 	})
 }
@@ -340,7 +340,7 @@ func (c *sidebarSessions) renderMobileHub(open func(state.Route)) {
 		Title: func() string { return app.T(i18n.KeyNavSessions) },
 		Trailing: func() {
 			ui.Show(func() bool { return c.ownersKey.Get() != "" }, func() {
-				theme.Button(func() string { return mobileText(app.Locale.Get(), "Close All", "全部关闭") },
+				theme.Button(func() string { return app.T(i18n.Key("mnav.parity.close_all")) },
 					theme.ButtonGhost, c.closeAllMobile).Style(s.TextColor(theme.CDanger))
 			})
 		},
@@ -349,7 +349,7 @@ func (c *sidebarSessions) renderMobileHub(open func(state.Route)) {
 			c.renderMobileList(open)
 
 			ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
-				theme.MobileGroup(mobileText(loc, "Open a new session", "新建会话"), "",
+				theme.MobileGroup(app.TLoc(loc, i18n.Key("mnav.parity.open_new_session")), "",
 					func() {
 						theme.MobileNavRow(theme.MobileRow{
 							Icon:  theme.IconSquareTerminal,
@@ -388,7 +388,7 @@ func renderMobileMoreHub(app *state.AppState, open func(state.Route)) {
 	}}, true, nil, func() {
 		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S5)).Children(func() {
-				theme.MobileGroup(mobileText(loc, "Library", "资料库"), "",
+				theme.MobileGroup(app.TLoc(loc, i18n.KeyNavManage), "",
 					func() {
 						theme.MobileNavRow(theme.MobileRow{
 							Icon:    theme.IconKeyRound,
@@ -413,7 +413,7 @@ func renderMobileMoreHub(app *state.AppState, open func(state.Route)) {
 						})
 					},
 				)
-				theme.MobileGroup(mobileText(loc, "App", "应用"), "",
+				theme.MobileGroup(app.TLoc(loc, i18n.Key("mnav.parity.app")), "",
 					func() {
 						theme.MobileNavRow(theme.MobileRow{
 							Icon:   theme.IconCloud,
@@ -439,6 +439,15 @@ func renderMobileMoreHub(app *state.AppState, open func(state.Route)) {
 							OnClick: func() { open(state.RouteSettings) },
 						})
 					},
+					func() {
+						theme.MobileNavRow(theme.MobileRow{
+							Icon:  theme.IconCodeXML,
+							Title: func() string { return app.T(i18n.Key("mnav.parity.source_code")) },
+							OnClick: func() {
+								ui.Current().OpenURL("https://github.com/delete-cloud/tamigo")
+							},
+						})
+					},
 				)
 			})
 		})
@@ -453,12 +462,26 @@ func mobileOriginTitle(app *state.AppState, to mobileOrigin) string {
 		return app.T(i18n.KeyNavMore)
 	}
 	switch to.route {
+	case state.RouteHome:
+		return app.T(i18n.KeyNavHome)
 	case state.RouteServers:
 		return app.T(i18n.KeyNavServers)
 	case state.RouteSnippets:
 		return app.T(i18n.KeyNavSnippets)
+	case state.RouteIdentities:
+		return app.T(i18n.KeyNavIdentities)
+	case state.RoutePortForward:
+		return app.T(i18n.KeyNavPortForwards)
+	case state.RouteSettings:
+		return app.T(i18n.KeyNavSettings)
+	case state.RouteTerminal:
+		return app.T(i18n.KeyNavTerminal)
+	case state.RouteFiles:
+		return app.T(i18n.KeyNavFiles)
+	case state.RouteMonitor:
+		return app.T(i18n.KeyNavMonitor)
 	default:
-		return app.T(i18n.KeyNavHome)
+		return app.T(i18n.KeyCommonBack)
 	}
 }
 

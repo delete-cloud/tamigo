@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 	"github.com/delete-cloud/tamigo/internal/store"
 	"github.com/delete-cloud/tamigo/internal/ui/home"
@@ -213,16 +214,19 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 	if slices.Contains(texts, "Fleet Overview") {
 		t.Fatalf("Tamio Home must not render a giant 'Fleet Overview' page title: %v", texts)
 	}
-	for _, want := range []string{"All", "Edge", "Production", "Live 1/2", "New Server", "🇯🇵", "JP TOKYO 01", "🇸🇬", "SG EDGE 02", "Ubuntu 24.04 · up 10d 0h", "37%", "50%", "45%", "CPU", "MEM", "DISK", "2.0 KB/s", "1.0 KB/s"} {
+	for _, want := range []string{"All", "Edge", "Production", "New", "New Server", "🇯🇵", "JP TOKYO 01", "🇸🇬", "SG EDGE 02", "Ubuntu 24.04 · up 10d 0h", "37%", "50%", "45%", "CPU", "MEM", "DISK", app.T(i18n.KeyHomeNoCredsHint)} {
 		if !slices.Contains(texts, want) {
 			t.Fatalf("desktop home missing %q in %v", want, texts)
 		}
+	}
+	if !tt.HasExactText("New") {
+		t.Fatal("desktop toolbar must have Tamio compact 'New' primary button")
 	}
 
 	// Retina 2x PNG sanity check on Light desktop Home.
 	assertRetinaPNG(t, tt, 2560, 1600)
 
-	// Clicking "+ New Server" opens global server editor modal.
+	// Clicking "+ New" capsule opens global server editor modal.
 	if err := tt.Click("New Server"); err != nil {
 		t.Fatalf("Click(New Server): %v", err)
 	}
@@ -231,6 +235,7 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 		t.Fatal("expected EditorTarget to open after clicking New Server")
 	}
 	app.CloseServerEditor()
+	tt.Frame()
 
 	// Filter to "Edge" group -> hides JP TOKYO 01, keeps SG EDGE 02.
 	if err := tt.Click("Edge"); err != nil {
@@ -245,9 +250,9 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 		t.Fatalf("JP TOKYO 01 should be filtered out under Edge group: %v", texts)
 	}
 
-	// Quick Lucide icon actions on the single visible card (SG EDGE 02): Terminal, SFTP, Inspect.
-	if err := tt.Click("Terminal"); err != nil {
-		t.Fatalf("Click(Terminal): %v", err)
+	// Quick actions on the single visible card (SG EDGE 02): Terminal button, SFTP in context menu, Inspect via card click.
+	if err := tt.Click(app.T(i18n.KeyHomeOpenTerminal)); err != nil {
+		t.Fatalf("Click(Open Terminal): %v", err)
 	}
 	tt.Frame()
 	if app.ActiveRoute.Peek() != state.RouteTerminal {
@@ -258,8 +263,12 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 		t.Fatalf("TerminalRequests = %+v, want machine %s", termReqs, m2.ID)
 	}
 
-	if err := tt.Click("SFTP"); err != nil {
-		t.Fatalf("Click(SFTP): %v", err)
+	tt.SetSystemMenus(true)
+	if err := tt.RightClick("SG EDGE 02"); err != nil {
+		t.Fatalf("RightClick(SG EDGE 02): %v", err)
+	}
+	if err := tt.ChooseMenuItem(app.T(i18n.KeyHomeOpenFiles)); err != nil {
+		t.Fatalf("ChooseMenuItem(Open Files): %v", err)
 	}
 	tt.Frame()
 	if app.ActiveRoute.Peek() != state.RouteFiles {
@@ -270,14 +279,17 @@ func TestHomeDesktopFilteringActionsAndMobileStacking(t *testing.T) {
 		t.Fatalf("SFTPRequests = %+v, want machine %s", sftpReqs, m2.ID)
 	}
 
-	if err := tt.Click("Inspect"); err != nil {
-		t.Fatalf("Click(Inspect): %v", err)
+	app.SelectMachine(nil)
+	tt.Frame()
+	if err := tt.Click("SG EDGE 02"); err != nil {
+		t.Fatalf("Click(SG EDGE 02 card): %v", err)
 	}
 	tt.Frame()
 	if sel := app.SelectedMachineID.Peek(); sel == nil || *sel != m2.ID {
-		t.Fatalf("SelectedMachineID = %v, want %s after Click(Inspect)", sel, m2.ID)
+		t.Fatalf("SelectedMachineID = %v, want %s after clicking card", sel, m2.ID)
 	}
 	app.SelectMachine(nil)
+	tt.Frame()
 
 	// Reset to All.
 	if err := tt.Click("All"); err != nil {

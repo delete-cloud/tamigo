@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
+	"github.com/delete-cloud/tamigo/internal/i18n"
 	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 	"github.com/delete-cloud/tamigo/internal/store"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
@@ -66,12 +67,18 @@ func (m *mockPTY) WrittenString() string {
 }
 
 type mockRenderer struct {
-	mu       sync.Mutex
-	conn     PTYConn
-	cb       RendererCallbacks
-	label    string
-	fontSize float32
-	closed   bool
+	mu          sync.Mutex
+	conn        PTYConn
+	cb          RendererCallbacks
+	label       string
+	fontSize    float32
+	closed      bool
+	searches    []string
+	searchNext  int
+	searchPrev  int
+	endSearch   int
+	searchState TerminalSearchStatus
+	pasted      []string
 }
 
 func (r *mockRenderer) Render() ui.Element {
@@ -99,6 +106,65 @@ func (r *mockRenderer) FontSize() float32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.fontSize
+}
+
+func (r *mockRenderer) PasteText(text string) error {
+	r.mu.Lock()
+	r.pasted = append(r.pasted, text)
+	r.mu.Unlock()
+	return r.Write([]byte(text))
+}
+
+func (r *mockRenderer) Search(text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.searches = append(r.searches, text)
+	r.searchState.Text = text
+	if text == "" {
+		r.searchState.Total = 0
+		r.searchState.Selected = 0
+		return
+	}
+	if r.searchState.Total == 0 {
+		r.searchState.Total = 3
+	}
+	if r.searchState.Selected == 0 {
+		r.searchState.Selected = 2
+	}
+}
+
+func (r *mockRenderer) SearchNext() {
+	r.mu.Lock()
+	r.searchNext++
+	if r.searchState.Total > 0 {
+		r.searchState.Selected = r.searchState.Selected%r.searchState.Total + 1
+	}
+	r.mu.Unlock()
+}
+
+func (r *mockRenderer) SearchPrevious() {
+	r.mu.Lock()
+	r.searchPrev++
+	if r.searchState.Total > 0 {
+		r.searchState.Selected--
+		if r.searchState.Selected < 1 {
+			r.searchState.Selected = r.searchState.Total
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *mockRenderer) EndSearch() {
+	r.mu.Lock()
+	r.endSearch++
+	r.searchState = TerminalSearchStatus{}
+	r.mu.Unlock()
+}
+
+func (r *mockRenderer) SearchStatus() TerminalSearchStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.searchState
 }
 
 func (r *mockRenderer) Close() error {
@@ -233,9 +299,12 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		t.Fatalf("ActiveRoute = %s, want RouteMonitor", app.ActiveRoute.Peek())
 	}
 
-	// Open second tab via New Terminal (+) button -> Quick Connect panel.
-	if err := tt.Click("New Terminal"); err != nil {
-		t.Fatalf("Click(New Terminal): %v", err)
+	// Open second tab via context menu Quick Connect… -> Quick Connect panel.
+	if err := tt.RightClick("MOCK-PTY:" + tab1.ID); err != nil {
+		t.Fatalf("RightClick(MOCK-PTY): %v", err)
+	}
+	if err := tt.ChooseMenuItem(trPeek(app, i18n.KeyTerminalQuickConnect)); err != nil {
+		t.Fatalf("ChooseMenuItem(Quick Connect): %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("DE staging-eu"); err != nil {
@@ -247,9 +316,12 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		t.Fatalf("tab 2 did not connect; tabs=%d", len(ctrl.Tabs.Peek()))
 	}
 
-	// Switch back to tab 1 via New Terminal session selector panel.
-	if err := tt.Click("New Terminal"); err != nil {
-		t.Fatalf("Click(New Terminal to switch): %v", err)
+	// Switch back to tab 1 via Quick Connect session selector panel.
+	if err := tt.RightClick("MOCK-PTY:" + ctrl.ActiveTabID.Peek()); err != nil {
+		t.Fatalf("RightClick(active MOCK-PTY): %v", err)
+	}
+	if err := tt.ChooseMenuItem(trPeek(app, i18n.KeyTerminalQuickConnect)); err != nil {
+		t.Fatalf("ChooseMenuItem(Quick Connect to switch): %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("JP prod-tokyo"); err != nil {
@@ -293,7 +365,7 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 		t.Fatalf("Click(Run Check Disk): %v", err)
 	}
 	tt.Frame()
-	if !strings.Contains(p1.WrittenString(), "df -h\n") {
+	if !strings.Contains(p1.WrittenString(), "df -h\r") {
 		t.Fatalf("expected snippet 'df -h' written to PTY, got %q", p1.WrittenString())
 	}
 
@@ -359,8 +431,11 @@ func TestTabsSwitchCloseSnippetsAndOSC7Sync(t *testing.T) {
 
 	// Close tab 1 -> tab 2 becomes active.
 	tab2 := ctrl.Tabs.Peek()[1]
-	if err := tt.Click("New Terminal"); err != nil {
-		t.Fatalf("Click(New Terminal for close): %v", err)
+	if err := tt.RightClick("MOCK-PTY:" + ctrl.ActiveTabID.Peek()); err != nil {
+		t.Fatalf("RightClick(active MOCK-PTY for close): %v", err)
+	}
+	if err := tt.ChooseMenuItem(trPeek(app, i18n.KeyTerminalQuickConnect)); err != nil {
+		t.Fatalf("ChooseMenuItem(Quick Connect for close): %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("Close JP prod-tokyo"); err != nil {

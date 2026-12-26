@@ -3,11 +3,8 @@
 package terminal
 
 import (
-	"strconv"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -25,6 +22,7 @@ const (
 type desktopClipboard struct {
 	chinese             bool
 	mu                  sync.Mutex
+	protectionOff       bool
 	view                *clipboardView
 	stopped             bool
 	pending             string
@@ -46,31 +44,35 @@ func (c *desktopClipboard) tr(en, zh string) string {
 	return en
 }
 
-func riskyPaste(r rune) bool {
-	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+func (c *desktopClipboard) setProtectionDisabled(off bool) {
+	c.mu.Lock()
+	c.protectionOff = off
+	c.mu.Unlock()
 }
 
-// Bound only the preview, never the risk check or the confirmed paste.
-// Make otherwise invisible controls visible, including a trailing newline.
-func pastePreview(text string) (string, bool) {
-	var b strings.Builder
-	n := 0
-	for _, r := range text {
-		if n == 4000 {
-			return b.String(), true
-		}
-		n++
-		switch {
-		case r == '\n':
-			b.WriteString("↵\n")
-		case riskyPaste(r) || unicode.Is(unicode.Cf, r):
-			quoted := strconv.QuoteRuneToASCII(r)
-			b.WriteString(quoted[1 : len(quoted)-1])
-		default:
-			b.WriteRune(r)
-		}
+func (c *desktopClipboard) protectionEnabled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.protectionOff
+}
+
+// requestPaste holds risky text for confirmation and reports true when the
+// caller must not paste yet. Clean text or disabled protection returns false so
+// the caller pastes through MyGo's bracketed-paste path (term.Paste / OnPaste).
+func (c *desktopClipboard) requestPaste(text string) bool {
+	if text == "" || !c.protectionEnabled() || !isRiskyPaste(text) {
+		return false
 	}
-	return b.String(), false
+	c.mu.Lock()
+	v, stopped := c.view, c.stopped
+	c.mu.Unlock()
+	if stopped || v == nil {
+		return false
+	}
+	if v.paste.Peek() == "" {
+		v.paste.Set(text)
+	}
+	return true
 }
 
 func (c *desktopClipboard) onPaste(data transfer.Data) bool {
@@ -78,17 +80,7 @@ func (c *desktopClipboard) onPaste(data transfer.Data) bool {
 	if err != nil {
 		return false
 	}
-	text := string(b)
-	if strings.IndexFunc(text, riskyPaste) < 0 {
-		return false
-	}
-	c.mu.Lock()
-	v, stopped := c.view, c.stopped
-	c.mu.Unlock()
-	if !stopped && v != nil && v.paste.Peek() == "" {
-		v.paste.Set(text)
-	}
-	return true
+	return c.requestPaste(string(b))
 }
 
 // Called under the emulator lock. Retain only the latest denied write,

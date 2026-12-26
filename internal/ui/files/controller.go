@@ -240,20 +240,26 @@ type Controller struct {
 	app           *state.AppState
 	remoteOpener  RemoteOpener
 	trash         func(string) error
+	openLocal     func(string) error
+	revealLocal   func(string) error
+	terminalDir   func(*PaneState) (string, func() bool, bool)
 	readClipboard func() ([]string, error)
 	stopped       chan struct{}
 	localRoot     string
 	postFn        func(func())
 
-	Left         *PaneState
-	Right        *PaneState
-	Editor       *EditorState
-	ShowHidden   *ui.Signal[bool]
-	Collision    *ui.Signal[sftp.CollisionPolicy]
-	QueueOpen    *ui.Signal[bool]
-	QueueJobs    *ui.Signal[[]sftp.TransferProgress]
-	ActivePaneID *ui.Signal[string]
-	SplitRatio   *ui.Signal[float32]
+	Left            *PaneState
+	Right           *PaneState
+	Editor          *EditorState
+	ShowHidden      *ui.Signal[bool]
+	Collision       *ui.Signal[sftp.CollisionPolicy]
+	QueueOpen       *ui.Signal[bool]
+	QueueJobs       *ui.Signal[[]sftp.TransferProgress]
+	ActivePaneID    *ui.Signal[string]
+	SplitRatio      *ui.Signal[float32]
+	GoToFolderOpen  *ui.Signal[bool]
+	GoToFolderPath  *ui.Signal[string]
+	GoToFolderError *ui.Signal[string]
 
 	// PendingConflict pauses a transfer under sftp.CollisionAsk when the destination
 	// already has a file with the same name so the user can choose Keep Both, Replace,
@@ -262,6 +268,7 @@ type Controller struct {
 
 	mu                sync.Mutex
 	closed            bool
+	goToFolderPane    *PaneState
 	offMachineDeleted func()
 }
 
@@ -297,6 +304,8 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 	c := &Controller{
 		app:             app,
 		trash:           systemTrash,
+		openLocal:       systemOpenPath,
+		revealLocal:     systemRevealPath,
 		readClipboard:   systemClipboardFiles,
 		stopped:         make(chan struct{}),
 		localRoot:       home,
@@ -307,8 +316,12 @@ func NewController(app *state.AppState, opts ...Option) *Controller {
 		QueueJobs:       ui.NewSignalFunc(initialJobs, nil),
 		ActivePaneID:    ui.NewSignal(""),
 		SplitRatio:      ui.NewSignal[float32](50),
+		GoToFolderOpen:  ui.NewSignal(false),
+		GoToFolderPath:  ui.NewSignal(""),
+		GoToFolderError: ui.NewSignal(""),
 		PendingConflict: ui.NewSignal[*TransferConflict](nil),
 	}
+	c.terminalDir = c.defaultTerminalDir
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)

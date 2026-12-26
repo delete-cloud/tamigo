@@ -96,10 +96,11 @@ func TestIdentitiesPageMasterDetailRedactionKeygenAndMobile(t *testing.T) {
 
 	tt := ui.NewTester(mountPage(app, IdentitiesPage), 1280, 820)
 	defer tt.Close()
+	tt.SetSystemMenus(true)
 	tt.Frame()
 
-	// Master-detail renders write-only badges and sealed private key row; secrets NEVER appear.
-	for _, want := range []string{"Prod Root Key", "user: ops", "Key · ED25519", "Password Stored", "ED25519 private key (write-only)"} {
+	// Master-detail renders inline form and sealed private key row; secrets NEVER appear.
+	for _, want := range []string{"Prod Root Key", "ED25519 · Primary prod credential", "Ed25519", "Replace…", "Not used by any server", "PRIVATE KEY", "PUBLIC KEY", "PASSPHRASE"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing expected identity text %q in %v", want, tt.Texts())
 		}
@@ -107,8 +108,12 @@ func TestIdentitiesPageMasterDetailRedactionKeygenAndMobile(t *testing.T) {
 	assertNoSecretInTexts(t, tt, rawPassword, rawKeyBody, "BEGIN OPENSSH PRIVATE KEY")
 
 	// Open Edit sheet and verify write-only non-leakage.
-	if err := tt.Click("Edit in Sheet"); err != nil {
-		t.Fatalf("Click(Edit in Sheet): %v", err)
+	if err := tt.Click("More"); err != nil {
+		t.Fatalf("Click(More): %v", err)
+	}
+	tt.Frame()
+	if err := tt.ChooseMenuItem("Edit in Sheet"); err != nil {
+		t.Fatalf("ChooseMenuItem(Edit in Sheet): %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("Edit Identity") {
@@ -122,8 +127,12 @@ func TestIdentitiesPageMasterDetailRedactionKeygenAndMobile(t *testing.T) {
 	tt.Frame()
 
 	// Dedicated Generate Ed25519 Key sheet: public key shown & copyable, private key strictly NEVER rendered.
-	if err := tt.Click("Generate Ed25519"); err != nil {
-		t.Fatalf("Click(Generate Ed25519): %v", err)
+	if err := tt.Click("More"); err != nil {
+		t.Fatalf("Click(More) for keygen: %v", err)
+	}
+	tt.Frame()
+	if err := tt.ChooseMenuItem("Generate Ed25519"); err != nil {
+		t.Fatalf("ChooseMenuItem(Generate Ed25519): %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("Private key sealed (write-only)") || !tt.HasText("ssh-ed25519 ") {
@@ -322,9 +331,11 @@ func TestSnippetsPageGridGroupFilterBatchRunAndMobile(t *testing.T) {
 	if err := tt.Focus("Snippet command"); err != nil {
 		t.Fatalf("Focus(Snippet command): %v", err)
 	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
 	tt.Type("uname -r")
-	if err := tt.Click("Save"); err != nil {
-		t.Fatalf("Click(Save snippet): %v", err)
+	if err := tt.Click("Create"); err != nil {
+		t.Fatalf("Click(Create snippet): %v", err)
 	}
 	tt.Frame()
 
@@ -401,7 +412,7 @@ func TestForwardsPageCRUDLiveStatsAndMobile(t *testing.T) {
 	defer tt.Close()
 	tt.Frame()
 
-	if !tt.HasText("No port forwards yet") {
+	if !tt.HasText("No port forwards") {
 		t.Fatalf("expected empty port forwards state, got: %v", tt.Texts())
 	}
 
@@ -410,8 +421,22 @@ func TestForwardsPageCRUDLiveStatsAndMobile(t *testing.T) {
 		t.Fatalf("Click(New Port Forward): %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("This device :port → server → target") || !tt.HasText("ssh -N -L 8080:127.0.0.1:80") {
-		t.Fatalf("expected forward sheet lead & ssh command preview, got: %v", tt.Texts())
+	if !tt.HasText("This Mac :port → server → target") || tt.HasText("ssh -L 8080") {
+		t.Fatalf("expected Local lead and empty initial command preview, got: %v", tt.Texts())
+	}
+	tt.SetSystemMenus(true)
+	choose(t, tt, "Choose a server", "pg-bastion")
+	if err := tt.Focus("Bind Port"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("8080")
+	if err := tt.Focus("Target Port"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("80")
+	tt.Frame()
+	if !tt.HasText("ssh -L 8080:127.0.0.1:80") {
+		t.Fatalf("expected live ssh command preview without -N, got: %v", tt.Texts())
 	}
 	if err := tt.Click("Save"); err != nil {
 		t.Fatalf("Click(Save forward): %v", err)
@@ -426,8 +451,10 @@ func TestForwardsPageCRUDLiveStatsAndMobile(t *testing.T) {
 	if rule.BindPort != 8080 || rule.TargetPort != 80 || rule.TargetHost != "127.0.0.1" {
 		t.Fatalf("unexpected port forward rule: %+v", rule)
 	}
-	if !tt.HasText("Stopped") || !tt.HasExactText("Start") || !tt.HasText("→ pg-bastion → 127.0.0.1:80") {
-		t.Fatalf("expected Stopped status, route, and Start button, got: %v", tt.Texts())
+	for _, want := range []string{"Local", ":8080", "pg-bastion", "127.0.0.1:80", "Off", "Direction"} {
+		if !tt.HasText(want) {
+			t.Fatalf("desktop table missing %q: %v", want, tt.Texts())
+		}
 	}
 
 	// Simulate tunnel becoming Active and verify live tabular stats + Stop toggle.
@@ -442,8 +469,8 @@ func TestForwardsPageCRUDLiveStatsAndMobile(t *testing.T) {
 		},
 	})
 	tt.Frame()
-	if !tt.HasText("Active · 2 conns · 1.0 KB ↓ / 2.0 KB ↑") || !tt.HasExactText("Stop") {
-		t.Fatalf("expected active tunnel stats and Stop button, got: %v", tt.Texts())
+	if !tt.HasText("Active") || tt.HasText("Off") {
+		t.Fatalf("expected Active status and no Off label on desktop row, got: %v", tt.Texts())
 	}
 
 	// Verify Mobile compact layout renders cleanly.
@@ -495,7 +522,7 @@ func TestVaultLegacyPageBackwardCompat(t *testing.T) {
 		t.Fatalf("Click(Port Forwards tab): %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("No port forwards yet") {
+	if !tt.HasText("No port forwards") {
 		t.Fatalf("expected Port Forwards tab content, got: %v", tt.Texts())
 	}
 

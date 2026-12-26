@@ -56,25 +56,25 @@ func (c *controller) importDialog() {
 				if isCompact.Get() {
 					return ui.Current().SafeArea().Get().Top
 				}
-				return theme.S5
+				return theme.S6
 			}),
 			s.PaddingBottom(func() float32 {
 				if isCompact.Get() {
 					return ui.Current().SafeArea().Get().Bottom
 				}
-				return theme.S5
+				return theme.S6
 			}),
 			s.PaddingLeft(func() float32 {
 				if isCompact.Get() {
 					return ui.Current().SafeArea().Get().Left
 				}
-				return theme.S5
+				return theme.S6
 			}),
 			s.PaddingRight(func() float32 {
 				if isCompact.Get() {
 					return ui.Current().SafeArea().Get().Right
 				}
-				return theme.S5
+				return theme.S6
 			}),
 		)
 		panel.Style(
@@ -82,137 +82,153 @@ func (c *controller) importDialog() {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Px(640)
+				return s.Px(680)
 			}),
 			s.Height(func() s.Length {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Auto
+				return s.Px(540)
 			}),
 			s.MaxHeight(func() s.Length {
 				if isCompact.Get() {
 					return s.Fill
 				}
-				return s.Px(720)
+				return s.Px(540)
 			}),
+			s.MinHeight(func() float32 {
+				if isCompact.Get() {
+					return 0
+				}
+				return 540
+			}),
+			s.Background(theme.CSurfaceSolid),
+			s.Radius(func() float32 {
+				if isCompact.Get() {
+					return 0
+				}
+				return theme.RadiusCard
+			}),
+			s.BorderWidth(0.5),
+			s.BorderColor(theme.CHairlineSolid),
+			s.Shadow(s.BoxShadow{Y: 16, Blur: 60, Color: s.RGBA(0, 0, 0, 0.22)}),
 			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-			s.Enter(s.Opacity(0), s.Scale(0.96)),
-			s.Exit(s.Opacity(0), s.Scale(0.96)),
 		)
 
-		loc := c.app.Locale.Peek()
-		theme.Sheet(
-			c.app.TLoc(loc, i18n.KeyServersImportTitle),
-			c.app.TLoc(loc, i18n.KeyServersImportLead),
-			func() {
-				ui.ScrollView().Style(
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Shrink(0)).Children(func() {
+				ui.Row().Style(
 					s.Width(s.Fill),
-					s.Grow(1),
-					s.MinHeight(0),
-					s.MaxHeight(func() s.Length {
-						if isCompact.Get() {
-							return s.Fill
-						}
-						return s.Px(480)
-					}),
+					s.Height(theme.ToolbarBand),
+					s.PaddingX(theme.S5),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Shrink(0),
 				).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
-						ui.Show(func() bool { return c.importErr.Get() != "" }, func() {
-							ui.Row().Style(errorBannerStyle).Children(func() {
-								theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-								ui.Text(c.importErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-							})
+					ui.Text(func() string { return c.app.T(i18n.KeyServersImportTitle) }).Style(theme.FSheetTitle)
+				})
+				theme.Hairline(false)
+			})
+
+			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S5), s.Gap(theme.S4), s.When(theme.Compact, s.Padding(theme.S4), s.Gap(theme.S3))).Children(func() {
+					ui.Text(func() string { return c.app.T("servers.parity.importLeadExact") }).Style(theme.FBody, s.TextColor(s.Palette.Text), s.Width(s.Fill))
+
+					ui.Show(func() bool { return c.importErr.Get() != "" }, func() {
+						ui.Row().Style(errorBannerStyle).Children(func() {
+							theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+							ui.Text(c.importErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
 						})
+					})
 
-						ui.TextArea(c.importText).
-							Placeholder("Host prod-web\n  HostName 203.0.113.10\n  User ubuntu\n  Port 22").
-							Lines(4, 9).
-							Label("SSH Config").
-							Style(
-								s.Width(s.Fill),
-								s.Font("monospace"),
-								s.FontSize(theme.FontCode),
-								s.Radius(theme.RadiusLG),
-								s.Background(theme.CFill6),
-								s.BorderWidth(0.5),
-								s.BorderColor(theme.CFill8),
-							)
+					ui.TextArea(c.importText).
+						Placeholder("Host prod-web\n  HostName 203.0.113.10\n  User ubuntu\n  Port 22").
+						Lines(3, 5).
+						Label("SSH Config").
+						Style(
+							s.Width(s.Fill),
+							s.Font("monospace"),
+							s.FontSize(theme.FontCode),
+							s.Radius(theme.RadiusLG),
+							s.Background(theme.CFill6),
+							s.BorderWidth(0.5),
+							s.BorderColor(theme.CFill8),
+						)
 
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-							if canLoadLocalSSHConfig() {
-								theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersImportLoadFile), theme.IconFolderOpen, theme.ButtonSecondary, theme.ButtonSmall, c.loadLocalSSHConfig)
-							}
-							theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersImportPreview), theme.IconSearch, theme.ButtonSecondary, theme.ButtonSmall, c.parseImportPreview)
-						})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+						if canLoadLocalSSHConfig() {
+							theme.SmallButton(func() string { return c.app.T("servers.parity.useDefaultConfig") }, theme.ButtonSecondary, c.loadLocalSSHConfig)
+						}
+						theme.SmallButton(func() string { return c.app.T("servers.parity.importPreview") }, theme.ButtonSecondary, c.parseImportPreview)
+					})
 
-						theme.HelpText(c.app.TLoc(loc, i18n.KeyServersImportNote), false)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
+						ui.Text(func() string { return c.app.T(i18n.KeyServersImportNote) }).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+						ui.Text(func() string { return c.app.T("servers.parity.importKnownHostsNote") }).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+					})
 
-						ui.Show(func() bool { return len(c.importCandidates.Get()) > 0 }, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2), s.PaddingTop(theme.S2)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-									ui.Text(func() string {
-										cands := c.importCandidates.Get()
-										selCount := 0
-										for _, ic := range cands {
-											if ic.Selected.Get() {
-												selCount++
-											}
+					ui.Show(func() bool { return len(c.importCandidates.Get()) > 0 }, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3), s.PaddingTop(theme.S1)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
+								ui.Text(func() string {
+									cands := c.importCandidates.Get()
+									selCount := 0
+									for _, ic := range cands {
+										if ic.Selected.Get() {
+											selCount++
 										}
-										return c.app.Tf(i18n.KeyServersImportParsedCount, len(cands), selCount)
-									}).Style(theme.FBodyStrong)
+									}
+									return c.app.Tf(i18n.KeyServersImportParsedCount, len(cands), selCount)
+								}).Style(theme.FBodyStrong, s.TextColor(s.Palette.Text))
 
-									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
-										theme.SmallButton(func() string { return c.app.T(i18n.KeyCommonSelectAll) }, theme.ButtonGhost, func() {
-											for _, ic := range c.importCandidates.Peek() {
-												ic.Selected.Set(true)
-											}
-										})
-										theme.SmallButton(func() string { return c.app.T(i18n.KeyCommonDeselectAll) }, theme.ButtonGhost, func() {
-											for _, ic := range c.importCandidates.Peek() {
-												ic.Selected.Set(false)
-											}
-										})
+								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
+									theme.SmallButton(func() string { return c.app.T(i18n.KeyCommonSelectAll) }, theme.ButtonGhost, func() {
+										for _, ic := range c.importCandidates.Peek() {
+											ic.Selected.Set(true)
+										}
+									})
+									theme.SmallButton(func() string { return c.app.T(i18n.KeyCommonDeselectAll) }, theme.ButtonGhost, func() {
+										for _, ic := range c.importCandidates.Peek() {
+											ic.Selected.Set(false)
+										}
 									})
 								})
+							})
 
-								ui.For(c.importCandidates, func(ic importCandidate) *ui.Signal[bool] { return ic.Selected }, func(ic importCandidate) {
-									cand := ic
-									title := displayMachineName(cand.Machine)
-									flag := theme.Flag(title)
-									endpoint := formatEndpoint(cand.Machine, nil)
-									theme.Box(func() {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.When(theme.Compact, s.Direction(s.Vertical), s.Align(s.Start))).Children(func() {
-											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0), s.When(theme.Compact, s.Grow(0), s.Width(s.Fill))).Children(func() {
-												ui.Checkbox(cand.Selected, title)
-												if flag != "" {
-													ui.Text(flag).Style(s.FontSize(13), s.Shrink(0))
-												}
-											})
-											ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1), s.Shrink(0)).Children(func() {
-												if cand.Machine.ProxyCommand() != "" {
-													theme.Tag("ProxyCommand", theme.IconLink, theme.TagAccent)
-												}
-												if cand.Existing != nil {
-													theme.Tag(func() string { return c.app.T(i18n.KeyServersImportExists) }, "", theme.TagWarning)
-												} else {
-													theme.Tag(func() string { return c.app.T(i18n.KeyCommonReady) }, theme.IconCheck, theme.TagSuccess)
-												}
-											})
+							ui.For(c.importCandidates, func(ic importCandidate) *ui.Signal[bool] { return ic.Selected }, func(ic importCandidate) {
+								cand := ic
+								title := displayMachineName(cand.Machine)
+								flag := theme.Flag(title)
+								endpoint := formatEndpoint(cand.Machine, nil)
+								theme.CardChrome(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.When(theme.Compact, s.Direction(s.Vertical), s.Align(s.Start))).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Grow(1), s.MinWidth(0), s.When(theme.Compact, s.Grow(0), s.Width(s.Fill))).Children(func() {
+											ui.Checkbox(cand.Selected, title)
+											if flag != "" {
+												ui.Text(flag).Style(s.FontSize(13), s.Shrink(0))
+											}
 										})
-										ui.Text(endpoint).Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
-										c.importCredentials(cand)
+										ui.Text(func() string {
+											if cand.Existing != nil {
+												return c.app.T("servers.parity.importAlreadyExists")
+											}
+											return c.app.T(i18n.KeyCommonReady)
+										}).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted), s.Shrink(0))
 									})
-								})
+									ui.Text(endpoint).Style(theme.FCode, s.TextColor(s.Palette.TextMuted))
+									c.importCredentials(cand)
+								}, s.Padding(theme.S3), s.Radius(theme.RadiusLG))
 							})
 						})
 					})
 				})
-			},
-			func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(theme.S2), s.When(theme.Compact, s.Direction(s.Vertical), s.Align(s.Start))).Children(func() {
-					theme.HelpText(c.app.TLoc(loc, i18n.KeyServersImportFooterNote), false)
+			})
+
+			theme.Hairline(false)
+			ui.Column().Style(s.Width(s.Fill), s.PaddingLeft(theme.S5), s.PaddingRight(theme.S5), s.PaddingBottom(theme.S4), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Height(44), s.Align(s.Center), s.Gap(theme.S2), s.When(theme.Compact, s.Height(s.Auto), s.PaddingTop(theme.S2), s.Direction(s.Vertical), s.Align(s.Stretch))).Children(func() {
+					ui.Text(func() string { return c.app.T(i18n.KeyServersImportFooterNote) }).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+					ui.Box().Style(s.Grow(1), s.Height(1))
 					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.When(theme.Compact, s.Width(s.Fill))).Children(func() {
 						theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
 							c.importOpen.Set(false)
@@ -221,8 +237,8 @@ func (c *controller) importDialog() {
 							Style(s.When(theme.Compact, s.Grow(1)))
 					})
 				})
-			},
-		)
+			})
+		})
 	})
 }
 
@@ -296,7 +312,12 @@ func (c *controller) importCredentials(cand importCandidate) {
 	}
 	if old := cand.Existing; old != nil {
 		ui.Checkbox(cand.Replace, tr("Replace existing server", "替换原服务器"))
-		ui.Text(old.Name + " · " + formatEndpoint(*old, nil)).Style(theme.FHelp)
+		ui.Text(func() string {
+			if c.redaction.Get() != domain.RedactedNone {
+				return redactedText + " · " + redactedText
+			}
+			return old.Name + " · " + formatEndpoint(*old, nil)
+		}).Style(theme.FHelp)
 	}
 	if cmd := cand.Machine.ProxyCommand(); cmd != "" {
 		ui.Text(cmd).Style(theme.FCode)

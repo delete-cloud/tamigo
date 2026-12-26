@@ -109,29 +109,73 @@ func (c *controller) deleteSelected(list []domain.Machine) {
 }
 
 func (c *controller) selectionMenu(menu *ui.Menu, visible *ui.Memo[[]domain.Machine]) {
-	menu.Item(c.app.TPeek(i18n.KeyHomeOpenTerminals)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() { c.openSelected(visible.Peek()) })
-	menu.Item(c.app.TPeek(i18n.KeyHomeCopyAddresses)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() { c.copySelected(visible.Peek()) })
+	n := len(c.selectedIDs.Peek())
+	menu.Item(c.app.TfPeek("servers.parity.openTerminalCount", n)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() { c.openSelected(visible.Peek()) })
+	menu.Item(c.app.TfPeek("servers.parity.copyAddressesCount", n)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() { c.copySelected(visible.Peek()) })
 	menu.Separator()
-	menu.Item(c.app.TPeek(i18n.KeyServersDeleteSelected)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() { c.askDelete(visible.Peek()) })
+	menu.Item(c.app.TfPeek("servers.parity.deleteServersCount", n)).Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() { c.askDelete(visible.Peek()) })
+	menu.Separator()
+	menu.Item(c.app.TPeek(i18n.KeyCommonDeselectAll)).OnClick(func() { c.clearMultiSelect() })
 }
 
 // Row actions always target just that row, even when a batch is selected.
 func (c *controller) singleDeleteDialog(visible *ui.Memo[[]domain.Machine]) {
 	ui.DialogFor(c.singleDelete, func(id uuid.UUID, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(410), s.Padding(theme.S5), s.Gap(theme.S4), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
-		if m, ok := c.app.MachineByID(id); ok && c.redaction.Peek() == domain.RedactedNone {
-			ui.Text(displayMachineName(m)).Style(theme.FBodyStrong, s.SingleLine(true))
-		}
-		ui.Text(func() string { return c.app.T(i18n.KeyServersDeleteOnePrompt) }).Style(theme.FBody)
+		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S3), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusBox), s.BorderWidth(0.5), s.BorderColor(theme.CHairlineSolid))
+		ui.Text(func() string {
+			name := redactedText
+			if m, ok := c.app.MachineByID(id); ok && c.redaction.Get() == domain.RedactedNone {
+				name = displayMachineName(m)
+			}
+			return c.app.Tf("servers.parity.deleteOneTitle", name)
+		}).Style(theme.FBodyStrong, s.FontSize(14), s.TextColor(s.Palette.Text))
+		ui.Text(func() string { return c.app.T("servers.parity.deleteOneInformative") }).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted))
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
-			theme.Button(c.app.TPeek(i18n.KeyCommonCancel), theme.ButtonSecondary, func() { c.singleDelete.Set(uuid.Nil) })
-			theme.Button(c.app.TPeek(i18n.KeyServersConfirmDelete), theme.ButtonDanger, func() {
+			theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() { c.singleDelete.Set(uuid.Nil) })
+			theme.Button(func() string { return c.app.T(i18n.KeyCommonDelete) }, theme.ButtonDanger, func() {
 				if c.singleDelete.Peek() != id {
 					return
 				}
 				c.singleDelete.Set(uuid.Nil)
 				if !c.app.Locked.Peek() && slices.ContainsFunc(visible.Peek(), func(m domain.Machine) bool { return m.ID == id }) {
 					selection.DeleteConfirmed(c.app, []uuid.UUID{id})
+				}
+			})
+		})
+	})
+}
+
+func (c *controller) askConfirm(title, message, action string, destructive bool, onConfirm func()) {
+	c.confirmBox.Set(&serverConfirm{Title: title, Message: message, Action: action, Destructive: destructive, OnConfirm: onConfirm})
+}
+
+func (c *controller) confirmDialog() {
+	ui.DialogFor(c.confirmBox, func(item *serverConfirm, panel ui.Element) {
+		if item == nil {
+			return
+		}
+		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S3), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusBox), s.BorderWidth(0.5), s.BorderColor(theme.CHairlineSolid))
+		ui.Text(item.Title).Style(theme.FBodyStrong, s.FontSize(14), s.TextColor(s.Palette.Text))
+		if item.Message != "" {
+			ui.Text(item.Message).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted))
+		}
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.S2)).Children(func() {
+			theme.Button(func() string { return c.app.T(i18n.KeyCommonCancel) }, theme.ButtonSecondary, func() {
+				if c.confirmBox.Peek() == item {
+					c.confirmBox.Set(nil)
+				}
+			})
+			variant := theme.ButtonPrimary
+			if item.Destructive {
+				variant = theme.ButtonDanger
+			}
+			theme.Button(item.Action, variant, func() {
+				if c.confirmBox.Peek() != item {
+					return
+				}
+				c.confirmBox.Set(nil)
+				if item.OnConfirm != nil {
+					item.OnConfirm()
 				}
 			})
 		})

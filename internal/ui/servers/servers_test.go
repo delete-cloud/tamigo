@@ -132,8 +132,8 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("Focus(Server tags): %v", err)
 	}
 	tt.Type("web, tokyo")
-	if err := tt.Click("ADVANCED"); err != nil {
-		t.Fatalf("Click(ADVANCED): %v", err)
+	if err := tt.Click("Advanced"); err != nil {
+		t.Fatalf("Click(Advanced): %v", err)
 	}
 	tt.Frame()
 	if err := tt.Focus("SFTP Start Directory"); err != nil {
@@ -174,10 +174,18 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 	})
 	tt.Frame()
 
-	for _, want := range []string{"🇯🇵", "JP prod-tokyo-01", "root@203.0.113.10", "Production", "#web", "42%", "78%", "91%"} {
+	for _, want := range []string{"🇯🇵", "JP prod-tokyo-01", "203.0.113.10", "Production", "42%", "78%", "91%"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected desktop table to contain %q, got %v", want, tt.Texts())
 		}
+	}
+	for _, hdr := range []string{"Name", "Address", "Net ↑ ↓"} {
+		if !tt.HasExactText(hdr) {
+			t.Fatalf("missing header %q", hdr)
+		}
+	}
+	if tt.HasExactText("Actions") || tt.HasExactText("ADDRESS") {
+		t.Fatal("old headers present")
 	}
 
 	// Quick launch Terminal, SFTP, and Monitor icon buttons.
@@ -193,8 +201,8 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 		t.Fatalf("unexpected TerminalRequests: %+v", termReqs)
 	}
 
-	if err := tt.Click("SFTP"); err != nil {
-		t.Fatalf("Click(SFTP): %v", err)
+	if err := tt.Click("Files"); err != nil {
+		t.Fatalf("Click(Files): %v", err)
 	}
 	tt.Frame()
 	if app.ActiveRoute.Peek() != state.RouteFiles {
@@ -226,8 +234,12 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 	// Back to desktop, open Edit via EditorHost, verify dirty-close guard, then save ProxyCommand.
 	tt.Resize(1280, 820)
 	tt.Frame()
-	if err := tt.Click("Edit"); err != nil {
-		t.Fatalf("Click(Edit): %v", err)
+	tt.SetSystemMenus(true)
+	if err := tt.RightClick("JP prod-tokyo-01"); err != nil {
+		t.Fatalf("RightClick(JP prod-tokyo-01): %v", err)
+	}
+	if err := tt.ChooseMenuItem("Edit…"); err != nil {
+		t.Fatalf("ChooseMenuItem(Edit…): %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("Edit Server") {
@@ -262,14 +274,17 @@ func TestServersPageEditorHostCRUDValidationLaunchAndResponsive(t *testing.T) {
 	}
 
 	// Delete server.
-	if err := tt.Click("Delete"); err != nil {
-		t.Fatalf("Click(Delete): %v", err)
+	if err := tt.RightClick("JP prod-tokyo-01"); err != nil {
+		t.Fatalf("RightClick for delete: %v", err)
+	}
+	if err := tt.ChooseMenuItem("Delete…"); err != nil {
+		t.Fatalf("ChooseMenuItem(Delete…): %v", err)
 	}
 	tt.Frame()
-	if len(app.Machines.Peek()) != 1 {
-		t.Fatal("deleted before confirmation")
+	if len(app.Machines.Peek()) != 1 || !tt.HasText("Delete JP prod-tokyo-01?") {
+		t.Fatalf("expected single delete confirmation, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("Confirm Delete"); err != nil {
+	if err := tt.Click("Delete"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -392,8 +407,8 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 		t.Fatalf("import sheet did not open; texts=%v", tt.Texts())
 	}
 
-	if err := tt.Click("Preview Hosts"); err != nil {
-		t.Fatalf("Click(Preview Hosts empty): %v", err)
+	if err := tt.Click("Preview"); err != nil {
+		t.Fatalf("Click(Preview empty): %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("SSH config text is empty") {
@@ -406,8 +421,8 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 	tt.Type("Host *\n  ServerAliveInterval 30\nHost edge-lon\n  HostName 198.51.100.7\n  User ubuntu\n  Port 2200\nHost bastion-nyc\n  HostName 198.51.100.8\n  User ops\n  ProxyCommand ssh -W %h:%p jump\n")
 	tt.Frame()
 
-	if err := tt.Click("Preview Hosts"); err != nil {
-		t.Fatalf("Click(Preview Hosts): %v", err)
+	if err := tt.Click("Preview"); err != nil {
+		t.Fatalf("Click(Preview): %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("Parsed 2 host(s) · 2 selected") || !tt.HasText("edge-lon") || !tt.HasText("bastion-nyc") {
@@ -417,7 +432,7 @@ func TestServersSearchGroupFilterAndSSHConfigImport(t *testing.T) {
 	// Font metrics can put the second host's consent below the scroll viewport.
 	// Scroll from the preview action, leaving the actual checkbox click intact.
 	const consent = "Allow this command when connecting"
-	preview, ok := tt.Find("Preview Hosts")
+	preview, ok := tt.Find("Preview")
 	if !ok {
 		t.Fatal("missing preview action")
 	}

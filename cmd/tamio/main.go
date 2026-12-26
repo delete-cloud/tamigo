@@ -161,7 +161,85 @@ func buildRootViewWithHooks(st *state.AppState, syncSystemTheme bool, winRef **m
 				})
 			})
 		}
+		if hooks.onLocaleChange != nil {
+			ui.Watch(st.Locale.Get, func(loc, prev i18n.Locale) {
+				if prev != "" {
+					hooks.onLocaleChange(loc)
+				}
+			})
+		}
 		app.Shell(st, pages)
+	}
+}
+
+func buildAppMenuCallbacks(st *state.AppState, winFn func() *mygo.Window, loc i18n.Locale) appMenuCallbacks {
+	win := func() *mygo.Window {
+		if winFn == nil {
+			return nil
+		}
+		return winFn()
+	}
+	showWin := func() {
+		showMainWindow(win())
+	}
+	return appMenuCallbacks{
+		locale: loc,
+		onNewLocalTerminal: func() {
+			st.OpenLocalTerminal()
+			showWin()
+		},
+		onNewServer: func() {
+			// Global overlay editor from any route (EditorHost), never DuplicateMachine
+			// or a forced navigation to Servers.
+			st.OpenServerEditor(nil)
+			showWin()
+		},
+		onOpenTerminals: func() {
+			app.RequestOpenTerminals()
+			showWin()
+		},
+		onOpenSettings: func() {
+			st.Navigate(state.RouteSettings)
+			showWin()
+		},
+		onOpenBackup: func() {
+			st.OpenSettingsTab("backup")
+			showWin()
+		},
+		onOpenMCP: func() {
+			st.OpenSettingsTab("mcp")
+			showWin()
+		},
+		onCheckUpdates: func() {
+			st.OpenSettingsTab("about")
+			st.CheckForUpdates(false)
+			showWin()
+		},
+		onToggleSidebar: func() {
+			st.ToggleSidebar()
+			showWin()
+		},
+		onFind: func() {
+			theme.FocusSearchRequests.Update(func(n int) int { return n + 1 })
+		},
+		onToggleSnippets: func() {
+			theme.ToggleSnippetPanelRequests.Update(func(n int) int { return n + 1 })
+		},
+		onMainWindow: func() {
+			showWin()
+		},
+		onNavigate: func(route state.Route) {
+			st.Navigate(route)
+			showWin()
+		},
+		// Cmd+W / Close Window closes the main window via Window.Close(), which
+		// fires OnClose -> handleMainWindowClose (background keep-alive hides it
+		// instead of quitting) and never touches open terminal tabs.
+		onCloseWindow: func() {
+			if w := win(); w != nil {
+				w.Close()
+			}
+		},
 	}
 }
 
@@ -276,37 +354,7 @@ func main() {
 		keepAlive := shouldKeepAliveOnClose(runtime.GOOS, tray != nil)
 
 		if isDesktopOS(runtime.GOOS) {
-			mygo.App.SetMenu(buildDesktopAppMenu(runtime.GOOS, appMenuCallbacks{
-				onNewLocalTerminal: onNewLocalTerminal,
-				onNewServer: func() {
-					st.Navigate(state.RouteServers)
-					servers.OpenEditor(st, nil)
-					showMainWindow(mainWin)
-				},
-				onOpenSettings:  onOpenSettings,
-				onCheckUpdates:  onCheckUpdates,
-				onToggleSidebar: st.ToggleSidebar,
-				onNavigate: func(route state.Route) {
-					st.Navigate(route)
-					showMainWindow(mainWin)
-				},
-				onCloseTabOrWindow: func() {
-					if st.ActiveRoute.Peek() == state.RouteTerminal {
-						termCtrl := terminal.Shared(st)
-						if tab := termCtrl.ActiveTab(); tab != nil {
-							termCtrl.RequestCloseTab(tab.ID)
-							return
-						}
-					}
-					if mainWin != nil {
-						if keepAlive {
-							mainWin.Hide()
-						} else {
-							mainWin.Close()
-						}
-					}
-				},
-			}))
+			mygo.App.SetMenu(buildDesktopAppMenu(runtime.GOOS, buildAppMenuCallbacks(st, func() *mygo.Window { return mainWin }, st.Locale.Peek())))
 		}
 
 		if keepAlive {
@@ -349,6 +397,9 @@ func main() {
 				hooks.onTraySync = func(snap traySnapshot) {
 					tray.SetMenu(mygo.NewMenu(buildTrayMenuItems(snap, trayCB)))
 				}
+			}
+			hooks.onLocaleChange = func(loc i18n.Locale) {
+				mygo.App.SetMenu(buildDesktopAppMenu(runtime.GOOS, buildAppMenuCallbacks(st, func() *mygo.Window { return mainWin }, loc)))
 			}
 		}
 

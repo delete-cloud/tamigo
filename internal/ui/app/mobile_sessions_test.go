@@ -86,9 +86,34 @@ func TestMobileSessionsSameHost(t *testing.T) {
 		}
 	}
 	click("Sessions")
-	click("Close Right Pane box")
-	click("Close Monitor box")
-	click("Close host-a #1")
+	swipeOpenRow := func(anchor string) {
+		t.Helper()
+		tt.SetReduceMotion(true)
+		r, ok := tt.Find(anchor)
+		if !ok {
+			t.Fatalf("session row anchor %q missing", anchor)
+		}
+		startX := r.X + r.W*0.5
+		if startX < 280 {
+			startX = 280
+		}
+		p := ui.Point{X: startX, Y: r.Center().Y}
+		tt.FingerDown(p)
+		for i := 1; i <= 4; i++ {
+			tt.Advance(16 * time.Millisecond)
+			tt.FingerMove(ui.Point{X: p.X - 120*float32(i)/4, Y: p.Y})
+			tt.Frame()
+		}
+		tt.Advance(60 * time.Millisecond)
+		tt.FingerUp(ui.Point{X: p.X - 120, Y: p.Y})
+		mnavParityTestSettle(tt)
+	}
+	swipeOpenRow("Right Pane")
+	click("Close")
+	swipeOpenRow("box")
+	click("Close")
+	swipeOpenRow("tab-a")
+	click("Close")
 	click("Close")
 	if !slices.Equal(tc.Tabs.Peek(), []*terminal.Tab{b}) || len(st.OpenMonitorIDs.Peek()) != 0 ||
 		fc.Right.MachineID.Peek() != uuid.Nil || fc.Left.MachineID.Peek() != id {

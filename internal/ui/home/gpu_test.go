@@ -363,33 +363,88 @@ func TestHomeCardsShowGPUsSideBySideAndHideUndetected(t *testing.T) {
 	})
 
 	tt := renderHome(app, 1280, 800, false)
-	defer tt.Close()
 	tt.SetScale(2)
 	tt.Frame()
 
-	texts := tt.Texts()
-	if n := countPrefix(texts, "GPU ×"); n != 2 {
-		t.Fatalf("want GPU sections on exactly the 2 GPU hosts, got %d in %q", n, texts)
+	// Desktop cards keep a clean Tamio face; GPU and workload details live in the Inspector.
+	if n := countPrefix(tt.Texts(), "GPU ×"); n != 0 {
+		t.Fatalf("desktop card face must not render GPU strips, got %d in %q", n, tt.Texts())
 	}
-	mustHaveTexts(t, tt, "home cards",
-		"GPU ×4", "GPU ×8",
-		"59% · 102.0/240.0 GiB · 71°C", // avg of the 3 known GPUs; the unknown one is left out
-		"88%", "64°", "40/80G", "—",
-		"train-dread-r6", "62% · ETA 1h 12m",
-		"eval-a10-20m", "Waiting · 0%",
-		"+1 more",
+	mustNotHaveTexts(t, tt, "clean desktop face", "train-dread-r6", "#0")
+
+	id0 := ms[0].ID
+	app.SelectMachine(&id0)
+	tt.Frame()
+	mustHaveTexts(t, tt, "inspector GPU host 0",
+		"NVIDIA GPU · CUDA 12.6",
+		"H100 80GB HBM3",
+		"88%", "76%", "12%", "—",
+		"40.0/80.0 GiB", "64°C · Fan 35%",
+		"train-dread-r6", "62%", "12.4M / 20.0M games",
+		"eval-a10-20m", "Waiting", "Evaluation",
+		"export", "Completed",
 	)
-	for _, label := range []string{"GPU 0, 88%, 40.0/80.0 GiB, 64°C", "GPU 3, —", "GPU 7, 75%, 4.0/22.5 GiB, 50°C"} {
-		if _, ok := tt.AccessNamed(label); !ok {
-			t.Fatalf("missing GPU tile %q", label)
-		}
+
+	id1 := ms[1].ID
+	app.SelectMachine(&id1)
+	tt.Frame()
+	if n := countPrefix(tt.Texts(), "#"); n != 8 {
+		t.Fatalf("want all 8 GPU rows in inspector, got %d", n)
 	}
-	// Eight GPUs use the dense tiles: no per-tile index or VRAM caption.
-	if strings.Count(strings.Join(texts, "\n"), "#0") != 1 {
-		t.Fatalf("dense 8-GPU card must not show tile indexes: %q", texts)
+	mustHaveTexts(t, tt, "inspector GPU host 1", "A10")
+
+	id2 := ms[2].ID
+	app.SelectMachine(&id2)
+	tt.Frame()
+	mustNotHaveTexts(t, tt, "inspector non-GPU host", "#0", "train-dread-r6")
+	if n := countPrefix(tt.Texts(), "#"); n != 0 {
+		t.Fatalf("non-GPU host must not show GPU rows, got %d", n)
 	}
-	assertRetinaPNGInternal(t, tt, 2560, 1600)
 	assertCleanReactivity(t, tt)
+	tt.Close()
+
+	// Compact cards keep Tamio's clean face; GPU/workload details live in the compact inspector.
+	app.SelectMachine(nil)
+	ct := renderHome(app, 390, 2400, false)
+	defer ct.Close()
+	ct.SetScale(2)
+	ct.Frame()
+	ct.Frame()
+
+	texts := ct.Texts()
+	if n := countPrefix(texts, "GPU ×"); n != 0 {
+		t.Fatalf("compact card face must not render GPU strips, got %d in %q", n, texts)
+	}
+	mustHaveTexts(t, ct, "compact live gauges", "CPU", "MEM", "DISK")
+	mustNotHaveTexts(t, ct, "clean compact face", "#0", "train-dread-r6", "eval-a10-20m")
+
+	app.SelectMachine(&id0)
+	ct.Frame()
+	ct.Advance(500 * time.Millisecond)
+	ct.Frame()
+	mustHaveTexts(t, ct, "compact inspector GPU host 0",
+		"NVIDIA GPU · CUDA 12.6",
+		"train-dread-r6", "eval-a10-20m",
+	)
+
+	app.SelectMachine(&id1)
+	ct.Frame()
+	ct.Advance(100 * time.Millisecond)
+	ct.Frame()
+	if n := countPrefix(ct.Texts(), "#"); n != 8 {
+		t.Fatalf("want all 8 GPU rows in compact inspector, got %d", n)
+	}
+
+	app.SelectMachine(&id2)
+	ct.Frame()
+	ct.Advance(100 * time.Millisecond)
+	ct.Frame()
+	mustNotHaveTexts(t, ct, "compact inspector non-GPU host", "train-dread-r6")
+
+	app.SelectMachine(nil)
+	ct.Frame()
+	assertRetinaPNGInternal(t, ct, 780, 4800)
+	assertCleanReactivity(t, ct)
 }
 
 func TestGPUAndWorkloadRowsUpdateInPlaceOnSameKey(t *testing.T) {
@@ -407,9 +462,8 @@ func TestGPUAndWorkloadRowsUpdateInPlaceOnSameKey(t *testing.T) {
 	app.SelectMachine(&idCopy) // card + inspector both on screen
 
 	tt := renderHome(app, 1280, 800, false)
-	defer tt.Close()
 	tt.Frame()
-	mustHaveTexts(t, tt, "before", "88%", "62% · ETA 1h 12m", "12.4M / 20.0M games")
+	mustHaveTexts(t, tt, "before", "88%", "62%", "12.4M / 20.0M games")
 
 	gpuBefore, wlBefore := rowBuilds.gpu.Load(), rowBuilds.workload.Load()
 
@@ -425,8 +479,8 @@ func TestGPUAndWorkloadRowsUpdateInPlaceOnSameKey(t *testing.T) {
 	})
 	tt.Frame()
 
-	mustHaveTexts(t, tt, "after same-key update", "42%", "97%", "70% · ETA 50m", "14.0M / 20.0M games", "Training · train", "83°C · Fan 35%")
-	mustNotHaveTexts(t, tt, "after same-key update", "88%", "62% · ETA 1h 12m", "Training · selfplay")
+	mustHaveTexts(t, tt, "after same-key update", "42%", "97%", "70%", "14.0M / 20.0M games", "Training · train", "83°C · Fan 35%")
+	mustNotHaveTexts(t, tt, "after same-key update", "88%", "62%", "Training · selfplay")
 	if got := rowBuilds.gpu.Load() - gpuBefore; got != 0 {
 		t.Fatalf("same-key GPU update rebuilt %d rows; ForStore rows must be kept", got)
 	}
@@ -434,17 +488,63 @@ func TestGPUAndWorkloadRowsUpdateInPlaceOnSameKey(t *testing.T) {
 		t.Fatalf("same-key workload update rebuilt %d rows; ForStore rows must be kept", got)
 	}
 
-	// A third GPU is a new key: only its rows are built (card tile + inspector row).
+	// A third GPU is a new key: only its inspector row is built on desktop.
 	next = append(next, knownGPU("GPU-2", "NVIDIA H100", 5, 1024, 81920, 40))
 	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
 		mid: gpuStatus(mid, gpuTestNow.Add(4*time.Second), next, w),
 	})
 	tt.Frame()
-	if got := rowBuilds.gpu.Load() - gpuBefore; got != 2 {
-		t.Fatalf("adding one GPU built %d rows, want 2 (card tile + inspector row)", got)
+	if got := rowBuilds.gpu.Load() - gpuBefore; got != 1 {
+		t.Fatalf("adding one GPU on desktop built %d rows, want 1 (inspector row only)", got)
 	}
-	mustHaveTexts(t, tt, "after new GPU", "GPU ×3")
+	mustHaveTexts(t, tt, "after new GPU", "#2")
 	assertCleanReactivity(t, tt)
+	tt.Close()
+
+	// Clean compact cards build no GPU/workload rows; compact inspector updates them in place.
+	app.SelectMachine(nil)
+	ct := renderHome(app, 390, 2400, false)
+	defer ct.Close()
+	ct.Frame()
+	ct.Frame()
+	cGPU, cWL := rowBuilds.gpu.Load(), rowBuilds.workload.Load()
+	next[2].Utilization.GPUUtil = 55
+	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
+		mid: gpuStatus(mid, gpuTestNow.Add(6*time.Second), next, w),
+	})
+	ct.Frame()
+	if got := rowBuilds.gpu.Load() - cGPU; got != 0 {
+		t.Fatalf("same-key update on clean compact card rebuilt %d GPU rows, want 0", got)
+	}
+	if got := rowBuilds.workload.Load() - cWL; got != 0 {
+		t.Fatalf("same-key update on clean compact card rebuilt %d workload rows, want 0", got)
+	}
+
+	app.SelectMachine(&idCopy)
+	ct.Frame()
+	ct.Advance(500 * time.Millisecond)
+	ct.Frame()
+	cGPU, cWL = rowBuilds.gpu.Load(), rowBuilds.workload.Load()
+	next[2].Utilization.GPUUtil = 61
+	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
+		mid: gpuStatus(mid, gpuTestNow.Add(7*time.Second), next, w),
+	})
+	ct.Frame()
+	if got := rowBuilds.gpu.Load() - cGPU; got != 0 {
+		t.Fatalf("same-key compact inspector GPU update rebuilt %d rows", got)
+	}
+	if got := rowBuilds.workload.Load() - cWL; got != 0 {
+		t.Fatalf("same-key compact inspector workload update rebuilt %d rows", got)
+	}
+	next = append(next, knownGPU("GPU-3", "NVIDIA H100", 10, 2048, 81920, 42))
+	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
+		mid: gpuStatus(mid, gpuTestNow.Add(8*time.Second), next, w),
+	})
+	ct.Frame()
+	if got := rowBuilds.gpu.Load() - cGPU; got != 1 {
+		t.Fatalf("adding one GPU in compact inspector built %d rows, want 1", got)
+	}
+	assertCleanReactivity(t, ct)
 }
 
 func TestWorkloadsAndGPUsAgeWithoutNewSamples(t *testing.T) {
@@ -454,27 +554,39 @@ func TestWorkloadsAndGPUsAgeWithoutNewSamples(t *testing.T) {
 	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
 		mid: gpuStatus(mid, gpuTestNow, []domain.GPUUnit{knownGPU("GPU-0", "NVIDIA H100", 88, 40960, 81920, 64)}, trainingWorkload(gpuTestNow)),
 	})
+	idCopy := mid
+	app.SelectMachine(&idCopy)
 	tt := renderHome(app, 1280, 800, false)
 	defer tt.Close()
 	tt.Frame()
-	mustHaveTexts(t, tt, "fresh", "62% · ETA 1h 12m", "GPU", "H100", "88%", "40.0/80.0 GiB", "64°C")
-	mustNotHaveTexts(t, tt, "fresh", "Stale")
+	mustHaveTexts(t, tt, "fresh", "H100", "88%", "40.0/80.0 GiB", "64°C · Fan 35%", "62%", "Training · selfplay")
+	if tt.HasText("Stale") {
+		t.Fatalf("fresh GPU/workload must not show stale badge: %q", tt.Texts())
+	}
 	wlBefore := rowBuilds.workload.Load()
 
 	tt.Advance(time.Minute) // graphics older than 45 s
-	mustHaveTexts(t, tt, "graphics aged", "Stale", "62% · ETA 1h 12m")
+	if !tt.HasText("Stale ·") {
+		t.Fatalf("aged GPU must show stale tag, got %q", tt.Texts())
+	}
+	mustHaveTexts(t, tt, "graphics aged", "62%")
+	mustNotHaveTexts(t, tt, "graphics aged (workload not stale yet)", "Stale")
 
 	tt.Advance(5 * time.Minute) // heartbeat older than 5 min
-	mustHaveTexts(t, tt, "heartbeat aged", "Stale · 62%")
-	mustNotHaveTexts(t, tt, "heartbeat aged", "62% · ETA 1h 12m")
+	mustHaveTexts(t, tt, "heartbeat aged", "Stale", "62%")
+	mustNotHaveTexts(t, tt, "heartbeat aged", "Running")
+	if !tt.HasText("Stale ·") {
+		t.Fatalf("aged GPU stale tag must remain, got %q", tt.Texts())
+	}
 	if got := rowBuilds.workload.Load() - wlBefore; got != 0 {
 		t.Fatalf("aging rebuilt %d workload rows", got)
 	}
 	assertCleanReactivity(t, tt)
 
-	// Without GPUs or workloads anywhere, the freshness clock stops ticking.
+	// Without GPUs or workloads anywhere, GPU and workload sections disappear.
 	app.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{mid: gpuStatus(mid, gpuTestNow, nil)})
 	tt.Frame()
+	mustNotHaveTexts(t, tt, "cleared", "#0", "train-dread-r6")
 	if n := countPrefix(tt.Texts(), "GPU ×"); n != 0 {
 		t.Fatalf("GPU section must hide once GPUs are gone, got %d", n)
 	}
@@ -546,21 +658,20 @@ func TestInspectorGPUWorkloadsZhCNOnNarrowPhone(t *testing.T) {
 	tt.SetScale(2)
 	tt.Frame()
 
-	// Phone card: names truncate inside the 360pt window.
-	if r, ok := tt.Find(long.Name); !ok || r.X+r.W > 360+0.5 {
-		t.Fatalf("long workload name overflows the phone card: %+v %v", r, ok)
-	}
-	mustHaveTexts(t, tt, "phone card en", "62% · ETA 1h 12m")
+	// Clean phone card keeps live gauges and leaves workload names/ETAs to the inspector.
+	mustHaveTexts(t, tt, "phone card en gauges", "CPU", "MEM", "DISK")
+	mustNotHaveTexts(t, tt, "clean phone card en", long.Name, "62% · ETA 1h 12m")
 
 	// Live switch to Chinese, then open the server's details.
 	app.Locale.Set(i18n.LocaleZHCN)
 	tt.Frame()
-	mustHaveTexts(t, tt, "phone card zh", "62% · 剩余 1小时12分")
+	mustNotHaveTexts(t, tt, "clean phone card zh", long.Name, "62% · 剩余 1小时12分")
 
 	idCopy := mid
 	app.SelectMachine(&idCopy)
 	tt.Frame()
 	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
 	mustHaveTexts(t, tt, "phone inspector zh",
 		"NVIDIA GPU · CUDA 12.6", "更新于 刚刚", "RTX 3050 Ti Laptop", "温度", "64°C · 风扇 35%",
 		"任务", "运行中", "训练 · selfplay", "使用权", "kina 占用中",
@@ -667,11 +778,12 @@ func TestWorkloadWithoutCountNeverShowsZeroProgress(t *testing.T) {
 	mustHaveTexts(t, tt, "monitor, no count", "WORKLOADS", "eval-a10-20m", "Running", "— / 400 games", "Progress 20s ago · Heartbeat just now")
 	mustNotHaveTexts(t, tt, "monitor, no count", "0%", "0 / 400 games", "5.00 games/s")
 
+	app.SelectMachine(&mid)
 	home := renderHome(app, 1280, 800, false)
 	defer home.Close()
 	home.Frame()
-	mustHaveTexts(t, home, "card, no count", "eval-a10-20m", "Running")
-	mustNotHaveTexts(t, home, "card, no count", "0%", "Running · 0%")
+	mustHaveTexts(t, home, "inspector, no count", "eval-a10-20m", "Running", "— / 400 games")
+	mustNotHaveTexts(t, home, "inspector, no count", "0%", "0 / 400 games")
 
 	// The job now reports an explicit zero: the same rows show 0%.
 	wlBefore := rowBuilds.workload.Load()
@@ -681,7 +793,7 @@ func TestWorkloadWithoutCountNeverShowsZeroProgress(t *testing.T) {
 	tt.Frame()
 	home.Frame()
 	mustHaveTexts(t, tt, "monitor, explicit zero", "0%", "0 / 400 games")
-	mustHaveTexts(t, home, "card, explicit zero", "0% · ETA 10m")
+	mustHaveTexts(t, home, "inspector, explicit zero", "0%", "0 / 400 games")
 	if got := rowBuilds.workload.Load() - wlBefore; got != 0 {
 		t.Fatalf("count becoming known rebuilt %d workload rows", got)
 	}
@@ -720,8 +832,8 @@ func (r *cutRecorder) assertWhole(t *testing.T, where string, names ...string) {
 }
 
 // The 320pt phone is the narrowest supported width: VRAM totals, rates,
-// ETAs and models must read whole there in both languages, on the home
-// card (one GPU, the common case), in the Inspector and on Monitor.
+// ETAs and models must read whole there in both languages, in the phone
+// Inspector and on Monitor, while the default card face stays clean.
 func TestNarrowPhoneKeepsTotalsRatesAndETAWhole(t *testing.T) {
 	cuts := watchCuts(t)
 	for _, loc := range []i18n.Locale{i18n.LocaleEN, i18n.LocaleZHCN} {
@@ -749,17 +861,15 @@ func TestNarrowPhoneKeepsTotalsRatesAndETAWhole(t *testing.T) {
 				ms[1].ID: gpuStatus(ms[1].ID, gpuTestNow, laptop, eval),
 			})
 
-			// Home: the single-GPU card shows its model once and its values once.
+			// Home default compact card stays clean of GPU strips and workload digests.
 			cuts.reset()
 			home := renderHome(app, 320, 640, loc == i18n.LocaleZHCN)
 			defer home.Close()
 			home.Frame()
 			home.Frame()
-			cuts.assertWhole(t, "320 home", "card-model", "card-vram", "card-temp")
+			mustHaveTexts(t, home, "320 clean home gauges", "CPU", "MEM", "DISK")
+			mustNotHaveTexts(t, home, "320 clean home", "RTX 3050 Ti Laptop", "GPU ×1", "GPU ×3")
 			dumpPNG(t, home.Image(), "-home")
-			mustHaveTexts(t, home, "320 home single GPU", "RTX 3050 Ti Laptop", "72%", "2.9/4.0 GiB", "64°C")
-			// No digest repeating the single GPU's own values.
-			mustNotHaveTexts(t, home, "320 home single GPU", "72% · 2.9/4.0 GiB · 64°C", "GPU ×1")
 
 			for _, m := range ms {
 				id := m.ID
@@ -772,6 +882,9 @@ func TestNarrowPhoneKeepsTotalsRatesAndETAWhole(t *testing.T) {
 				cuts.assertWhole(t, "320 inspector "+m.Name,
 					"gpu-count", "gpu-avg-util", "gpu-vram", "gpu-max-temp", "gpu-model", "gpu-temp",
 					"workload-rate", "workload-eta", "workload-peak", "workload-counts")
+				if m.ID == ms[1].ID {
+					mustHaveTexts(t, home, "inspector laptop model", "RTX 3050 Ti Laptop", "2.9/4.0")
+				}
 				dumpPNG(t, home.Image(), "-inspector-"+m.Name)
 				app.SelectMachine(nil)
 				home.Frame()
@@ -789,9 +902,6 @@ func TestNarrowPhoneKeepsTotalsRatesAndETAWhole(t *testing.T) {
 				assertCleanReactivity(t, mon)
 				dumpPNG(t, mon.Image(), "-monitor-"+m.Name)
 				mon.Close()
-			}
-			if loc == i18n.LocaleZHCN {
-				mustHaveTexts(t, home, "zh values", "RTX 3050 Ti Laptop")
 			}
 			assertCleanReactivity(t, home)
 		})

@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,6 +132,9 @@ func TestSidebarQuickCloseAndCloseAll(t *testing.T) {
 			t.Errorf("foreground monitor temporarily switched to %v", mid)
 		}
 	})
+	if err := tt.Hover("tab-a"); err != nil {
+		t.Fatal(err)
+	}
 	if err := tt.Click("Close tab a"); err != nil {
 		t.Fatal(err)
 	}
@@ -162,6 +166,11 @@ func TestSidebarSingleCloseCancelAndReplacement(t *testing.T) {
 	tt.Frame()
 	click := func(label string) {
 		t.Helper()
+		if suffix, ok := strings.CutPrefix(label, "Close tab "); ok {
+			if err := tt.Hover("tab-" + suffix); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -205,6 +214,9 @@ func TestSidebarCloseDoesNotTouchSameHostReplacements(t *testing.T) {
 	tt := ui.NewTester(func() { app.Shell(st, stubPages()) }, 1280, 820)
 	defer tt.Close()
 	tt.Frame()
+	if err := tt.Hover("host-a"); err != nil {
+		t.Fatal(err)
+	}
 	if err := tt.Click("Close host-a"); err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +300,9 @@ func TestSidebarUsesFocusedFilePane(t *testing.T) {
 					t.Fatal("remaining file pane did not receive focus")
 				}
 			} else {
+				if err := tt.Hover("server-B"); err != nil {
+					t.Fatal(err)
+				}
 				click("Close server-B", 0)
 				if st.ActiveRoute.Peek() != state.RouteFiles || fc.Right.MachineID.Peek() != a || fc.Left.MachineID.Peek() != uuid.Nil {
 					t.Fatal("background close must keep A in foreground")

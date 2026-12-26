@@ -24,6 +24,14 @@ type RendererCallbacks struct {
 	OnDirChange func(dir string)
 	OnTitle     func(title string)
 	OnExit      func(code int)
+	// OnZoom reports terminal zoom gestures/keybinds (⌘=/⌘-/⌘0, Ctrl/⌘+wheel).
+	// Returning handled in RendererFactory options stops the plugin from also
+	// mutating its font directly; steps/reset are forwarded to the controller.
+	OnZoom func(steps int, reset bool)
+	// OnSearch reports live search match counts from the terminal emulator.
+	OnSearch func(st TerminalSearchStatus)
+	// ContextMenu appends Tamigo's items after the emulator's built-in menu items.
+	ContextMenu func(m *ui.Menu)
 }
 
 // TerminalRenderer abstracts Desktop (Ghostty GPU) and Mobile (offline WebView)
@@ -51,3 +59,26 @@ type PreferencesApplier interface {
 // RendererFactory creates a TerminalRenderer bound to conn.
 // Defaults to newPlatformRenderer; injectable in headless unit tests.
 type RendererFactory func(conn PTYConn, cb RendererCallbacks) (TerminalRenderer, error)
+
+// TextPaster is optionally implemented by renderers that expose a protected
+// paste path (bracketed paste + paste protection) for programmatic text pastes.
+type TextPaster interface {
+	PasteText(text string) error
+}
+
+// TerminalSearchStatus mirrors Ghostty's find status without binding callers
+// to plugin types.
+type TerminalSearchStatus struct {
+	Text            string
+	Total, Selected int
+	Searching       bool
+}
+
+// TerminalSearcher is optionally implemented by renderers with native scrollback search.
+type TerminalSearcher interface {
+	Search(text string)
+	SearchNext()
+	SearchPrevious()
+	EndSearch()
+	SearchStatus() TerminalSearchStatus
+}

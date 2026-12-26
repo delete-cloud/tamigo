@@ -200,10 +200,12 @@ var gpuCaptionStyle = s.Of(
 	s.Shrink(0),
 )
 
-// renderCardGPU shows a host's GPUs on its home card. One GPU (the common
+// renderCardGPU shows a host's GPUs on a home card. One GPU (the common
 // case) shows its model and a single row of use, VRAM and temperature, so
 // nothing is said twice; several show a digest and a tile per GPU, side by
-// side. Hosts without detected GPUs show nothing.
+// side. Hosts without detected GPUs show nothing. Kept as the card-level GPU
+// section renderer; the default compact card face stays clean per home-spec
+// and mounts GPU details in the compact inspector instead.
 func renderCardGPU(app *state.AppState, clock *telemetryClock, mid uuid.UUID) {
 	info := func() *domain.ServerStatusInfo { return app.MetricsByMachine.Get()[mid] }
 	hasGPU := ui.NewMemo(func() bool { return gpuCount(info()) > 0 })
@@ -349,8 +351,10 @@ func renderGPUTile(app *state.AppState, st *ui.Store[gpuTile], dense bool) {
 	})
 }
 
-// renderCardWorkloads lists a host's most relevant workloads on its home
-// card: state, name, progress, ETA. Nothing shows without workloads.
+// renderCardWorkloads lists a host's most relevant workloads on a home card:
+// state, name, progress, ETA. Nothing shows without workloads. Kept alongside
+// renderCardGPU for card-level sections; the default compact card face mounts
+// workload details in the compact inspector instead.
 func renderCardWorkloads(app *state.AppState, clock *telemetryClock, mid uuid.UUID) {
 	items := ui.NewMemoFunc(func() []workloadItem {
 		return workloadItems(app.MetricsByMachine.Get()[mid], clock.Now())

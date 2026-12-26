@@ -74,10 +74,11 @@ func ApplyBiometricLockWithCheck(_ context.Context, st *state.AppState, buildSup
 }
 
 type sidebarItemSpec struct {
-	route state.Route
-	icon  theme.IconName
-	label func(*state.AppState) string
-	badge func(*state.AppState) int
+	route   state.Route
+	icon    theme.IconName
+	label   func(*state.AppState) string
+	badge   func(*state.AppState) int
+	tooltip func() string
 }
 
 // The Identities page excludes credentials owned by individual servers.
@@ -329,6 +330,9 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 				pages.EditorHost(app)
 			}
 
+			// Global Open Terminals multi-select picker (⇧⌘T / Open Terminals… menu).
+			renderOpenTerminalsHost(app)
+
 			// Global dismissible Toast capsule (suppressed while locked).
 			ui.Show(func() bool { return !app.Locked.Get() && app.Toast.Get() != nil }, func() {
 				ui.Show(isCompact.Get, func() { renderMobileToast(app, mMode) }, func() { renderToastBanner(app) })
@@ -352,6 +356,17 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 	sessions := newSidebarSessions(app, termCtrl, filesCtrl)
 	sessions.renderConfirmation()
 
+	// SidebarSlide curve (0.25, 0.1, 0.25, 1) over 0.24s: offsets only Left constraints,
+	// so the active page (and its terminal surface) stays mounted throughout the slide.
+	slideOffset := ui.AnimateTo(func() float32 {
+		if app.SidebarCollapsed.Get() {
+			return -theme.SidebarSpan
+		}
+		return 0
+	}, ui.Animation{Duration: 240 * time.Millisecond, Ease: ui.CubicBezier(0.25, 0.1, 0.25, 1)})
+	theme.BindDesktopSidebarSlide(slideOffset)
+	ui.OnCleanup(func() { theme.BindDesktopSidebarSlide(nil) })
+
 	ui.ZStack().Style(shellRootStyle).Children(func() {
 		// Detail content column sits to the right of the floating sidebar card (SidebarSpan = 232pt),
 		// expanding to full width when the user collapses the sidebar (Toggle Sidebar / Ctrl+Cmd+S).
@@ -360,44 +375,39 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 			s.Top(0),
 			s.Right(0),
 			s.Bottom(0),
-			s.Left(func() s.Length {
-				if app.SidebarCollapsed.Get() {
-					return s.Px(0)
-				}
-				return s.Px(theme.SidebarSpan)
-			}),
+			s.Left(func() s.Length { return s.Px(theme.SidebarSpan + slideOffset.Get()) }),
 			s.Background(theme.CWindow),
 			s.Overflow(s.Clip),
 		).Children(func() {
 			renderActivePage(app, pages)
 		})
 
-		// When sidebar is collapsed, keep a compact floating toggle button in the top-left titlebar inset.
-		ui.Show(app.SidebarCollapsed.Get, func() {
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Top(10),
-				s.Left(func() s.Length {
-					left := ui.Current().TitleBar().Get().Left
-					if left > 0 {
-						return s.Px(left + 6)
-					}
-					return s.Px(12)
-				}),
-				s.ZIndex(40),
-			).Children(func() {
-				theme.IconButton(theme.IconPanelLeft, "Show Sidebar", theme.ButtonGhost, theme.ButtonSmall, func() {
+		// Persistent toolbar toggle (Tamio ToolbarID.sidebarToggle): always mounted right
+		// after the window controls so it never overlaps page leading toolbar items.
+		ui.Box().Style(
+			s.Position(s.Absolute),
+			s.Left(func() s.Length { return s.Px(theme.DesktopSidebarToggleLeft()) }),
+			s.Top((theme.ToolbarBand-theme.ControlHeight)/2),
+			s.ZIndex(40),
+		).Children(func() {
+			ui.DynamicOn(func() string {
+				if app.SidebarCollapsed.Get() {
+					return app.T(i18n.KeyShellShowSidebar)
+				}
+				return app.T(i18n.KeyShellHideSidebar)
+			}, func(label string) {
+				theme.IconButton(theme.IconPanelLeft, label, theme.ButtonGhost, theme.ButtonRegular, func() {
 					app.ToggleSidebar()
 				})
 			})
 		})
 
 		// Floating 216pt rounded-18 glass sidebar card (inset 8pt on top, left, bottom).
-		ui.Show(func() bool { return !app.SidebarCollapsed.Get() }, func() {
+		ui.Show(func() bool { return !app.SidebarCollapsed.Get() || !slideOffset.Settled() }, func() {
 			sidebarAttrs := []s.Attr{
 				s.Position(s.Absolute),
 				s.Top(theme.SidebarInset),
-				s.Left(theme.SidebarInset),
+				s.Left(func() s.Length { return s.Px(theme.SidebarInset + slideOffset.Get()) }),
 				s.Bottom(theme.SidebarInset),
 				s.Width(theme.SidebarWidth),
 				s.Radius(theme.RadiusCard),
@@ -421,9 +431,23 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 					}),
 					s.PaddingX(14),
 					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
 				).Children(func() {
-					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
+					ui.Row().Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Align(s.Center),
+						s.Gap(theme.S2),
+						s.PaddingLeft(func() float32 {
+							if ui.Current().TitleBar().Get().Left > 0 {
+								return 0
+							}
+							pad := theme.DesktopSidebarToggleLeft() + theme.ControlHeight + theme.S2 - (theme.SidebarInset + 14)
+							if pad < 0 {
+								return 0
+							}
+							return pad
+						}),
+					).Children(func() {
 						ui.Show(func() bool { return ui.Current().TitleBar().Get().Left == 0 }, func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
 								theme.SymbolTile(theme.IconSquareTerminal, 22, true)
@@ -434,9 +458,6 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 								)
 							})
 						})
-					})
-					theme.IconButton(theme.IconPanelLeft, "Hide Sidebar", theme.ButtonGhost, theme.ButtonSmall, func() {
-						app.ToggleSidebar()
 					})
 				})
 
@@ -485,14 +506,15 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 					})
 				})
 
-				// Bottom-pinned footer: independent sync and MCP controls + Settings row.
+				// Bottom-pinned footer: abnormal-state badges (only when present), update pill, Settings row.
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Shrink(0),
+					s.Align(s.Start),
 					s.PaddingX(10),
 					s.PaddingTop(theme.S2),
-					s.PaddingBottom(10),
-					s.Gap(6),
+					s.PaddingBottom(theme.S2),
+					s.Gap(theme.S2),
 				).Children(func() {
 					renderSidebarStatusFooter(app)
 					ui.Show(func() bool {
@@ -528,9 +550,10 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 						})
 					})
 					renderSidebarPlaceRow(app, sidebarItemSpec{
-						route: state.RouteSettings,
-						icon:  theme.IconSettings,
-						label: func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) },
+						route:   state.RouteSettings,
+						icon:    theme.IconSettings,
+						label:   func(a *state.AppState) string { return a.T(i18n.KeyNavSettings) },
+						tooltip: func() string { return app.T(i18n.KeyShellSettingsTooltip) },
 					})
 				})
 			})
@@ -553,8 +576,9 @@ func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
 	isSelected := func() bool {
 		return app.ActiveRoute.Get() == item.route
 	}
-	ui.ButtonBase().Style(
+	row := ui.ButtonBase().Style(
 		sidebarRowBaseStyle,
+		s.PaddingRight(10),
 		s.Background(func() s.Color {
 			if isSelected() {
 				return theme.CSidebarSelect
@@ -564,18 +588,23 @@ func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
 		s.When(func() bool { return !isSelected() }, s.Hover(s.Background(theme.CFill6))),
 	).OnClick(func() {
 		app.Navigate(item.route)
-	}).Children(func() {
-		// 36.5pt icon column matching Tamio SidebarMetrics.medium (icon 15.5pt).
+	})
+	if item.tooltip != nil {
+		row = row.Tooltip(item.tooltip)
+	}
+	row.Children(func() {
+		// 36.5pt icon column matching Tamio SidebarMetrics.medium (icon center 19.25, icon 17*0.92pt).
 		ui.Box().Style(
 			s.Width(36.5),
 			s.Height(theme.DenseRowHeight),
+			s.PaddingLeft(2),
 			s.Shrink(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 		).Children(func() {
 			ui.Icon(theme.IconSVG(item.icon)).Style(
-				s.Width(15.5),
-				s.Height(15.5),
+				s.Width(15.64),
+				s.Height(15.64),
 				s.Shrink(0),
 				s.TextColor(func() s.Color {
 					if isSelected() {
@@ -619,7 +648,7 @@ func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
 						}
 						return theme.CSidebarCount
 					}),
-					s.PaddingRight(10),
+					s.PaddingLeft(6),
 					s.Shrink(0),
 				)
 			})
@@ -657,11 +686,24 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 	}
 
 	closeOwner := func() { sessions.closeRow(key) }
+	hasTools := len(owner.terminals) > 0 || len(owner.panes) > 0 || owner.monitorID != uuid.Nil
+	hovered := ui.NewSignal(false)
+	rowFocused := ui.NewSignal(false)
+	showClose := func() bool { return hovered.Get() || rowFocused.Get() }
+
+	duplicateFirstTerminal := func() {
+		t0 := owner.terminals[0]
+		mid := t0.MachineID
+		if mid == uuid.Nil {
+			mid = owner.machineID
+		}
+		duplicateSidebarTerminal(app, mid, t0.IsLocal)
+	}
 
 	row := ui.ButtonBase().Style(
 		sidebarRowBaseStyle,
-		s.PaddingLeft(11),
-		s.PaddingRight(6),
+		s.PaddingLeft(10.75),
+		s.PaddingRight(0),
 		s.Gap(theme.S2),
 		s.Background(func() s.Color {
 			if isOwnerSelected() {
@@ -670,9 +712,13 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 			return s.Transparent
 		}),
 		s.When(func() bool { return !isOwnerSelected() }, s.Hover(s.Background(theme.CFill6))),
-	).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
+	).OnHover(func(in bool) { hovered.Set(in) }).OnFocus(func(in bool) { rowFocused.Set(in) }).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
 		if sessions.multiMenu(m, key) {
 			return
+		}
+		if len(owner.terminals) > 0 {
+			m.Item(app.TPeek(i18n.KeyShellDuplicateTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(duplicateFirstTerminal)
+			m.Separator()
 		}
 		if owner.machineID != uuid.Nil {
 			m.Item(app.TPeek(i18n.KeyNavTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
@@ -703,28 +749,38 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 			s.Grow(1),
 			s.MinWidth(0),
 		)
-		ui.Row().Style(s.Align(s.Center), s.Gap(3), s.Shrink(0)).Children(func() {
-			if len(owner.terminals) > 0 {
-				theme.Icon(theme.IconSquareTerminal, 11, s.Palette.TextMuted)
-			}
-			if len(owner.panes) > 0 {
-				theme.Icon(theme.IconFolder, 11, s.Palette.TextMuted)
-			}
-			if owner.monitorID != uuid.Nil {
-				theme.Icon(theme.IconActivity, 11, s.Palette.TextMuted)
-			}
-			ui.ButtonBase().Label("Close "+owner.title).Tooltip(app.TPeek(i18n.KeyShellCloseAllSessions)).Style(
-				s.Width(18),
-				s.Height(18),
-				s.Radius(5),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Cursor(s.CursorPointer),
-				s.Background(s.Transparent),
-				s.Hover(s.Background(theme.CFill11)),
-			).OnClick(closeOwner).Children(func() {
-				theme.Icon(theme.IconX, 10, s.Palette.TextMuted)
+		ui.Show(showClose, func() {
+			ui.Row().Style(s.Shrink(0), s.PaddingRight(8), s.Align(s.Center)).Children(func() {
+				ui.ButtonBase().Label("Close "+owner.title).Tooltip(func() string {
+					return app.T(i18n.KeyShellCloseSession)
+				}).Style(
+					s.Width(18),
+					s.Height(18),
+					s.Radius(9),
+					s.Shrink(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Cursor(s.CursorPointer),
+					s.Background(s.Transparent),
+					s.Hover(s.Background(s.Palette.Text.Alpha(0.14))),
+				).OnClick(closeOwner).Children(func() {
+					theme.Icon(theme.IconX, 9.5, s.Palette.TextMuted)
+				})
 			})
+		}, func() {
+			if hasTools {
+				ui.Row().Style(s.Align(s.Center), s.Gap(3), s.Shrink(0), s.PaddingRight(10)).Children(func() {
+					if len(owner.terminals) > 0 {
+						sidebarToolIcon(theme.IconSquareTerminal)
+					}
+					if len(owner.panes) > 0 {
+						sidebarToolIcon(theme.IconFolder)
+					}
+					if owner.monitorID != uuid.Nil {
+						sidebarToolIcon(theme.IconActivity)
+					}
+				})
+			}
 		})
 	})
 
@@ -735,10 +791,19 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 			tabKey := sessionRow{tab: tab}
 			isTabSelected := func() bool { return sessions.selected(tabKey) }
 			closeTab := func() { sessions.closeRow(tabKey) }
+			subHovered := ui.NewSignal(false)
+			subFocused := ui.NewSignal(false)
+			subMid := tab.MachineID
+			if subMid == uuid.Nil {
+				subMid = owner.machineID
+			}
+			duplicateTab := func() {
+				duplicateSidebarTerminal(app, subMid, tab.IsLocal)
+			}
 			ui.ButtonBase().Style(
 				sidebarRowBaseStyle,
-				s.PaddingLeft(23),
-				s.PaddingRight(6),
+				s.PaddingLeft(22.75),
+				s.PaddingRight(8),
 				s.Gap(6),
 				s.Background(func() s.Color {
 					if isTabSelected() {
@@ -747,7 +812,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 					return s.Transparent
 				}),
 				s.When(func() bool { return !isTabSelected() }, s.Hover(s.Background(theme.CFill6))),
-			).OnClick(func() {
+			).OnHover(func(in bool) { subHovered.Set(in) }).OnFocus(func(in bool) { subFocused.Set(in) }).OnClick(func() {
 				if sessions.click(tabKey) {
 					return
 				}
@@ -757,6 +822,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 				if sessions.multiMenu(m, tabKey) {
 					return
 				}
+				m.Item(app.TPeek(i18n.KeyShellDuplicateTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(duplicateTab)
 				m.Item(app.TPeek(i18n.KeyCommonReconnect)).Icon(theme.MenuIcon(theme.IconRotateCW)).OnClick(func() {
 					termCtrl.ReconnectTab(tab.ID)
 				})
@@ -787,73 +853,140 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 					s.Grow(1),
 					s.MinWidth(0),
 				)
-				ui.ButtonBase().Label("Close tab "+tab.ID).Tooltip(app.TPeek(i18n.KeyShellCloseTerminal)).Style(
-					s.Width(18),
-					s.Height(18),
-					s.Radius(5),
-					s.Shrink(0),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Cursor(s.CursorPointer),
-					s.Background(s.Transparent),
-					s.Hover(s.Background(theme.CFill11)),
-				).OnClick(closeTab).Children(func() {
-					theme.Icon(theme.IconX, 10, s.Palette.TextMuted)
+				ui.Show(func() bool { return subHovered.Get() || subFocused.Get() }, func() {
+					ui.ButtonBase().Label("Close tab "+tab.ID).Tooltip(func() string {
+						return app.T(i18n.KeyShellCloseTerminal)
+					}).Style(
+						s.Width(18),
+						s.Height(18),
+						s.Radius(9),
+						s.Shrink(0),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(s.Palette.Text.Alpha(0.14))),
+					).OnClick(closeTab).Children(func() {
+						theme.Icon(theme.IconX, 9.5, s.Palette.TextMuted)
+					})
 				})
 			})
 		}
 	}
 }
 
+func sidebarToolIcon(icon theme.IconName) {
+	ui.Box().Style(s.Width(12), s.Height(12), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		theme.Icon(icon, 11, s.Palette.TextMuted)
+	})
+}
+
+// duplicateSidebarTerminal opens a brand-new independent terminal session on the same
+// target (reuseExisting=false, never DuplicateMachine), always routing to Terminal
+// like Tamio's TerminalContext.duplicate() (TerminalViewController.swift:745-753).
+func duplicateSidebarTerminal(app *state.AppState, machineID uuid.UUID, isLocal bool) {
+	if isLocal || machineID == uuid.Nil {
+		app.OpenLocalTerminal()
+		return
+	}
+	m, ok := app.MachineByID(machineID)
+	if !ok {
+		return
+	}
+	app.OpenTerminalSnapshot(m, "", false)
+	app.Navigate(state.RouteTerminal)
+}
+
+func sidebarSyncFooterAbnormal(status domain.BackupSyncStatus) bool {
+	switch status {
+	case domain.BackupStatusFailed, domain.BackupStatusUnreadable, domain.BackupStatusLocked:
+		return true
+	default:
+		return false
+	}
+}
+
+func renderSidebarFooterBadge(labelFn func() string, icon theme.IconName, bg, fg s.Color, tooltipFn func() string, onClick func()) {
+	ui.ButtonBase().Label(labelFn).Tooltip(tooltipFn).Style(
+		s.Height(20),
+		s.HitSlopY(4),
+		s.Radius(theme.RadiusSM),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(4),
+		s.PaddingX(6),
+		s.Shrink(0),
+		s.MaxWidth(s.Fill),
+		s.Background(bg),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Opacity(0.85)),
+	).OnClick(onClick).Children(func() {
+		theme.Icon(icon, 12, fg)
+		ui.Text(labelFn).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true), s.MinWidth(0))
+	})
+}
+
 func renderSidebarStatusFooter(app *state.AppState) {
-	// Backup sync and the local MCP server can be enabled independently.
-	button := s.Of(
-		s.Height(28), s.Radius(8),
-		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(5),
-		s.Background(s.Transparent), s.BorderWidth(0),
-		s.Cursor(s.CursorPointer), s.Hover(s.Background(theme.CFill6)),
-	)
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(4)).Children(func() {
-		ui.ButtonBase().Style(button, s.MinWidth(0), s.PaddingLeft(4)).Tooltip(func() string {
-			return app.T(i18n.KeyBackupTitle) + " · " + syncStatusLabel(app, app.SyncStatus.Get().Status)
-		}).OnClick(func() {
-			app.OpenSettingsTab("backup")
-		}).Children(func() {
+	// Tamio SidebarViewController.swift:165-181 pins Settings alone in the clean footer;
+	// Sync/MCP capsules surface here only when abnormal or attention is needed.
+	anyAttention := func() bool {
+		if sidebarSyncFooterAbnormal(app.SyncStatus.Get().Status) {
+			return true
+		}
+		return app.PendingApproval.Get() != nil || app.MCPState.Get().Error != ""
+	}
+	ui.Show(anyAttention, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
 			ui.DynamicOn(func() domain.BackupSyncStatus { return app.SyncStatus.Get().Status }, func(status domain.BackupSyncStatus) {
-				theme.Icon(theme.IconCloud, 13, theme.ToneColor(syncStatusTone(status)))
-				ui.Text(func() string {
-					return sidebarSyncLabel(app, status)
-				}).Style(theme.FHelp, s.SingleLine(true), s.MinWidth(0))
+				switch status {
+				case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
+					renderSidebarFooterBadge(
+						func() string { return sidebarSyncLabel(app, status) },
+						theme.IconTriangleAlert,
+						theme.CDangerFill,
+						theme.CDanger,
+						func() string { return app.T(i18n.KeyBackupTitle) },
+						func() { app.OpenSettingsTab("backup") },
+					)
+				case domain.BackupStatusLocked:
+					renderSidebarFooterBadge(
+						func() string { return sidebarSyncLabel(app, status) },
+						theme.IconCloud,
+						theme.CWarning.Alpha(0.14),
+						theme.CWarning,
+						func() string { return app.T(i18n.KeyBackupTitle) },
+						func() { app.OpenSettingsTab("backup") },
+					)
+				}
 			})
-		})
-		ui.ButtonBase().Style(button, s.Shrink(0)).Tooltip(func() string {
-			return app.T(i18n.KeyMCPTitle)
-		}).OnClick(func() {
-			app.OpenSettingsTab("mcp")
-		}).Children(func() {
 			ui.DynamicOn(func() i18n.Key {
 				if app.PendingApproval.Get() != nil {
 					return i18n.KeyShellMCPTagApproval
 				}
-				status := app.MCPState.Get()
-				if status.Error != "" {
+				if app.MCPState.Get().Error != "" {
 					return i18n.KeyShellMCPTagFailed
 				}
-				if status.Running {
-					return i18n.KeyShellMCPTagOn
-				}
-				return i18n.KeyShellMCPTagOff
+				return ""
 			}, func(key i18n.Key) {
-				label := func() string { return app.T(key) }
 				switch key {
 				case i18n.KeyShellMCPTagApproval:
-					theme.Tag(label, theme.IconClock, theme.TagWarning)
+					renderSidebarFooterBadge(
+						func() string { return app.T(i18n.KeyShellMCPTagApproval) },
+						theme.IconClock,
+						theme.CWarning.Alpha(0.14),
+						theme.CWarning,
+						func() string { return app.T(i18n.KeyMCPTitle) },
+						func() { app.OpenSettingsTab("mcp") },
+					)
 				case i18n.KeyShellMCPTagFailed:
-					theme.Tag(label, theme.IconTriangleAlert, theme.TagDanger)
-				case i18n.KeyShellMCPTagOn:
-					theme.Tag(label, theme.IconCircleCheck, theme.TagSuccess)
-				default:
-					theme.Tag(label, theme.IconCircleDot, theme.TagNeutral)
+					renderSidebarFooterBadge(
+						func() string { return app.T(i18n.KeyShellMCPTagFailed) },
+						theme.IconTriangleAlert,
+						theme.CDangerFill,
+						theme.CDanger,
+						func() string { return app.T(i18n.KeyMCPTitle) },
+						func() { app.OpenSettingsTab("mcp") },
+					)
 				}
 			})
 		})
