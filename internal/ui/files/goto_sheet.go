@@ -9,14 +9,7 @@ import (
 )
 
 func renderGoToFolderSheet(app *state.AppState, ctrl *Controller) {
-	visible := ui.NewSignal(ctrl.GoToFolderOpen.Peek())
-	ui.Watch(ctrl.GoToFolderOpen.Get, func(open, _ bool) { visible.Set(open) })
-	ui.Watch(visible.Get, func(show, _ bool) {
-		if !show && ctrl.GoToFolderOpen.Peek() {
-			ctrl.CloseGoToFolder()
-			visible.Set(ctrl.GoToFolderOpen.Peek())
-		}
-	})
+	visible := controlledDialogVisible(ctrl.GoToFolderOpen, ctrl.CloseGoToFolder)
 	ui.DialogBase(visible, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
 		panel.Style(s.Width(s.Fill), s.MaxWidth(440), s.MaxHeight(s.Fill))

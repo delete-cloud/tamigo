@@ -89,15 +89,7 @@ func newSnippetBatchSheet() *snippetBatchSheet {
 }
 
 func (c *snippetsController) openCreate() {
-	c.closeBatch()
-	c.editingID.Set(uuid.Nil)
-	c.name.Set("")
-	c.group.Set("")
-	c.iconChoice.Set("terminal")
-	c.code.Set("#!/bin/bash\n")
-	c.comment.Set("")
-	c.editorErr.Set("")
-	c.editorOpen.Set(true)
+	c.openEdit(domain.Snippet{Code: "#!/bin/bash\n"})
 }
 
 func (c *snippetsController) openEdit(sn domain.Snippet) {
@@ -331,20 +323,9 @@ func (c *snippetsController) page() ui.Element {
 						}, func(st [2]int) {
 							switch {
 							case st[0] == 0:
-								theme.CardChrome(func() {
-									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
-										theme.Icon(theme.IconCodeXML, 32, theme.CInkTertiary)
-										ui.Text(c.app.TLoc(loc, snipParityEmptyAll)).Style(theme.FSectionTitle, s.TextColor(theme.CInk))
-										theme.Button(c.app.TLoc(loc, snipParityNewSnippet), theme.ButtonPrimary, c.openCreate)
-									})
-								}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+								renderDesktopEmptyCard(theme.IconCodeXML, c.app.TLoc(loc, snipParityEmptyAll), theme.FSectionTitle, c.app.TLoc(loc, snipParityNewSnippet), c.openCreate)
 							case st[1] == 0:
-								theme.CardChrome(func() {
-									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
-										theme.Icon(theme.IconSearch, 32, theme.CInkTertiary)
-										ui.Text(c.app.TLoc(loc, i18n.KeyCommonNoMatches)).Style(theme.FSectionTitle, s.TextColor(theme.CInk))
-									})
-								}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+								renderDesktopEmptyCard(theme.IconSearch, c.app.TLoc(loc, i18n.KeyCommonNoMatches), theme.FSectionTitle, "", nil)
 							default:
 								scroll := ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MarginTop(theme.S5))
 								sz := scroll.Size()
@@ -519,67 +500,22 @@ func (c *snippetsController) deleteSnippetParity(item domain.Snippet) {
 }
 
 func (c *snippetsController) editorDialog() {
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 	canSaveMemo := ui.NewMemo(func() bool {
 		return strings.TrimSpace(c.name.Get()) != "" && strings.TrimSpace(c.code.Get()) != ""
 	})
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(
-			s.Background(theme.CScrim),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.PaddingTop(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Top
-				}
-				return theme.S5
-			}),
-			s.PaddingBottom(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Bottom
-				}
-				return theme.S5
-			}),
-			s.PaddingLeft(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Left
-				}
-				return theme.S5
-			}),
-			s.PaddingRight(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Right
-				}
-				return theme.S5
-			}),
-		)
+		backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S5))
 		panel.Style(
-			s.Width(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(560)
-			}),
-			s.Height(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(560)
-			}),
+			s.Width(theme.SheetSize(isCompact.Get, s.Px(560))),
+			s.Height(theme.SheetSize(isCompact.Get, s.Px(560))),
 			s.MaxWidth(s.Fill),
 			s.MaxHeight(s.Fill),
 			s.Padding(0),
 			s.Gap(0),
-			s.Background(theme.CSurfaceSolid),
 			s.Radius(theme.RadiusCard),
-			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-			s.Enter(s.Opacity(0), s.Scale(0.96)),
-			s.Exit(s.Opacity(0), s.Scale(0.96)),
+			modalTransitionStyle(),
 		)
 
 		panel.Children(func() {
@@ -604,12 +540,7 @@ func (c *snippetsController) editorDialog() {
 							s.PaddingLeft(20), s.PaddingRight(20),
 							s.PaddingTop(16), s.PaddingBottom(8),
 						).Children(func() {
-							ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
-								ui.Row().Style(errorBannerStyle).Children(func() {
-									theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-									ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-								})
-							})
+							renderErrorBanner(c.editorErr)
 
 							ui.Row().Style(s.Width(s.Fill), s.Gap(theme.S4), s.Shrink(0)).Children(func() {
 								snipParityFormField(c.app.TLoc(loc, i18n.KeyCommonName), func() {
@@ -715,10 +646,7 @@ func (c *snippetsController) editorDialog() {
 }
 
 func (c *snippetsController) batchDialog() {
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 
 	ui.Watch(c.batchOpen.Get, func(open, _ bool) {
 		if open {
@@ -733,35 +661,7 @@ func (c *snippetsController) batchDialog() {
 		c.resetBatch()
 	})
 	ui.DialogBase(c.batchOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(
-			s.Background(theme.CScrim),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.PaddingTop(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Top
-				}
-				return theme.S5
-			}),
-			s.PaddingBottom(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Bottom
-				}
-				return theme.S5
-			}),
-			s.PaddingLeft(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Left
-				}
-				return theme.S5
-			}),
-			s.PaddingRight(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Right
-				}
-				return theme.S5
-			}),
-		)
+		backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S5))
 		panel.Style(
 			s.Width(func() s.Length {
 				if isCompact.Get() {
@@ -772,22 +672,13 @@ func (c *snippetsController) batchDialog() {
 				}
 				return s.Px(820)
 			}),
-			s.Height(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(470)
-			}),
+			s.Height(theme.SheetSize(isCompact.Get, s.Px(470))),
 			s.MaxWidth(s.Fill),
 			s.MaxHeight(s.Fill),
 			s.Padding(0),
 			s.Gap(0),
-			s.Background(theme.CSurfaceSolid),
 			s.Radius(theme.RadiusCard),
-			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-			s.Enter(s.Opacity(0), s.Scale(0.96)),
-			s.Exit(s.Opacity(0), s.Scale(0.96)),
+			modalTransitionStyle(),
 		)
 
 		panel.Children(func() {

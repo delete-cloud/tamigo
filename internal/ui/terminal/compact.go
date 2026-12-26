@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -177,34 +176,6 @@ func compactSessionMenu(app *state.AppState, ctrl *Controller, picker *ui.Signal
 	m.Item(trPeek(app, i18n.KeyTerminalSmallerText)).Icon(theme.MenuIcon(theme.IconTextSmaller)).OnClick(func() { ctrl.AdjustFontSize(-1) })
 	m.Separator()
 	m.Item(trPeek(app, i18n.KeyTerminalCloseSession)).Icon(theme.MenuIcon(theme.IconX)).Danger().OnClick(func() { ctrl.RequestCloseTab(active.ID) })
-}
-
-// sessionStatusLine stands in for the desktop status bar: where the shell is
-// or how loaded the server is while connected, and otherwise what is wrong.
-func sessionStatusLine(app *state.AppState, tab *Tab) string {
-	if tab == nil {
-		return ""
-	}
-	switch tab.Status.Get() {
-	case StatusConnecting:
-		return text(app, "Connecting…", "正在连接…")
-	case StatusHostKeyPrompt:
-		return tr(app, i18n.KeyTerminalVerifyFP)
-	case StatusDisconnected:
-		return tr(app, i18n.KeyTerminalConnClosed)
-	case StatusError:
-		return text(app, "Connection failed", "连接失败")
-	}
-	if dir := tab.CurrentDir.Get(); dir != "" {
-		return dir
-	}
-	if app != nil {
-		if info := app.MetricsByMachine.Get()[tab.MachineID]; info != nil && !info.CollectedAt.IsZero() {
-			return fmt.Sprintf(text(app, "CPU %d%% · Mem %d%%", "CPU %d%% · 内存 %d%%"),
-				int(math.Round(float64(info.Processor.Summary.SumUsed))), int(math.Round(info.Memory.UsedPercent())))
-		}
-	}
-	return text(app, "Connected", "已连接")
 }
 
 // renderPhonePicker mounts the page a phone picks a session or server on. It

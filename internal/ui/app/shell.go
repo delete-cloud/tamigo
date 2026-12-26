@@ -1388,21 +1388,6 @@ func renderPhoneLock(app *state.AppState, lockErr *ui.Signal[string], unlockButt
 	})
 }
 
-func syncStatusTone(status domain.BackupSyncStatus) theme.Tone {
-	switch status {
-	case domain.BackupStatusSynced:
-		return theme.ToneOK
-	case domain.BackupStatusSyncing:
-		return theme.ToneAccent
-	case domain.BackupStatusLocked:
-		return theme.ToneWarn
-	case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
-		return theme.ToneDanger
-	default:
-		return theme.ToneNeutral
-	}
-}
-
 func syncStatusLabel(app *state.AppState, status domain.BackupSyncStatus) string {
 	switch status {
 	case domain.BackupStatusIdle:

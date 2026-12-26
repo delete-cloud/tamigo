@@ -34,18 +34,6 @@ func defaultLocalSSHConfigPath() (string, error) {
 	return expandHomePath("~/.ssh/config")
 }
 
-func readLocalSSHConfig() (string, error) {
-	path, err := defaultLocalSSHConfigPath()
-	if err != nil {
-		return "", err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read %s: %w", path, err)
-	}
-	return string(raw), nil
-}
-
 func readLocalSSHKeyFile(keyPath string) (string, error) {
 	resolved, err := expandHomePath(keyPath)
 	if err != nil {

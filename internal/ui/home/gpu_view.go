@@ -19,41 +19,11 @@ import (
 // new one; the tests hold the UI to that.
 var rowBuilds struct{ gpu, workload atomic.Int64 }
 
-// cardWorkloadRows is how many workloads a home card lists before "+N more".
-const cardWorkloadRows = 2
-
-var (
-	gpuTileGridStyle = s.Of(
-		s.Width(s.Fill),
-		s.Columns(s.RepeatAutoFill(s.Fr(1).Min(68))),
-		s.Gap(6),
-	)
-	gpuTileGridDenseStyle = s.Of(
-		s.Width(s.Fill),
-		s.Columns(s.RepeatAutoFill(s.Fr(1).Min(40))),
-		s.Gap(4),
-	)
-	gpuTileStyle = s.Of(
-		s.MinWidth(0),
-		s.PaddingX(6),
-		s.PaddingY(5),
-		s.Gap(3),
-		s.Radius(theme.RadiusSM+2),
-		s.Background(theme.CSurfaceSunken),
-	)
-	gpuNumStyle = s.Of(
-		s.FontSize(theme.FontBody),
-		s.FontWeight(s.Semibold),
-		theme.FTabular,
-		s.TextColor(s.Palette.Text),
-		s.SingleLine(true),
-	)
-	gpuMicroStyle = s.Of(
-		s.FontSize(theme.FontAxis),
-		theme.FTabular,
-		s.TextColor(s.Palette.TextMuted),
-		s.SingleLine(true),
-	)
+var gpuMicroStyle = s.Of(
+	s.FontSize(theme.FontAxis),
+	theme.FTabular,
+	s.TextColor(s.Palette.TextMuted),
+	s.SingleLine(true),
 )
 
 // staleOpacity dims measurements that are no longer live.
@@ -157,28 +127,6 @@ func utilText(t gpuTile) string {
 	return fmt.Sprintf("%.0f%%", t.Util)
 }
 
-// ── Home status card ────────────────────────────────────────────────────
-
-// gpuCardMode is how a home card lays out its GPUs.
-type gpuCardMode int
-
-const (
-	gpuCardSingle gpuCardMode = iota + 1 // the model, then one row of values
-	gpuCardTiles                         // a digest, then a tile per GPU
-	gpuCardDense                         // a digest, then narrow tiles
-)
-
-func cardModeFor(n int) gpuCardMode {
-	switch {
-	case n == 1:
-		return gpuCardSingle
-	case n > denseGPUThreshold:
-		return gpuCardDense
-	default:
-		return gpuCardTiles
-	}
-}
-
 // cutWatch, set by tests, hears about texts that must show whole at any
 // width (VRAM totals, rates, ETAs). Nil in the app, so nothing is watched.
 var cutWatch func(name string, cut ui.Reader[bool])
@@ -189,195 +137,6 @@ func mustFit(el ui.Element, name string) ui.Element {
 		cutWatch(name, el.Truncated())
 	}
 	return el
-}
-
-var gpuCaptionStyle = s.Of(
-	s.FontSize(theme.FontCaption),
-	s.FontWeight(s.Semibold),
-	s.LetterSpacing(theme.CapsTracking),
-	s.TextColor(s.Palette.TextMuted),
-	s.SingleLine(true),
-	s.Shrink(0),
-)
-
-// renderCardGPU shows a host's GPUs on a home card. One GPU (the common
-// case) shows its model and a single row of use, VRAM and temperature, so
-// nothing is said twice; several show a digest and a tile per GPU, side by
-// side. Hosts without detected GPUs show nothing. Kept as the card-level GPU
-// section renderer; the default compact card face stays clean per home-spec
-// and mounts GPU details in the compact inspector instead.
-func renderCardGPU(app *state.AppState, clock *telemetryClock, mid uuid.UUID) {
-	info := func() *domain.ServerStatusInfo { return app.MetricsByMachine.Get()[mid] }
-	hasGPU := ui.NewMemo(func() bool { return gpuCount(info()) > 0 })
-	ui.Show(hasGPU, func() {
-		summary := ui.NewMemo(func() gpuSummary { return summarizeGPUs(info(), clock.Now()) })
-		stale := func() bool { return summary.Get().Stale }
-		staleTag := func() {
-			ui.Show(stale, func() {
-				theme.Tag(func() string { return app.T(keyGPUStale) }, "", theme.TagWarning)
-			})
-		}
-		mode := ui.NewMemo(func() gpuCardMode { return cardModeFor(gpuCount(info())) })
-		ui.DynamicOn(mode.Get, func(m gpuCardMode) {
-			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(6)).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
-					if m == gpuCardSingle {
-						ui.Text(func() string { return app.T(keyGPUTitle) }).Style(gpuCaptionStyle)
-						mustFit(ui.Text(func() string {
-							if tiles := gpuTiles(info(), clock.Now()); len(tiles) > 0 {
-								return tiles[0].Short
-							}
-							return ""
-						}).Style(
-							s.FontSize(theme.FontCaption), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text),
-							s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-						).TooltipTruncated(), "card-model")
-						staleTag()
-						return
-					}
-					ui.Text(func() string { return app.Tf(keyGPUCount, summary.Get().Count) }).Style(gpuCaptionStyle)
-					ui.Spacer()
-					ui.Show(stale, func() {
-						theme.Tag(func() string { return app.T(keyGPUStale) }, "", theme.TagWarning)
-					}, func() {
-						ui.Text(func() string { return gpuSummaryLine(summary.Get()) }).Style(
-							s.FontSize(theme.FontCaption), s.FontWeight(s.Medium), theme.FTabular,
-							s.TextColor(s.Palette.Text), s.SingleLine(true), s.MinWidth(0),
-						).TooltipTruncated()
-					})
-				})
-				attrs := []s.Attr{s.Width(s.Fill), s.MinWidth(0), s.Opacity(staleOpacity(stale))}
-				switch m {
-				case gpuCardTiles:
-					attrs = append(attrs, gpuTileGridStyle)
-				case gpuCardDense:
-					attrs = append(attrs, gpuTileGridDenseStyle)
-				}
-				ui.Box().Style(attrs...).Children(func() {
-					ui.ForStore(func() []gpuTile {
-						return gpuTiles(info(), clock.Now())
-					}, func(t gpuTile) string { return t.Key }, func(st *ui.Store[gpuTile]) {
-						rowBuilds.gpu.Add(1)
-						if m == gpuCardSingle {
-							renderGPUWideTile(app, st)
-							return
-						}
-						renderGPUTile(app, st, m == gpuCardDense)
-					})
-				})
-			})
-		})
-	})
-}
-
-// gpuTileLabel is what assistive technology reads for a GPU on a card.
-func gpuTileLabel(app *state.AppState, t gpuTile) string {
-	parts := []string{app.Tf(keyGPUTileLabel, t.Index), utilText(t)}
-	if t.MemKnown {
-		parts = append(parts, formatVRAMPair(t.MemUsed, t.MemTotal))
-	}
-	if t.TempKnown {
-		parts = append(parts, formatTempC(t.Temp))
-	}
-	return strings.Join(parts, ", ")
-}
-
-// renderGPUWideTile is a single-GPU host's one row: use, the use and VRAM
-// bars, then temperature over VRAM used/total.
-func renderGPUWideTile(app *state.AppState, st *ui.Store[gpuTile]) {
-	tile := ui.Row().Style(gpuTileStyle, s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2), s.PaddingX(theme.S2))
-	tile.Label(func() string { return gpuTileLabel(app, st.Get()) })
-	tile.Children(func() {
-		ui.Text(func() string { return utilText(st.Get()) }).Style(gpuNumStyle, s.Shrink(0), s.MinWidth(40))
-		ui.Column().Style(s.Grow(1), s.MinWidth(24), s.Gap(4)).Children(func() {
-			miniBar(func() float64 { return st.Get().UtilFraction() }, func() s.Color { return utilColor(st.Get()) }, 4)
-			miniBar(func() float64 { return st.Get().MemFraction() }, func() s.Color { return memColor(st.Get()) }, 4)
-		})
-		ui.Column().Style(s.Align(s.End), s.Shrink(0), s.Gap(1)).Children(func() {
-			mustFit(ui.Text(func() string {
-				if t := st.Get(); t.TempKnown {
-					return formatTempC(t.Temp)
-				}
-				return "—"
-			}).Style(gpuMicroStyle), "card-temp")
-			mustFit(ui.Text(func() string {
-				if t := st.Get(); t.MemKnown {
-					return formatVRAMPair(t.MemUsed, t.MemTotal)
-				}
-				return "—"
-			}).Style(gpuMicroStyle), "card-vram")
-		})
-	})
-}
-
-// renderGPUTile is one GPU on a home card: use and temperature, use and
-// VRAM bars, index and VRAM. Dense tiles keep only use and the two bars so
-// eight fit two rows on a 240pt card.
-func renderGPUTile(app *state.AppState, st *ui.Store[gpuTile], dense bool) {
-	tile := ui.Column().Style(gpuTileStyle)
-	tile.Label(func() string { return gpuTileLabel(app, st.Get()) })
-	tile.Children(func() {
-		if dense {
-			ui.Text(func() string { return utilText(st.Get()) }).Style(
-				s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), theme.FTabular,
-				s.TextColor(s.Palette.Text), s.SingleLine(true),
-			)
-			miniBar(func() float64 { return st.Get().UtilFraction() }, func() s.Color { return utilColor(st.Get()) }, 3)
-			miniBar(func() float64 { return st.Get().MemFraction() }, func() s.Color { return memColor(st.Get()) }, 3)
-			return
-		}
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Baseline), s.Gap(4)).Children(func() {
-			ui.Text(func() string { return utilText(st.Get()) }).Style(gpuNumStyle, s.Shrink(0))
-			ui.Spacer()
-			ui.Text(func() string {
-				if t := st.Get(); t.TempKnown {
-					return fmt.Sprintf("%.0f°", t.Temp)
-				}
-				return ""
-			}).Style(gpuMicroStyle, s.MinWidth(0))
-		})
-		miniBar(func() float64 { return st.Get().UtilFraction() }, func() s.Color { return utilColor(st.Get()) }, 3)
-		miniBar(func() float64 { return st.Get().MemFraction() }, func() s.Color { return memColor(st.Get()) }, 3)
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
-			ui.Text(func() string { return fmt.Sprintf("#%d", st.Get().Index) }).Style(gpuMicroStyle, s.Shrink(0))
-			ui.Spacer()
-			ui.Text(func() string {
-				if t := st.Get(); t.MemKnown {
-					return formatVRAMShort(t.MemUsed, t.MemTotal)
-				}
-				return "—"
-			}).Style(gpuMicroStyle, s.MinWidth(0))
-		})
-	})
-}
-
-// renderCardWorkloads lists a host's most relevant workloads on a home card:
-// state, name, progress, ETA. Nothing shows without workloads. Kept alongside
-// renderCardGPU for card-level sections; the default compact card face mounts
-// workload details in the compact inspector instead.
-func renderCardWorkloads(app *state.AppState, clock *telemetryClock, mid uuid.UUID) {
-	items := ui.NewMemoFunc(func() []workloadItem {
-		return workloadItems(app.MetricsByMachine.Get()[mid], clock.Now())
-	}, nil)
-	has := ui.NewMemo(func() bool { return len(items.Get()) > 0 })
-	ui.Show(has, func() {
-		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
-			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(6)).Children(func() {
-				ui.ForStore(func() []workloadItem {
-					list := items.Get()
-					return list[:min(len(list), cardWorkloadRows)]
-				}, func(it workloadItem) string { return it.Key }, func(st *ui.Store[workloadItem]) {
-					rowBuilds.workload.Add(1)
-					renderCardWorkloadRow(app, loc, st)
-				})
-				ui.Show(func() bool { return len(items.Get()) > cardWorkloadRows }, func() {
-					ui.Text(func() string {
-						return app.TfLoc(loc, keyWorkloadMore, len(items.Get())-cardWorkloadRows)
-					}).Style(theme.FHelp, s.SingleLine(true))
-				})
-			})
-		})
-	})
 }
 
 // cardWorkloadDetail is the right-hand summary of a workload on a card:
@@ -402,28 +161,6 @@ func cardWorkloadDetail(app *state.AppState, loc i18n.Locale, w domain.Workload)
 		}
 	}
 	return strings.Join(parts, " · ")
-}
-
-func renderCardWorkloadRow(app *state.AppState, loc i18n.Locale, st *ui.Store[workloadItem]) {
-	w := func() domain.Workload { return st.Get().W }
-	ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(3)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
-			theme.DynamicStatusDot(func() theme.Tone { return workloadTone(w().State) }, 6)
-			ui.Text(func() string { return w().Name }).Style(
-				s.FontSize(theme.FontCaption), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text),
-				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-			)
-			ui.Text(func() string { return cardWorkloadDetail(app, loc, w()) }).Style(
-				s.FontSize(theme.FontCaption), theme.FTabular, s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.Shrink(0), s.MaxWidth(s.Percent(62)),
-			)
-		})
-		ui.Show(func() bool { _, ok := workloadFraction(w()); return ok }, func() {
-			miniBar(func() float64 { f, _ := workloadFraction(w()); return f }, func() s.Color {
-				return tagInk(workloadTone(w().State))
-			}, 3)
-		})
-	})
 }
 
 // ── Monitor page and Inspector ──────────────────────────────────────────

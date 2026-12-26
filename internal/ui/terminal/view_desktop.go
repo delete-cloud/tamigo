@@ -44,24 +44,7 @@ func tamigoTerminalTheme(dark bool) *pluginterm.Theme {
 		Cursor:     theme.CTerminalCursor,
 		CursorText: bg,
 		Selection:  s.RGBA(0x85, 0x83, 0xFF, 0.35),
-		Palette: [16]s.Color{
-			s.Hex("#2E3138"),      // 0 black (distinct from dark terminal background)
-			theme.CTerminalRed,    // 1 red
-			theme.CTerminalGreen,  // 2 green
-			theme.CTerminalYellow, // 3 yellow
-			theme.CTerminalBlue,   // 4 blue
-			s.Hex("#9B8CFF"),      // 5 magenta (indigo-violet)
-			s.Hex("#56C7E8"),      // 6 cyan
-			theme.CTerminalFg,     // 7 white
-			theme.CTerminalMuted,  // 8 bright black
-			s.Hex("#FF948C"),      // 9 bright red
-			s.Hex("#7BE09B"),      // 10 bright green
-			s.Hex("#F3D382"),      // 11 bright yellow
-			s.Hex("#99C9FF"),      // 12 bright blue
-			theme.CTerminalCursor, // 13 bright magenta
-			s.Hex("#82DCF5"),      // 14 bright cyan
-			theme.COnAccent,       // 15 bright white
-		},
+		Palette:    theme.TerminalPalette(),
 	}
 }
 

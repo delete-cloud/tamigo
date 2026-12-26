@@ -247,7 +247,7 @@ func renderMobileBackupOverview(app *state.AppState, vm *backupSectionState, loc
 
 func renderMobileSyncStatus(app *state.AppState, vm *backupSectionState) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
-		theme.StatusDotHalo(func() theme.Tone { return syncStatusTone(app.SyncStatus.Get().Status) })
+		theme.StatusDotHalo(func() theme.Tone { return theme.SyncStatusTone(app.SyncStatus.Get().Status) })
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(func() string { return syncStatusLabel(app, app.SyncStatus.Get().Status) }).
 				Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))

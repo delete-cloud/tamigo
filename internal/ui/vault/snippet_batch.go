@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
-	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -47,10 +46,7 @@ type snippetBatch struct {
 }
 
 func (c *snippetsController) batchText(en, zh string) string {
-	if c.app.Locale.Peek() == i18n.LocaleZHCN {
-		return zh
-	}
-	return en
+	return text(c.app, en, zh)
 }
 
 func (c *snippetBatchSheet) resetBatch() {
@@ -189,10 +185,7 @@ func (c *snippetsController) batchPicker() {
 		})
 		ui.Show(func() bool { return c.batchErr.Get() != "" }, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Shrink(0), s.PaddingLeft(20), s.PaddingRight(20), s.PaddingTop(8)).Children(func() {
-				ui.Row().Style(errorBannerStyle).Children(func() {
-					theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-					ui.Text(c.batchErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-				})
+				errorBannerRow(c.batchErr)
 			})
 		})
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.PaddingLeft(20), s.PaddingRight(20), s.PaddingTop(12), s.PaddingBottom(16)).Children(func() {

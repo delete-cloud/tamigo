@@ -10,40 +10,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const (
-	mswipeParityKeyOpenMonitor           i18n.Key = "mswipe.parity.open_monitor"
-	mswipeParityKeyOpenFiles             i18n.Key = "mswipe.parity.open_files"
-	mswipeParityKeyDuplicate             i18n.Key = "mswipe.parity.duplicate"
-	mswipeParityKeyCopyAddress           i18n.Key = "mswipe.parity.copy_address"
-	mswipeParityKeyCopySSHCommand        i18n.Key = "mswipe.parity.copy_ssh_command"
-	mswipeParityKeyForgetHostKeyEllipsis i18n.Key = "mswipe.parity.forget_host_key_ellipsis"
-	mswipeParityKeyForget                i18n.Key = "mswipe.parity.forget"
-	mswipeParityKeyCopyPublicKey         i18n.Key = "mswipe.parity.copy_public_key"
-	mswipeParityKeyRunEllipsis           i18n.Key = "mswipe.parity.run_ellipsis"
-	mswipeParityKeyCopyCommand           i18n.Key = "mswipe.parity.copy_command"
-	mswipeParityKeyContinue              i18n.Key = "mswipe.parity.continue"
-	mswipeParityKeyCopyName              i18n.Key = "mswipe.parity.copy_name"
-	mswipeParityKeyCopyPath              i18n.Key = "mswipe.parity.copy_path"
-	mswipeParityKeyRename                i18n.Key = "mswipe.parity.rename"
-	mswipeParityKeyDownload              i18n.Key = "mswipe.parity.download"
-	mswipeParityKeyTooLargeToEdit        i18n.Key = "mswipe.parity.too_large_to_edit"
-	mswipeParityKeyNoServer              i18n.Key = "mswipe.parity.no_server"
-	mswipeParityKeyDuplicateTitle        i18n.Key = "mswipe.parity.duplicate_title"
-	mswipeParityKeyDeleteNamedTitle      i18n.Key = "mswipe.parity.delete_named_title"
-	mswipeParityKeyDeleteServersTitle    i18n.Key = "mswipe.parity.delete_servers_title"
-	mswipeParityKeyDeleteForwardsNote    i18n.Key = "mswipe.parity.delete_forwards_note"
-	mswipeParityKeyForgetHostKeyTitle    i18n.Key = "mswipe.parity.forget_host_key_title"
-	mswipeParityKeyForgetHostKeyMsg      i18n.Key = "mswipe.parity.forget_host_key_msg"
-	mswipeParityKeyDeleteIdentityTitle   i18n.Key = "mswipe.parity.delete_identity_title"
-	mswipeParityKeyIdentityUsersOne      i18n.Key = "mswipe.parity.identity_users_one"
-	mswipeParityKeyIdentityUsersMany     i18n.Key = "mswipe.parity.identity_users_many"
-	mswipeParityKeyIdentityNoUsers       i18n.Key = "mswipe.parity.identity_no_users"
-	mswipeParityKeySnippetEmpty          i18n.Key = "mswipe.parity.snippet_empty"
-	mswipeParityKeyDeleteSnippetUntitled i18n.Key = "mswipe.parity.delete_snippet_untitled"
-	mswipeParityKeyDeleteForwardTitle    i18n.Key = "mswipe.parity.delete_forward_title"
-	mswipeParityKeyConfirmDeleteFile     i18n.Key = "mswipe.parity.confirm_delete_file"
-)
-
 type mswipeParityHomeActions struct {
 	app        *state.AppState
 	mid        uuid.UUID
@@ -69,9 +35,9 @@ func (a *mswipeParityHomeActions) displayName() string {
 
 func (a *mswipeParityHomeActions) askDuplicate() {
 	a.req.Set(&theme.MSwipeConfirm{
-		Title:       a.app.TfPeek(mswipeParityKeyDuplicateTitle, a.displayName()),
+		Title:       a.app.TfPeek(i18n.KeySwipeDuplicateTitle, a.displayName()),
 		Cancel:      a.app.TPeek(i18n.KeyCommonCancel),
-		Action:      a.app.TPeek(mswipeParityKeyDuplicate),
+		Action:      a.app.TPeek(i18n.KeySwipeDuplicate),
 		Destructive: false,
 		OnConfirm: func() {
 			src, ok := a.app.MachineByID(a.mid)
@@ -87,8 +53,8 @@ func (a *mswipeParityHomeActions) askDuplicate() {
 
 func (a *mswipeParityHomeActions) askDelete() {
 	a.req.Set(&theme.MSwipeConfirm{
-		Title:       a.app.TfPeek(mswipeParityKeyDeleteNamedTitle, a.displayName()),
-		Message:     a.app.TPeek(mswipeParityKeyDeleteForwardsNote),
+		Title:       a.app.TfPeek(i18n.KeySwipeDeleteNamedTitle, a.displayName()),
+		Message:     a.app.TPeek(i18n.KeySwipeDeleteForwardsNote),
 		Cancel:      a.app.TPeek(i18n.KeyCommonCancel),
 		Action:      a.app.TPeek(i18n.KeyCommonDelete),
 		Destructive: true,
@@ -113,14 +79,14 @@ func (a *mswipeParityHomeActions) contextMenu(cards *cardSelection, mn *ui.Menu)
 	mn.Item(app.TPeek(i18n.KeyHomeOpenTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
 		app.OpenTerminalForMachine(a.mid)
 	})
-	mn.Item(app.TPeek(mswipeParityKeyOpenFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
+	mn.Item(app.TPeek(i18n.KeySwipeOpenFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
 		if startDir := strings.TrimSpace(m.FileTransferLoginPath()); startDir != "" {
 			app.OpenSFTPAtPath(a.mid, startDir)
 			return
 		}
 		app.OpenSFTPForMachine(a.mid)
 	})
-	mn.Item(app.TPeek(mswipeParityKeyOpenMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
+	mn.Item(app.TPeek(i18n.KeySwipeOpenMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
 		app.OpenMonitorForMachine(a.mid)
 	})
 	mn.Item(app.TPeek(i18n.KeyTerminalNewTerminal)).Icon(theme.MenuIcon(theme.IconSquarePlus)).OnClick(func() {
@@ -131,24 +97,24 @@ func (a *mswipeParityHomeActions) contextMenu(cards *cardSelection, mn *ui.Menu)
 		idCopy := a.mid
 		app.OpenServerEditor(&idCopy)
 	})
-	mn.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(a.askDuplicate)
-	mn.Item(app.TPeek(mswipeParityKeyCopyAddress)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+	mn.Item(app.TPeek(i18n.KeySwipeDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(a.askDuplicate)
+	mn.Item(app.TPeek(i18n.KeySwipeCopyAddress)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
 		if addr := strings.TrimSpace(m.RemoteAddress); addr != "" {
 			ui.Current().WriteClipboard(addr)
 			app.ShowToast(app.TPeek(i18n.KeyServersCopiedAddress), theme.ToneOK)
 		}
 	})
 	sshCmd := m.SSHCommand(nil, true)
-	mn.Item(app.TPeek(mswipeParityKeyCopySSHCommand)).Icon(theme.MenuIcon(theme.IconTerminal)).Disabled(sshCmd == "").OnClick(func() {
+	mn.Item(app.TPeek(i18n.KeySwipeCopySSHCommand)).Icon(theme.MenuIcon(theme.IconTerminal)).Disabled(sshCmd == "").OnClick(func() {
 		if sshCmd != "" {
 			ui.Current().WriteClipboard(sshCmd)
 			app.ShowToast(localText(app, "Copied SSH command", "已复制 SSH 命令"), theme.ToneOK)
 		}
 	})
-	mn.Item(app.TPeek(mswipeParityKeyForgetHostKeyEllipsis)).Icon(theme.MenuIcon(theme.IconKeyRound)).OnClick(func() {
+	mn.Item(app.TPeek(i18n.KeySwipeForgetHostKeyEllipsis)).Icon(theme.MenuIcon(theme.IconKeyRound)).OnClick(func() {
 		a.req.Set(&theme.MSwipeConfirm{
-			Title: app.TfPeek(mswipeParityKeyForgetHostKeyTitle, a.displayName()), Message: app.TPeek(mswipeParityKeyForgetHostKeyMsg),
-			Cancel: app.TPeek(i18n.KeyCommonCancel), Action: app.TPeek(mswipeParityKeyForget), Destructive: false,
+			Title: app.TfPeek(i18n.KeySwipeForgetHostKeyTitle, a.displayName()), Message: app.TPeek(i18n.KeySwipeForgetHostKeyMsg),
+			Cancel: app.TPeek(i18n.KeyCommonCancel), Action: app.TPeek(i18n.KeySwipeForget), Destructive: false,
 			OnConfirm: func() {
 				cur, exists := app.MachineByID(a.mid)
 				if !exists {
@@ -203,7 +169,7 @@ func (a *mswipeParityHomeActions) moreMenu(cards *cardSelection, mn *ui.Menu) {
 		idCopy := a.mid
 		app.OpenServerEditor(&idCopy)
 	})
-	mn.Item(app.TPeek(mswipeParityKeyDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(a.askDuplicate)
+	mn.Item(app.TPeek(i18n.KeySwipeDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(a.askDuplicate)
 	mn.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(a.askDelete)
 	mn.Separator()
 	mn.Item(app.TPeek(i18n.KeyHomeInspect)).Icon(theme.MenuIcon(theme.IconGauge)).OnClick(a.selectCard)

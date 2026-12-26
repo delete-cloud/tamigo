@@ -15,40 +15,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const (
-	mswipeParityKeyOpenMonitor           i18n.Key = "mswipe.parity.open_monitor"
-	mswipeParityKeyOpenFiles             i18n.Key = "mswipe.parity.open_files"
-	mswipeParityKeyDuplicate             i18n.Key = "mswipe.parity.duplicate"
-	mswipeParityKeyCopyAddress           i18n.Key = "mswipe.parity.copy_address"
-	mswipeParityKeyCopySSHCommand        i18n.Key = "mswipe.parity.copy_ssh_command"
-	mswipeParityKeyForgetHostKeyEllipsis i18n.Key = "mswipe.parity.forget_host_key_ellipsis"
-	mswipeParityKeyForget                i18n.Key = "mswipe.parity.forget"
-	mswipeParityKeyCopyPublicKey         i18n.Key = "mswipe.parity.copy_public_key"
-	mswipeParityKeyRunEllipsis           i18n.Key = "mswipe.parity.run_ellipsis"
-	mswipeParityKeyCopyCommand           i18n.Key = "mswipe.parity.copy_command"
-	mswipeParityKeyContinue              i18n.Key = "mswipe.parity.continue"
-	mswipeParityKeyCopyName              i18n.Key = "mswipe.parity.copy_name"
-	mswipeParityKeyCopyPath              i18n.Key = "mswipe.parity.copy_path"
-	mswipeParityKeyRename                i18n.Key = "mswipe.parity.rename"
-	mswipeParityKeyDownload              i18n.Key = "mswipe.parity.download"
-	mswipeParityKeyTooLargeToEdit        i18n.Key = "mswipe.parity.too_large_to_edit"
-	mswipeParityKeyNoServer              i18n.Key = "mswipe.parity.no_server"
-	mswipeParityKeyDuplicateTitle        i18n.Key = "mswipe.parity.duplicate_title"
-	mswipeParityKeyDeleteNamedTitle      i18n.Key = "mswipe.parity.delete_named_title"
-	mswipeParityKeyDeleteServersTitle    i18n.Key = "mswipe.parity.delete_servers_title"
-	mswipeParityKeyDeleteForwardsNote    i18n.Key = "mswipe.parity.delete_forwards_note"
-	mswipeParityKeyForgetHostKeyTitle    i18n.Key = "mswipe.parity.forget_host_key_title"
-	mswipeParityKeyForgetHostKeyMsg      i18n.Key = "mswipe.parity.forget_host_key_msg"
-	mswipeParityKeyDeleteIdentityTitle   i18n.Key = "mswipe.parity.delete_identity_title"
-	mswipeParityKeyIdentityUsersOne      i18n.Key = "mswipe.parity.identity_users_one"
-	mswipeParityKeyIdentityUsersMany     i18n.Key = "mswipe.parity.identity_users_many"
-	mswipeParityKeyIdentityNoUsers       i18n.Key = "mswipe.parity.identity_no_users"
-	mswipeParityKeySnippetEmpty          i18n.Key = "mswipe.parity.snippet_empty"
-	mswipeParityKeyDeleteSnippetUntitled i18n.Key = "mswipe.parity.delete_snippet_untitled"
-	mswipeParityKeyDeleteForwardTitle    i18n.Key = "mswipe.parity.delete_forward_title"
-	mswipeParityKeyConfirmDeleteFile     i18n.Key = "mswipe.parity.confirm_delete_file"
-)
-
 // compactNow reports whether the page is laid out for a phone, for code that
 // is mounted again when that changes.
 func compactNow() bool { return theme.IsCompactSize(ui.Current().Size().Peek()) }
@@ -73,11 +39,7 @@ func paneSourceName(ctrl *Controller, pane *PaneState) string {
 	if id == uuid.Nil {
 		return tr(ctrl.app, i18n.KeyFilesNoServer)
 	}
-	name := ctrl.MachineName(id)
-	if flag := theme.Flag(name); flag != "" {
-		return flag + " " + name
-	}
-	return name
+	return formatNameWithFlag(ctrl.MachineName(id))
 }
 
 // compactFilesBar is the phone header of Files: the title chooses what the
@@ -111,11 +73,7 @@ func compactFilesBar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[s
 			if app != nil {
 				ui.Show(func() bool { return activePaneReactive(ctrl).MachineID.Get() != uuid.Nil }, func() {
 					ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
-						theme.ToolSwitch(toolSig, []theme.Option[state.ServerTool]{
-							{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
-							{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
-							{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
-						})
+						theme.ToolSwitch(toolSig, serverToolOptions(app, loc))
 					})
 				})
 			}
@@ -217,10 +175,7 @@ func renderCompactPicker(ctrl *Controller, pane *PaneState, paneTitle string) {
 						if name == "" {
 							name = m.RemoteAddress
 						}
-						title := name
-						if flag := theme.Flag(name); flag != "" {
-							title = flag + " " + name
-						}
+						title := formatNameWithFlag(name)
 						theme.MobileNavRow(theme.MobileRow{
 							Title:   func() string { return title },
 							Detail:  func() string { return strings.TrimSpace(m.Group) },
@@ -236,7 +191,7 @@ func renderCompactPicker(ctrl *Controller, pane *PaneState, paneTitle string) {
 // renderCompactEntry renders a file on two lines. A folder opens; a file, or
 // anything once a selection was started, is selected, and what to do with
 // the selection is asked at the bottom of the screen.
-func renderCompactEntry(app *state.AppState, ctrl *Controller, pane *PaneState, entry sftp.FileEntry, menu func(m *ui.Menu)) ui.Element {
+func renderCompactEntry(app *state.AppState, ctrl *Controller, pane *PaneState, entry sftp.FileEntry) ui.Element {
 	color := s.Palette.TextMuted
 	if entry.IsDir {
 		color = theme.CFolder
@@ -314,6 +269,28 @@ func renderCompactEntry(app *state.AppState, ctrl *Controller, pane *PaneState, 
 	return col
 }
 
+func addCompactCopyItems(app *state.AppState, entry sftp.FileEntry, m *ui.Menu) {
+	m.Item(app.TPeek(i18n.KeySwipeCopyName)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		ui.Current().WriteClipboard(entry.Name)
+		app.ShowToast(fileLabel(app, "Copied name", "已复制名称"), theme.ToneOK)
+	})
+	m.Item(app.TPeek(i18n.KeySwipeCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
+		ui.Current().WriteClipboard(entry.Path)
+		app.ShowToast(app.TPeek(i18n.KeyFilesCopiedPath), theme.ToneOK)
+	})
+}
+
+func addCompactPaneTailItems(app *state.AppState, ctrl *Controller, pane, other *PaneState, entry sftp.FileEntry, m *ui.Menu) {
+	if other != nil {
+		m.Item(app.TPeek(i18n.KeyFilesCopyToPeer)).OnClick(func() { ctrl.copySelection(pane, other, entry) })
+	}
+	m.Item(app.TPeek(i18n.KeyFilesNewFolderEllipsis)).OnClick(func() {
+		ctrl.focusPane(pane)
+		pane.NewFolderOpen.Set(true)
+	})
+	m.Item(app.TPeek(i18n.KeyCommonRefresh)).OnClick(func() { ctrl.RefreshPane(pane) })
+}
+
 func mswipeParityFileContextMenu(app *state.AppState, ctrl *Controller, pane, other *PaneState, entry sftp.FileEntry, m *ui.Menu, delReq *ui.Signal[*theme.MSwipeConfirm]) {
 	// FileTransferView.swift.txt:356-409: flat items, no separators among Tamio items.
 	if entry.IsDir {
@@ -326,7 +303,7 @@ func mswipeParityFileContextMenu(app *state.AppState, ctrl *Controller, pane, ot
 		editable := !tooLarge && pane.Kind.Peek() == PaneRemote
 		label := app.TPeek(i18n.KeyCommonEdit)
 		if tooLarge {
-			label = app.TPeek(mswipeParityKeyTooLargeToEdit)
+			label = app.TPeek(i18n.KeySwipeTooLargeToEdit)
 		}
 		m.Item(label).Icon(theme.MenuIcon(theme.IconPencil)).Disabled(!editable).OnClick(func() {
 			if editable {
@@ -334,27 +311,20 @@ func mswipeParityFileContextMenu(app *state.AppState, ctrl *Controller, pane, ot
 			}
 		})
 	}
-	m.Item(app.TPeek(mswipeParityKeyCopyName)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-		ui.Current().WriteClipboard(entry.Name)
-		app.ShowToast(fileLabel(app, "Copied name", "已复制名称"), theme.ToneOK)
-	})
-	m.Item(app.TPeek(mswipeParityKeyCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-		ui.Current().WriteClipboard(entry.Path)
-		app.ShowToast(app.TPeek(i18n.KeyFilesCopiedPath), theme.ToneOK)
-	})
-	m.Item(app.TPeek(mswipeParityKeyRename)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
+	addCompactCopyItems(app, entry, m)
+	m.Item(app.TPeek(i18n.KeySwipeRename)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
 		mswipeParityStartRename(ctrl, pane, entry)
 	})
 	if pane.Kind.Peek() == PaneRemote && other != nil {
-		m.Item(app.TPeek(mswipeParityKeyDownload)).Icon(theme.MenuIcon(theme.IconDownload)).OnClick(func() {
+		m.Item(app.TPeek(i18n.KeySwipeDownload)).Icon(theme.MenuIcon(theme.IconDownload)).OnClick(func() {
 			ctrl.copySelection(pane, other, entry)
 		})
 	}
 	m.Item(app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
 		delReq.Set(&theme.MSwipeConfirm{
-			Title:       app.TfPeek(mswipeParityKeyConfirmDeleteFile, entry.Path),
+			Title:       app.TfPeek(i18n.KeySwipeConfirmDeleteFile, entry.Path),
 			Cancel:      app.TPeek(i18n.KeyCommonCancel),
-			Action:      app.TPeek(mswipeParityKeyContinue),
+			Action:      app.TPeek(i18n.KeySwipeContinue),
 			Destructive: true,
 			OnConfirm:   func() { ctrl.deleteEntries(pane, []sftp.FileEntry{entry}) },
 		})
@@ -365,14 +335,7 @@ func mswipeParityFileContextMenu(app *state.AppState, ctrl *Controller, pane, ot
 		ctrl.focusPane(pane)
 		ctrl.selectEntry(pane, entry, ui.Cmd)
 	})
-	if other != nil {
-		m.Item(app.TPeek(i18n.KeyFilesCopyToPeer)).OnClick(func() { ctrl.copySelection(pane, other, entry) })
-	}
-	m.Item(app.TPeek(i18n.KeyFilesNewFolderEllipsis)).OnClick(func() {
-		ctrl.focusPane(pane)
-		pane.NewFolderOpen.Set(true)
-	})
-	m.Item(app.TPeek(i18n.KeyCommonRefresh)).OnClick(func() { ctrl.RefreshPane(pane) })
+	addCompactPaneTailItems(app, ctrl, pane, other, entry, m)
 }
 
 func mswipeParityStartRename(ctrl *Controller, pane *PaneState, entry sftp.FileEntry) {
@@ -386,26 +349,12 @@ func mswipeParityFileMoreMenu(app *state.AppState, ctrl *Controller, pane, other
 	m.Item(app.TPeek(i18n.KeyFilesRenameEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
 		mswipeParityStartRename(ctrl, pane, entry)
 	})
-	m.Item(app.TPeek(mswipeParityKeyCopyName)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-		ui.Current().WriteClipboard(entry.Name)
-		app.ShowToast(fileLabel(app, "Copied name", "已复制名称"), theme.ToneOK)
-	})
-	m.Item(app.TPeek(mswipeParityKeyCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-		ui.Current().WriteClipboard(entry.Path)
-		app.ShowToast(app.TPeek(i18n.KeyFilesCopiedPath), theme.ToneOK)
-	})
+	addCompactCopyItems(app, entry, m)
 	m.Item(app.TPeek(i18n.KeyFilesDeleteEllipsis)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
 		pane.ConfirmDelete.Set(ctrl.actionEntries(pane, entry)) // inline ConfirmDelete bar ("Permanently delete ...?")
 	})
 	m.Separator()
-	if other != nil {
-		m.Item(app.TPeek(i18n.KeyFilesCopyToPeer)).OnClick(func() { ctrl.copySelection(pane, other, entry) })
-	}
-	m.Item(app.TPeek(i18n.KeyFilesNewFolderEllipsis)).OnClick(func() {
-		ctrl.focusPane(pane)
-		pane.NewFolderOpen.Set(true)
-	})
-	m.Item(app.TPeek(i18n.KeyCommonRefresh)).OnClick(func() { ctrl.RefreshPane(pane) })
+	addCompactPaneTailItems(app, ctrl, pane, other, entry, m)
 }
 
 // visibleSelection returns the selected files that the filter leaves shown.
@@ -414,13 +363,7 @@ func (c *Controller) visibleSelection(pane *PaneState) []sftp.FileEntry {
 	if len(selected) == 0 {
 		return nil
 	}
-	var out []sftp.FileEntry
-	for _, e := range c.VisibleEntriesFor(pane) {
-		if selected[e.Path] {
-			out = append(out, e)
-		}
-	}
-	return out
+	return filterSelectedEntries(c.VisibleEntriesFor(pane), selected)
 }
 
 // copyToLabel names the destination of a copy, which on a phone is out of sight.

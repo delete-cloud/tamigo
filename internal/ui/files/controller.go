@@ -483,6 +483,13 @@ func (c *Controller) ActivePane() *PaneState {
 	return c.Right
 }
 
+func (p *PaneState) resetBrowseState() {
+	p.clearSelection()
+	p.Filter.Set("")
+	p.BackStack.Set([]string{})
+	p.ForwardStack.Set([]string{})
+}
+
 // SetPaneLocal switches a pane (if allowed) to local filesystem browsing.
 func (c *Controller) SetPaneLocal(pane *PaneState, dir string) {
 	if !pane.AllowLocal {
@@ -494,10 +501,7 @@ func (c *Controller) SetPaneLocal(pane *PaneState, dir string) {
 	}
 	pane.Kind.Set(PaneLocal)
 	pane.MachineID.Set(uuid.Nil)
-	pane.clearSelection()
-	pane.Filter.Set("")
-	pane.BackStack.Set([]string{})
-	pane.ForwardStack.Set([]string{})
+	pane.resetBrowseState()
 
 	pane.RenameTarget.Set("")
 	pane.HostKeyPrompt.Set(nil)
@@ -549,10 +553,7 @@ func (c *Controller) SetPaneRemoteSnapshot(pane *PaneState, m domain.Machine, in
 	pane.MachineID.Set(machineID)
 	pane.Entries.Set(nil)
 	pane.CurrentPath.Set("")
-	pane.clearSelection()
-	pane.Filter.Set("")
-	pane.BackStack.Set([]string{})
-	pane.ForwardStack.Set([]string{})
+	pane.resetBrowseState()
 
 	pane.RenameTarget.Set("")
 	pane.HostKeyPrompt.Set(nil)
@@ -600,10 +601,7 @@ func (c *Controller) DisconnectPane(pane *PaneState) {
 	pane.MachineID.Set(uuid.Nil)
 	pane.CurrentPath.Set("/")
 	pane.Entries.Set([]sftp.FileEntry{})
-	pane.clearSelection()
-	pane.Filter.Set("")
-	pane.BackStack.Set([]string{})
-	pane.ForwardStack.Set([]string{})
+	pane.resetBrowseState()
 	pane.HostKeyPrompt.Set(nil)
 	pane.Error.Set("")
 	pane.Loading.Set(false)
@@ -809,38 +807,30 @@ func (c *Controller) Navigate(pane *PaneState, targetPath string) {
 	c.openPath(pane, targetPath, true)
 }
 
-// GoBack navigates to the previous directory in pane's history stack.
-func (c *Controller) GoBack(pane *PaneState) {
-	back := pane.BackStack.Peek()
-	if len(back) == 0 {
+func (c *Controller) stepHistory(pane *PaneState, from, to *ui.Signal[[]string]) {
+	stack := from.Peek()
+	if len(stack) == 0 {
 		return
 	}
-	prev := back[len(back)-1]
+	target := stack[len(stack)-1]
 	cur := pane.CurrentPath.Peek()
-	pane.BackStack.Set(append([]string(nil), back[:len(back)-1]...))
+	from.Set(append([]string(nil), stack[:len(stack)-1]...))
 	if cur != "" {
-		fwd := append([]string(nil), pane.ForwardStack.Peek()...)
-		fwd = append(fwd, cur)
-		pane.ForwardStack.Set(fwd)
+		dst := append([]string(nil), to.Peek()...)
+		dst = append(dst, cur)
+		to.Set(dst)
 	}
-	c.openPath(pane, prev, false)
+	c.openPath(pane, target, false)
+}
+
+// GoBack navigates to the previous directory in pane's history stack.
+func (c *Controller) GoBack(pane *PaneState) {
+	c.stepHistory(pane, pane.BackStack, pane.ForwardStack)
 }
 
 // GoForward navigates to the next directory in pane's forward history stack.
 func (c *Controller) GoForward(pane *PaneState) {
-	fwd := pane.ForwardStack.Peek()
-	if len(fwd) == 0 {
-		return
-	}
-	next := fwd[len(fwd)-1]
-	cur := pane.CurrentPath.Peek()
-	pane.ForwardStack.Set(append([]string(nil), fwd[:len(fwd)-1]...))
-	if cur != "" {
-		back := append([]string(nil), pane.BackStack.Peek()...)
-		back = append(back, cur)
-		pane.BackStack.Set(back)
-	}
-	c.openPath(pane, next, false)
+	c.stepHistory(pane, pane.ForwardStack, pane.BackStack)
 }
 
 // NavigateUp moves pane up to its parent directory.
@@ -890,6 +880,36 @@ func (c *Controller) RefreshPane(pane *PaneState) {
 	go c.loadRemoteDir(pane, pane.snapshot, pane.CurrentPath.Peek(), gen, ctx, cancel)
 }
 
+func (c *Controller) runRemotePaneOp(pane *PaneState, op func(RemoteClient) error, onSuccess func()) {
+	if pane.Loading.Peek() {
+		return
+	}
+	mid := pane.MachineID.Peek()
+	m := pane.snapshot
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
+		defer cancel()
+		rc, err := c.ensureRemoteClient(ctx, pane, m)
+		if err == nil {
+			err = op(rc)
+			if err != nil && !isFilesystemErr(err) {
+				pane.evictRemoteClient(rc)
+			}
+		}
+		c.post(func() {
+			if pane.MachineID.Peek() != mid {
+				return
+			}
+			if err != nil {
+				pane.Error.Set(err.Error())
+				return
+			}
+			onSuccess()
+			c.RefreshPane(pane)
+		})
+	}()
+}
+
 // CreateFolder creates a new folder inside pane's CurrentPath.
 func (c *Controller) CreateFolder(pane *PaneState, name string) {
 	trimmed := strings.TrimSpace(name)
@@ -897,55 +917,22 @@ func (c *Controller) CreateFolder(pane *PaneState, name string) {
 		pane.Error.Set("Folder name must be non-empty and contain no path separators")
 		return
 	}
+	clearInput := func() {
+		pane.NewFolderOpen.Set(false)
+		pane.NewFolderName.Set("")
+	}
 	if pane.Kind.Peek() == PaneLocal {
 		target := filepath.Join(pane.CurrentPath.Peek(), trimmed)
 		if err := os.MkdirAll(target, 0o755); err != nil {
 			pane.Error.Set(err.Error())
 			return
 		}
-		pane.NewFolderOpen.Set(false)
-		pane.NewFolderName.Set("")
+		clearInput()
 		c.RefreshPane(pane)
 		return
 	}
-	if pane.Loading.Peek() {
-		return
-	}
-	mid := pane.MachineID.Peek()
 	target := path.Join(pane.CurrentPath.Peek(), trimmed)
-	m := pane.snapshot
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
-		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, m)
-		if err != nil {
-			c.post(func() {
-				if pane.MachineID.Peek() == mid {
-					pane.Error.Set(err.Error())
-				}
-			})
-			return
-		}
-		if err := rc.Mkdir(target); err != nil {
-			if !isFilesystemErr(err) {
-				pane.evictRemoteClient(rc)
-			}
-			c.post(func() {
-				if pane.MachineID.Peek() == mid {
-					pane.Error.Set(err.Error())
-				}
-			})
-			return
-		}
-		c.post(func() {
-			if pane.MachineID.Peek() != mid {
-				return
-			}
-			pane.NewFolderOpen.Set(false)
-			pane.NewFolderName.Set("")
-			c.RefreshPane(pane)
-		})
-	}()
+	c.runRemotePaneOp(pane, func(rc RemoteClient) error { return rc.Mkdir(target) }, clearInput)
 }
 
 // RenameEntry renames oldPath inside pane to newBaseName.
@@ -955,55 +942,22 @@ func (c *Controller) RenameEntry(pane *PaneState, oldPath, newBaseName string) {
 		pane.Error.Set("New name must be non-empty and contain no path separators")
 		return
 	}
+	clearInput := func() {
+		pane.RenameTarget.Set("")
+		pane.RenameName.Set("")
+	}
 	if pane.Kind.Peek() == PaneLocal {
 		newPath := filepath.Join(filepath.Dir(oldPath), trimmed)
 		if err := os.Rename(oldPath, newPath); err != nil {
 			pane.Error.Set(err.Error())
 			return
 		}
-		pane.RenameTarget.Set("")
-		pane.RenameName.Set("")
+		clearInput()
 		c.RefreshPane(pane)
 		return
 	}
-	if pane.Loading.Peek() {
-		return
-	}
-	mid := pane.MachineID.Peek()
 	newPath := path.Join(path.Dir(oldPath), trimmed)
-	m := pane.snapshot
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), remoteOpTimeout)
-		defer cancel()
-		rc, err := c.ensureRemoteClient(ctx, pane, m)
-		if err != nil {
-			c.post(func() {
-				if pane.MachineID.Peek() == mid {
-					pane.Error.Set(err.Error())
-				}
-			})
-			return
-		}
-		if err := rc.Rename(oldPath, newPath); err != nil {
-			if !isFilesystemErr(err) {
-				pane.evictRemoteClient(rc)
-			}
-			c.post(func() {
-				if pane.MachineID.Peek() == mid {
-					pane.Error.Set(err.Error())
-				}
-			})
-			return
-		}
-		c.post(func() {
-			if pane.MachineID.Peek() != mid {
-				return
-			}
-			pane.RenameTarget.Set("")
-			pane.RenameName.Set("")
-			c.RefreshPane(pane)
-		})
-	}()
+	c.runRemotePaneOp(pane, func(rc RemoteClient) error { return rc.Rename(oldPath, newPath) }, clearInput)
 }
 
 func (c *Controller) submitTransferItems(items []pendingTransferItem) (uuid.UUID, error) {
@@ -1284,6 +1238,10 @@ func (c *Controller) VisibleEntriesFor(pane *PaneState) []sftp.FileEntry {
 	sortCol := pane.SortBy.Get()
 	asc := pane.SortAsc.Get()
 
+	return sortedEntries(base, needle, sortCol, asc)
+}
+
+func sortedEntries(base []sftp.FileEntry, needle string, sortCol SortColumn, asc bool) []sftp.FileEntry {
 	out := make([]sftp.FileEntry, 0, len(base))
 	for _, e := range base {
 		if needle != "" && !strings.Contains(strings.ToLower(e.Name), needle) {
@@ -1311,6 +1269,16 @@ func (c *Controller) VisibleEntriesFor(pane *PaneState) []sftp.FileEntry {
 		}
 		return less
 	})
+	return out
+}
+
+func filterSelectedEntries(entries []sftp.FileEntry, selected map[string]bool) []sftp.FileEntry {
+	var out []sftp.FileEntry
+	for _, e := range entries {
+		if selected[e.Path] {
+			out = append(out, e)
+		}
+	}
 	return out
 }
 

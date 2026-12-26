@@ -419,7 +419,7 @@ func renderMobileMoreHub(app *state.AppState, open func(state.Route)) {
 							Icon:   theme.IconCloud,
 							Title:  func() string { return mobileText(app.Locale.Get(), "Backup & Restore", "备份与恢复") },
 							Detail: func() string { return syncStatusLabel(app, app.SyncStatus.Get().Status) },
-							Tone:   func() theme.Tone { return syncStatusTone(app.SyncStatus.Get().Status) },
+							Tone:   func() theme.Tone { return theme.SyncStatusTone(app.SyncStatus.Get().Status) },
 							OnClick: func() {
 								app.SettingsTabRequest.Set("backup")
 								open(state.RouteSettings)

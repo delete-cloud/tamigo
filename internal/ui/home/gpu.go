@@ -19,7 +19,6 @@ import (
 // GPU and workload copy. The keys live here rather than in i18n.go so the
 // home package owns them; the catalogs (en.json, zh-CN.json) hold the text.
 const (
-	keyGPUCount        i18n.Key = "gpu.count"
 	keyGPUStale        i18n.Key = "gpu.stale"
 	keyGPUStaleAgo     i18n.Key = "gpu.stale_ago"
 	keyGPUUpdatedAgo   i18n.Key = "gpu.updated_ago"
@@ -31,9 +30,7 @@ const (
 	keyGPUGPUs         i18n.Key = "gpu.gpus"
 	keyGPUFan          i18n.Key = "gpu.fan"
 	keyGPUTitle        i18n.Key = "gpu.title"
-	keyGPUTileLabel    i18n.Key = "gpu.tile_label"
 	keyWorkloadTitle   i18n.Key = "workload.title"
-	keyWorkloadMore    i18n.Key = "workload.more"
 	keyWorkloadEmpty   i18n.Key = "workload.empty_title"
 	keyWorkloadEmptyD  i18n.Key = "workload.empty_desc"
 	keyWorkloadETA     i18n.Key = "workload.eta"
@@ -75,10 +72,6 @@ var workloadStateRank = map[string]int{
 // telemetryTick is how often freshness (stale GPUs, aging workloads, "3m ago")
 // is re-evaluated between samples.
 const telemetryTick = 15 * time.Second
-
-// denseGPUThreshold is the GPU count above which home cards switch to the
-// narrow tiles, so an 8-GPU host stays two short rows on a 240pt card.
-const denseGPUThreshold = 4
 
 // telemetryClock gives GPU and workload views a "now" that follows the
 // window's clock (a Tester's in tests) and moves on every telemetryTick

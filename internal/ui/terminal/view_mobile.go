@@ -140,13 +140,12 @@ type mobileWebViewRenderer struct {
 	wv            *mygo.WebView
 	sticky        *MTermParityStickyMachine
 	stickySig     *ui.Signal[MTermParityStickyState]
-	appCursorScan mtermParityAppCursorScanner
 	appCursorKeys atomic.Bool
 	dead          atomic.Bool
 
 	outputQ    *mobileOutputQueue
 	paste      *PasteController
-	modeScan   bracketedModeScanner
+	modeScan   terminalModeScanner
 	cbLocaleMu sync.RWMutex
 	locale     i18n.Locale
 
@@ -270,9 +269,8 @@ func (r *mobileWebViewRenderer) readLoop() {
 		if n > 0 {
 			// readLoop is the only goroutine feeding modeScan.
 			r.modeScan.Feed(buf[:n])
-			r.paste.SetBracketed(r.modeScan.Enabled())
-			r.appCursorScan.Feed(buf[:n])
-			r.appCursorKeys.Store(r.appCursorScan.Enabled())
+			r.paste.SetBracketed(r.modeScan.bracketedPaste)
+			r.appCursorKeys.Store(r.modeScan.appCursor)
 			encoded := base64.StdEncoding.EncodeToString(buf[:n])
 			r.enqueueOrEvalChunk(encoded)
 		}

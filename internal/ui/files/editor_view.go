@@ -70,14 +70,7 @@ func renderEditorSheet(c *Controller) {
 	e := c.Editor
 	// DialogBase writes false on Escape, Android back or outside clicks.
 	// Keep that request separate from the controller's document lifetime.
-	visible := ui.NewSignal(e.Open.Peek())
-	ui.Watch(e.Open.Get, func(open, _ bool) { visible.Set(open) })
-	ui.Watch(visible.Get, func(show, _ bool) {
-		if !show && e.Open.Peek() {
-			c.CloseEditor()
-			visible.Set(e.Open.Peek())
-		}
-	})
+	visible := controlledDialogVisible(e.Open, c.CloseEditor)
 	ui.DialogBase(visible, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
 		panel.Style(s.Width(s.Fill), s.MaxWidth(760), s.MaxHeight(s.Fill))

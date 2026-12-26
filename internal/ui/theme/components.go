@@ -664,6 +664,33 @@ func ToolbarPrimary(title string, icon IconName, onClick func()) ui.Element {
 	return btn
 }
 
+var optionStyle = s.Of(
+	s.Height(24),
+	s.PaddingX(12),
+	s.Radius(6),
+	s.Direction(s.Horizontal),
+	s.Align(s.Center),
+	s.Justify(s.Center),
+	s.Gap(5),
+	s.Cursor(s.CursorPointer),
+)
+
+func optionLabel[T comparable](sel *ui.Signal[T], item Option[T], size s.Attr) {
+	if item.Icon != "" {
+		Icon(item.Icon, 12, s.Color{}).Style(touchGlyphXS)
+	}
+	ui.Text(item.Label).Style(
+		size,
+		s.FontWeight(func() s.Weight {
+			if sel.Get() == item.Value {
+				return s.Medium
+			}
+			return s.Regular
+		}),
+		s.SingleLine(true),
+	)
+}
+
 // Segmented renders Tamio's RXSegmented control (24pt segments inside a radius-6 track).
 func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool) ui.Element {
 	// Leave room for longer labels in four-way controls on small phones.
@@ -701,14 +728,7 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 				)
 			}
 			itemAttrs := []s.Attr{
-				s.Height(24),
-				s.PaddingX(12),
-				s.Radius(6),
-				s.Direction(s.Horizontal),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Gap(5),
-				s.Cursor(s.CursorPointer),
+				optionStyle,
 				s.Background(func() s.Color {
 					if sel.Get() == item.Value {
 						return CAccentSolid
@@ -732,21 +752,11 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 			ui.ButtonBase().Style(itemAttrs...).OnClick(func() {
 				sel.Set(item.Value)
 			}).Children(func() {
-				if item.Icon != "" {
-					Icon(item.Icon, 12, s.Color{}).Style(touchGlyphXS)
-				}
-				ui.Text(item.Label).Style(
+				optionLabel(sel, item, s.Of(
 					s.FontSize(FontBody),
 					s.When(Compact, s.FontSize(14)),
 					s.When(narrow, s.FontSize(FontSM)),
-					s.FontWeight(func() s.Weight {
-						if sel.Get() == item.Value {
-							return s.Medium
-						}
-						return s.Regular
-					}),
-					s.SingleLine(true),
-				)
+				))
 			})
 		}
 	})
@@ -765,14 +775,7 @@ func Tabs[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 			item := opt
 			ui.ButtonBase().Style(
 				s.MinWidth(52),
-				s.Height(24),
-				s.PaddingX(12),
-				s.Radius(6),
-				s.Direction(s.Horizontal),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Gap(5),
-				s.Cursor(s.CursorPointer),
+				optionStyle,
 				s.Background(func() s.Color {
 					if sel.Get() == item.Value {
 						return CTabSelected
@@ -785,20 +788,7 @@ func Tabs[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 			).OnClick(func() {
 				sel.Set(item.Value)
 			}).Children(func() {
-				if item.Icon != "" {
-					Icon(item.Icon, 12, s.Color{}).Style(touchGlyphXS)
-				}
-				ui.Text(item.Label).Style(
-					s.FontSize(12.5),
-					s.When(Compact, s.FontSize(14)),
-					s.FontWeight(func() s.Weight {
-						if sel.Get() == item.Value {
-							return s.Medium
-						}
-						return s.Regular
-					}),
-					s.SingleLine(true),
-				)
+				optionLabel(sel, item, s.Of(s.FontSize(12.5), s.When(Compact, s.FontSize(14))))
 			})
 		}
 	})

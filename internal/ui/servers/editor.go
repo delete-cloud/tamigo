@@ -578,54 +578,11 @@ func EditorHost(app *state.AppState) ui.Element {
 
 	return ui.Box().Style(s.Size(0, 0)).Children(func() {
 		ui.DialogBase(openSig, func(backdrop, panel ui.Element) {
-			backdrop.Style(
-				s.Background(theme.CScrim),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.PaddingTop(func() float32 {
-					if isCompact.Get() {
-						return ui.Current().SafeArea().Get().Top
-					}
-					return theme.S6
-				}),
-				s.PaddingBottom(func() float32 {
-					if isCompact.Get() {
-						return ui.Current().SafeArea().Get().Bottom
-					}
-					return theme.S6
-				}),
-				s.PaddingLeft(func() float32 {
-					if isCompact.Get() {
-						return ui.Current().SafeArea().Get().Left
-					}
-					return theme.S6
-				}),
-				s.PaddingRight(func() float32 {
-					if isCompact.Get() {
-						return ui.Current().SafeArea().Get().Right
-					}
-					return theme.S6
-				}),
-			)
+			backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S6))
 			panel.Style(
-				s.Width(func() s.Length {
-					if isCompact.Get() {
-						return s.Fill
-					}
-					return s.Px(theme.EditorWidth)
-				}),
-				s.Height(func() s.Length {
-					if isCompact.Get() {
-						return s.Fill
-					}
-					return s.Auto
-				}),
-				s.MaxHeight(func() s.Length {
-					if isCompact.Get() {
-						return s.Fill
-					}
-					return s.Px(740)
-				}),
+				s.Width(theme.SheetSize(isCompact.Get, s.Px(theme.EditorWidth))),
+				s.Height(theme.SheetSize(isCompact.Get, s.Auto)),
+				s.MaxHeight(theme.SheetSize(isCompact.Get, s.Px(740))),
 				s.MinHeight(func() float32 {
 					if isCompact.Get() {
 						return 0

@@ -482,6 +482,14 @@ func resolveSessionMachineIDPeek(app *state.AppState, ctrl *Controller) uuid.UUI
 	return uuid.Nil
 }
 
+func serverToolOptions(app *state.AppState, loc i18n.Locale) []theme.Option[state.ServerTool] {
+	return []theme.Option[state.ServerTool]{
+		{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
+		{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
+		{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
+	}
+}
+
 func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signal[state.ServerTool], uiCtx *ui.Context, isCompact func() bool) {
 	theme.Toolbar(theme.ToolbarSpec{
 		Compact: compactFilesBar(app, ctrl, toolSig, uiCtx),
@@ -493,11 +501,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 					if mid == uuid.Nil {
 						return tr(app, i18n.KeyNavFiles)
 					}
-					name := ctrl.MachineName(mid)
-					if flag := theme.Flag(name); flag != "" {
-						return flag + " " + name
-					}
-					return name
+					return formatNameWithFlag(ctrl.MachineName(mid))
 				}).Style(theme.FBodyStrong, s.SingleLine(true))
 			})
 		},
@@ -509,11 +513,7 @@ func renderFilesToolbar(app *state.AppState, ctrl *Controller, toolSig *ui.Signa
 				return !isCompact() && resolveSessionMachineIDReactive(app, ctrl, false) != uuid.Nil
 			}, func() {
 				ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
-					theme.Segmented(toolSig, []theme.Option[state.ServerTool]{
-						{Value: state.ToolTerminal, Label: app.TLoc(loc, i18n.KeyNavTerminal), Icon: theme.IconSquareTerminal},
-						{Value: state.ToolFiles, Label: app.TLoc(loc, i18n.KeyNavFiles), Icon: theme.IconFolder},
-						{Value: state.ToolMonitor, Label: app.TLoc(loc, i18n.KeyNavMonitor), Icon: theme.IconActivity},
-					}, false)
+					theme.Segmented(toolSig, serverToolOptions(app, loc), false)
 				})
 			})
 		},
@@ -549,10 +549,8 @@ func dropFolder(row ui.Element, c *Controller, p *PaneState, dir func() string) 
 
 func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, isCompact func() bool) {
 	paneTitle := "Left"
-	transferIcon := theme.IconArrowRight
 	if pane.ID == "right" {
 		paneTitle = "Right"
-		transferIcon = theme.IconArrowLeft
 	}
 
 	paneCol := ui.Column().Style(paneColStyle).
@@ -568,7 +566,7 @@ func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, u
 			}, func() {
 				renderCompactPathBar(ctrl, pane)
 				renderPaneInlineBars(ctrl, pane)
-				renderPaneEntries(app, ctrl, pane, other, transferIcon, uiCtx)
+				renderPaneEntries(app, ctrl, pane, other, uiCtx)
 				renderSelectionBar(ctrl, pane, other)
 			})
 			return
@@ -621,11 +619,7 @@ func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, u
 								if lbl == "" {
 									lbl = mach.RemoteAddress
 								}
-								display := lbl
-								if flag := theme.Flag(lbl); flag != "" {
-									display = flag + " " + lbl
-								}
-								btn := theme.ButtonWith(display, theme.IconServer, theme.ButtonSecondary, theme.ButtonSmall, func() {
+								btn := theme.ButtonWith(formatNameWithFlag(lbl), theme.IconServer, theme.ButtonSecondary, theme.ButtonSmall, func() {
 									ctrl.SetPaneRemote(pane, mach.ID, "")
 								})
 								btn.Label(paneTitle + " " + lbl)
@@ -647,7 +641,7 @@ func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, u
 			renderPaneInlineBars(ctrl, pane)
 
 			// 6. Scrollable directory listing.
-			renderPaneEntries(app, ctrl, pane, other, transferIcon, uiCtx)
+			renderPaneEntries(app, ctrl, pane, other, uiCtx)
 		})
 	})
 }
@@ -676,10 +670,7 @@ func sourceItems(ctrl *Controller, pane *PaneState, m *ui.Menu) {
 			if lbl == "" {
 				lbl = mc.RemoteAddress
 			}
-			if flag := theme.Flag(lbl); flag != "" {
-				lbl = flag + " " + lbl
-			}
-			m.Item(lbl).
+			m.Item(formatNameWithFlag(lbl)).
 				Icon(theme.MenuIcon(theme.IconServer)).
 				Checked(curKind == PaneRemote && curMID == mc.ID).
 				OnClick(func() {
@@ -709,20 +700,7 @@ func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
 					theme.Icon(theme.IconServer, 13, theme.COnAccent)
 				})
 			})
-			ui.Text(func() string {
-				if pane.Kind.Get() == PaneLocal {
-					return tr(ctrl.app, i18n.KeyFilesLocal)
-				}
-				mid := pane.MachineID.Get()
-				if mid == uuid.Nil {
-					return tr(ctrl.app, i18n.KeyFilesNoServer)
-				}
-				name := ctrl.MachineName(mid)
-				if flag := theme.Flag(name); flag != "" {
-					return flag + " " + name
-				}
-				return name
-			}).Style(theme.FBodyStrong, s.SingleLine(true))
+			ui.Text(func() string { return paneSourceName(ctrl, pane) }).Style(theme.FBodyStrong, s.SingleLine(true))
 			theme.Icon(theme.IconChevronDown, 10, s.Palette.TextMuted)
 		})
 }
@@ -737,16 +715,9 @@ func paneActionItems(app *state.AppState, ctrl *Controller, pane *PaneState, uiC
 		ctrl.RefreshPane(pane)
 	})
 	m.Separator()
-	m.Item(trPeek(app, i18n.KeyFilesShowHidden)).Checked(ctrl.ShowHidden.Peek()).OnClick(func() {
-		ctrl.SetShowHidden(!ctrl.ShowHidden.Peek())
-	})
+	addShowHiddenItem(app, ctrl, m)
 	m.Item(trPeek(app, i18n.KeyFilesCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-		if uiCtx != nil {
-			uiCtx.Clipboard().SetText(pane.CurrentPath.Peek())
-		}
-		if app != nil {
-			app.ShowToast(trPeek(app, i18n.KeyFilesCopiedPath), theme.ToneOK)
-		}
+		copyPathToClipboard(app, uiCtx, pane.CurrentPath.Peek())
 	})
 	addGoToFolderItem(app, ctrl, pane, m)
 	if pane.Kind.Peek() == PaneRemote && pane.MachineID.Peek() != uuid.Nil && app != nil {
@@ -903,52 +874,62 @@ func renderColumnHeader(ctrl *Controller, pane *PaneState) {
 	})
 }
 
+func renderInlineInputBar(
+	ctrl *Controller,
+	compact bool,
+	open func() bool,
+	icon theme.IconName,
+	value *ui.Signal[string],
+	placeholderKey, submitKey i18n.Key,
+	onSubmit, onCancel func(),
+) {
+	ui.Show(open, func() {
+		ui.Box().Style(inlineBarStyle(theme.CSurfaceSunken)).Children(func() {
+			if !compact {
+				theme.Icon(icon, 14, theme.CAccent)
+			}
+			theme.TextField(value, trPeek(ctrl.app, placeholderKey), false).OnSubmit(onSubmit).Style(s.Grow(1))
+			inlineBarButtons(func() {
+				theme.SmallButton(func() string { return tr(ctrl.app, submitKey) }, theme.ButtonPrimary, onSubmit)
+				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonGhost, onCancel)
+			})
+		})
+		theme.Hairline(false)
+	})
+}
+
 func renderPaneInlineBars(ctrl *Controller, pane *PaneState) {
 	compact := compactNow()
 
 	// Inline New Folder bar.
-	ui.Show(func() bool { return pane.NewFolderOpen.Get() }, func() {
-		ui.Box().Style(inlineBarStyle(theme.CSurfaceSunken)).Children(func() {
-			if !compact {
-				theme.Icon(theme.IconFolderPlus, 14, theme.CAccent)
-			}
-			theme.TextField(pane.NewFolderName, trPeek(ctrl.app, i18n.KeyFilesNewFolderPlace), false).OnSubmit(func() {
-				ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
-			}).Style(s.Grow(1))
-			inlineBarButtons(func() {
-				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCreate) }, theme.ButtonPrimary, func() {
-					ctrl.CreateFolder(pane, pane.NewFolderName.Peek())
-				})
-				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonGhost, func() {
-					pane.NewFolderOpen.Set(false)
-					pane.NewFolderName.Set("")
-				})
-			})
-		})
-		theme.Hairline(false)
-	})
+	renderInlineInputBar(
+		ctrl, compact,
+		func() bool { return pane.NewFolderOpen.Get() },
+		theme.IconFolderPlus,
+		pane.NewFolderName,
+		i18n.KeyFilesNewFolderPlace,
+		i18n.KeyCommonCreate,
+		func() { ctrl.CreateFolder(pane, pane.NewFolderName.Peek()) },
+		func() {
+			pane.NewFolderOpen.Set(false)
+			pane.NewFolderName.Set("")
+		},
+	)
 
 	// Inline Rename bar.
-	ui.Show(func() bool { return pane.RenameTarget.Get() != "" }, func() {
-		ui.Box().Style(inlineBarStyle(theme.CSurfaceSunken)).Children(func() {
-			if !compact {
-				theme.Icon(theme.IconPencil, 14, theme.CAccent)
-			}
-			theme.TextField(pane.RenameName, trPeek(ctrl.app, i18n.KeyFilesNewNamePlace), false).OnSubmit(func() {
-				ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
-			}).Style(s.Grow(1))
-			inlineBarButtons(func() {
-				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyFilesApplyRename) }, theme.ButtonPrimary, func() {
-					ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek())
-				})
-				theme.SmallButton(func() string { return tr(ctrl.app, i18n.KeyCommonCancel) }, theme.ButtonGhost, func() {
-					pane.RenameTarget.Set("")
-					pane.RenameName.Set("")
-				})
-			})
-		})
-		theme.Hairline(false)
-	})
+	renderInlineInputBar(
+		ctrl, compact,
+		func() bool { return pane.RenameTarget.Get() != "" },
+		theme.IconPencil,
+		pane.RenameName,
+		i18n.KeyFilesNewNamePlace,
+		i18n.KeyFilesApplyRename,
+		func() { ctrl.RenameEntry(pane, pane.RenameTarget.Peek(), pane.RenameName.Peek()) },
+		func() {
+			pane.RenameTarget.Set("")
+			pane.RenameName.Set("")
+		},
+	)
 
 	// Inline Delete confirmation bar.
 	ui.Show(func() bool { return len(pane.ConfirmDelete.Get()) > 0 }, func() {
@@ -1071,12 +1052,12 @@ func parentDirPath(pane *PaneState) string {
 	return path.Dir(pane.CurrentPath.Peek())
 }
 
-func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneState, transferIcon theme.IconName, uiCtx *ui.Context) {
+func renderPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context) {
 	if !compactNow() {
 		renderDesktopPaneEntries(app, ctrl, pane, other, uiCtx)
 		return
 	}
-	renderCompactPaneEntries(app, ctrl, pane, other, transferIcon, uiCtx)
+	renderCompactPaneEntries(app, ctrl, pane)
 }
 
 func desktopColSpacer() {
@@ -1227,40 +1208,29 @@ func renderDesktopPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 		})
 }
 
-func desktopMetaCells(dateText, sizeText, kindText string) {
-	ui.Text(dateText).Style(
-		s.Width(132),
+func desktopMetaCell(text string, width, padLeft float32, extra ...s.Attr) {
+	attrs := []s.Attr{
+		s.Width(width),
 		s.MinWidth(0),
 		s.Shrink(0),
-		s.PaddingLeft(3),
+		s.PaddingLeft(padLeft),
 		s.FontSize(12),
 		s.TextColor(s.Palette.TextMuted),
 		s.SingleLine(true),
-	)
-	desktopColSpacer()
-	ui.Text(sizeText).Style(
-		s.Width(70),
-		s.MinWidth(0),
-		s.Shrink(0),
-		s.PaddingLeft(2.5),
-		s.FontSize(12),
-		theme.FTabular,
-		s.TextColor(s.Palette.TextMuted),
-		s.SingleLine(true),
-	)
-	desktopColSpacer()
-	ui.Text(kindText).Style(
-		s.Width(68),
-		s.MinWidth(0),
-		s.Shrink(0),
-		s.PaddingLeft(3),
-		s.FontSize(12),
-		s.TextColor(s.Palette.TextMuted),
-		s.SingleLine(true),
-	)
+	}
+	attrs = append(attrs, extra...)
+	ui.Text(text).Style(attrs...)
 }
 
-func renderCompactPaneEntries(app *state.AppState, ctrl *Controller, pane, other *PaneState, transferIcon theme.IconName, uiCtx *ui.Context) {
+func desktopMetaCells(dateText, sizeText, kindText string) {
+	desktopMetaCell(dateText, 132, 3)
+	desktopColSpacer()
+	desktopMetaCell(sizeText, 70, 2.5, theme.FTabular)
+	desktopColSpacer()
+	desktopMetaCell(kindText, 68, 3)
+}
+
+func renderCompactPaneEntries(app *state.AppState, ctrl *Controller, pane *PaneState) {
 	ui.ScrollView().Focusable().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S1), s.PaddingY(theme.S1), s.PaddingBottom(theme.S6), s.Gap(1)).Children(func() {
 			ui.Show(func() bool {
@@ -1288,44 +1258,7 @@ func renderCompactPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 				ui.For(func() []sftp.FileEntry { return ctrl.VisibleEntriesFor(pane) }, func(e sftp.FileEntry) string {
 					return fmt.Sprintf("%s:%s:%d:%d", pane.ID, e.Path, e.Size, e.ModTime.UnixNano())
 				}, func(e sftp.FileEntry) {
-					entry := e
-					menu := func(m *ui.Menu) {
-						if entry.IsDir {
-							m.Item(trPeek(app, i18n.KeyCommonOpen)).Icon(theme.MenuIcon(theme.IconFolderOpen)).OnClick(func() {
-								ctrl.Navigate(pane, entry.Path)
-							})
-						}
-						m.Item(fileLabel(app, "Select", "选择")).Checked(pane.SelectedPaths.Peek()[entry.Path]).OnClick(func() { ctrl.selectEntry(pane, entry, ui.Cmd) })
-						m.Item(trPeek(app, i18n.KeyFilesCopyToPeer)).Icon(theme.MenuIcon(transferIcon)).OnClick(func() {
-							ctrl.copySelection(pane, other, entry)
-						})
-						if !entry.IsDir && pane.Kind.Peek() == PaneRemote {
-							session := pane.SessionID.Peek()
-							m.Item(trPeek(app, i18n.KeyFilesEditRemoteFile)).Icon(theme.MenuIcon(theme.IconFileText)).OnClick(func() {
-								if pane.SessionID.Peek() == session {
-									ctrl.OpenRemoteEditor(pane, entry.Path)
-								}
-							})
-						}
-						m.Separator()
-						m.Item(trPeek(app, i18n.KeyFilesRenameEllipsis)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
-							pane.RenameTarget.Set(entry.Path)
-							pane.RenameName.Set(entry.Name)
-						})
-						m.Item(trPeek(app, i18n.KeyFilesCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-							if uiCtx != nil {
-								uiCtx.Clipboard().SetText(entry.Path)
-							}
-							if app != nil {
-								app.ShowToast(trPeek(app, i18n.KeyFilesCopiedPath), theme.ToneOK)
-							}
-						})
-						m.Separator()
-						m.Item(trPeek(app, i18n.KeyFilesDeleteEllipsis)).Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() {
-							pane.ConfirmDelete.Set(ctrl.actionEntries(pane, entry))
-						})
-					}
-					renderCompactEntry(app, ctrl, pane, entry, menu)
+					renderCompactEntry(app, ctrl, pane, e)
 				})
 			})
 		})
@@ -1601,4 +1534,24 @@ func transferSubtitle(app *state.AppState, cur sftp.TransferProgress) string {
 
 func shellQuote(p string) string {
 	return "'" + strings.ReplaceAll(p, "'", "'\\''") + "'"
+}
+
+func formatNameWithFlag(name string) string {
+	if flag := theme.Flag(name); flag != "" {
+		return flag + " " + name
+	}
+	return name
+}
+
+// A dismiss request can be declined, for example when the editor has unsaved changes.
+func controlledDialogVisible(open *ui.Signal[bool], onClose func()) *ui.Signal[bool] {
+	visible := ui.NewSignal(open.Peek())
+	ui.Watch(open.Get, func(isOpen, _ bool) { visible.Set(isOpen) })
+	ui.Watch(visible.Get, func(show, _ bool) {
+		if !show && open.Peek() {
+			onClose()
+			visible.Set(open.Peek())
+		}
+	})
+	return visible
 }

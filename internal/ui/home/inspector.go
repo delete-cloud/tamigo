@@ -547,24 +547,7 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 							s.LetterSpacing(0.4),
 							s.TextColor(s.Palette.TextMuted),
 						)
-						theme.LoadRings(
-							func() [3]float64 {
-								if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-									return [3]float64{
-										float64(info.System.Load1),
-										float64(info.System.Load5),
-										float64(info.System.Load15),
-									}
-								}
-								return [3]float64{}
-							},
-							func() int {
-								if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
-									return info.CPUCount
-								}
-								return 1
-							},
-						)
+						renderLoadRings(app, machineID)
 					})
 				})
 			})
@@ -572,45 +555,18 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 			// 2. Memory Box (Free / Used / Cache + RingGauge; Swap + 120pt UsageBar).
 			theme.Box(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-					theme.Fact(app.TLoc(loc, i18n.KeyInspectorFree), func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							v, _ := FormatKiBParts(info.Memory.MemFree)
-							return v
-						}
-						return "0"
-					}, func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							_, u := FormatKiBParts(info.Memory.MemFree)
-							return u
-						}
-						return "B"
-					}, s.Color{})
-					theme.Fact(app.TLoc(loc, i18n.KeyInspectorUsed), func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							v, _ := FormatKiBParts(info.Memory.PhyUsed)
-							return v
-						}
-						return "0"
-					}, func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							_, u := FormatKiBParts(info.Memory.PhyUsed)
-							return u
-						}
-						return "B"
-					}, theme.CSuccess)
-					theme.Fact(app.TLoc(loc, i18n.KeyInspectorCache), func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							v, _ := FormatKiBParts(MemoryCacheKiB(info.Memory))
-							return v
-						}
-						return "0"
-					}, func() string {
-						if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-							_, u := FormatKiBParts(MemoryCacheKiB(info.Memory))
-							return u
-						}
-						return "B"
-					}, theme.CInkTertiary)
+					memoryFact := func(label string, get func(domain.MemoryInfo) float64, dot s.Color) {
+						value, unit := metricParts(func() (string, string) {
+							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+								return FormatKiBParts(get(info.Memory))
+							}
+							return "0", "B"
+						})
+						theme.Fact(label, value, unit, dot)
+					}
+					memoryFact(app.TLoc(loc, i18n.KeyInspectorFree), func(m domain.MemoryInfo) float64 { return m.MemFree }, s.Color{})
+					memoryFact(app.TLoc(loc, i18n.KeyInspectorUsed), func(m domain.MemoryInfo) float64 { return m.PhyUsed }, theme.CSuccess)
+					memoryFact(app.TLoc(loc, i18n.KeyInspectorCache), MemoryCacheKiB, theme.CInkTertiary)
 					theme.RingGauge(
 						func() float64 {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
@@ -635,19 +591,14 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 				ui.Show(hasSwap, func() {
 					theme.Hairline(false)
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
-						theme.Fact(app.TLoc(loc, i18n.KeyInspectorSwap), func() string {
+						value, unit := metricParts(func() (string, string) {
 							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-								v, _ := FormatKiBParts(info.Memory.SwapUsed)
-								return v
+								v, u := FormatKiBParts(info.Memory.SwapUsed)
+								return v, u + " of " + FormatKiB(info.Memory.SwapTotal)
 							}
-							return "0"
-						}, func() string {
-							if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-								_, u := FormatKiBParts(info.Memory.SwapUsed)
-								return u + " of " + FormatKiB(info.Memory.SwapTotal)
-							}
-							return ""
-						}, s.Color{})
+							return "0", ""
+						})
+						theme.Fact(app.TLoc(loc, i18n.KeyInspectorSwap), value, unit, s.Color{})
 						ui.Box().Style(s.Width(120), s.Shrink(0)).Children(func() {
 							theme.UsageBar(func() float64 {
 								if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.Memory.SwapTotal > 0 {
@@ -929,60 +880,47 @@ func renderOverviewTab(app *state.AppState, is *inspectorState, hist *historySto
 	})
 }
 
+// Value and unit are tracked independently. Read the current sample in
+// each callback so a unit change does not require remounting the view.
+func metricParts(read func() (string, string)) (value, unit func() string) {
+	return func() string { v, _ := read(); return v },
+		func() string { _, u := read(); return u }
+}
+
 func renderTrafficRow(read func() (rxRate, txRate, rxTotal, txTotal int64)) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
-		theme.Fact("↑/s", func() string {
+		txValue, txUnit := metricParts(func() (string, string) {
 			_, tx, _, _ := read()
-			v, _ := FormatRateParts(tx)
-			return v
-		}, func() string {
-			_, tx, _, _ := read()
-			_, u := FormatRateParts(tx)
-			return u
-		}, s.Color{})
-		theme.Fact("↓/s", func() string {
-			rx, _, _, _ := read()
-			v, _ := FormatRateParts(rx)
-			return v
-		}, func() string {
-			rx, _, _, _ := read()
-			_, u := FormatRateParts(rx)
-			return u
-		}, s.Color{})
-		ui.Column().Style(s.Grow(1), s.Align(s.End), s.Gap(2)).Children(func() {
-			renderTotalPillLine("↑", func() float64 {
-				_, _, _, txTot := read()
-				return float64(txTot)
-			}, theme.COrange)
-			renderTotalPillLine("↓", func() float64 {
-				_, _, rxTot, _ := read()
-				return float64(rxTot)
-			}, theme.CSuccess)
+			return FormatRateParts(tx)
 		})
-		theme.ShareRing(
-			func() float64 {
-				_, _, _, txTot := read()
-				return float64(txTot)
-			},
-			func() float64 {
-				_, _, rxTot, _ := read()
-				return float64(rxTot)
-			},
-		)
+		theme.Fact("↑/s", txValue, txUnit, s.Color{})
+		rxValue, rxUnit := metricParts(func() (string, string) {
+			rx, _, _, _ := read()
+			return FormatRateParts(rx)
+		})
+		theme.Fact("↓/s", rxValue, rxUnit, s.Color{})
+		txTotal := func() float64 {
+			_, _, _, tx := read()
+			return float64(tx)
+		}
+		rxTotal := func() float64 {
+			_, _, rx, _ := read()
+			return float64(rx)
+		}
+		ui.Column().Style(s.Grow(1), s.Align(s.End), s.Gap(2)).Children(func() {
+			renderTotalPillLine("↑", txTotal, theme.COrange)
+			renderTotalPillLine("↓", rxTotal, theme.CSuccess)
+		})
+		theme.ShareRing(txTotal, rxTotal)
 	})
 }
 
 func renderTotalPillLine(arrow string, bytesFn func() float64, barColor s.Color) {
 	ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 		ui.Text(arrow).Style(s.FontSize(theme.FontCaption), s.TextColor(s.Palette.TextMuted))
-		ui.Text(func() string {
-			v, _ := FormatBytesParts(bytesFn())
-			return v
-		}).Style(s.FontSize(theme.FontBody), s.FontWeight(s.Bold), theme.FTabular, s.TextColor(s.Palette.Text))
-		ui.Text(func() string {
-			_, u := FormatBytesParts(bytesFn())
-			return u
-		}).Style(s.FontSize(theme.FontAxis), s.TextColor(s.Palette.TextMuted))
+		value, unit := metricParts(func() (string, string) { return FormatBytesParts(bytesFn()) })
+		ui.Text(value).Style(s.FontSize(theme.FontBody), s.FontWeight(s.Bold), theme.FTabular, s.TextColor(s.Palette.Text))
+		ui.Text(unit).Style(s.FontSize(theme.FontAxis), s.TextColor(s.Palette.TextMuted))
 		ui.Box().Style(s.Size(3, 9), s.Shrink(0), s.Radius(1.5), s.Background(barColor))
 	})
 }

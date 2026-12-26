@@ -340,27 +340,31 @@ func MonitorPage(app *state.AppState, machineID uuid.UUID) ui.Element {
 	})
 }
 
+func renderLoadRings(app *state.AppState, machineID uuid.UUID) {
+	theme.LoadRings(
+		func() [3]float64 {
+			if info := app.MetricsByMachine.Get()[machineID]; info != nil {
+				return [3]float64{
+					float64(info.System.Load1),
+					float64(info.System.Load5),
+					float64(info.System.Load15),
+				}
+			}
+			return [3]float64{}
+		},
+		func() int {
+			if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
+				return info.CPUCount
+			}
+			return 1
+		},
+	)
+}
+
 func renderMonitorLoadCard(app *state.AppState, machineID uuid.UUID) {
 	theme.Card(func() {
 		theme.CardHead("Load", func() {
-			theme.LoadRings(
-				func() [3]float64 {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-						return [3]float64{
-							float64(info.System.Load1),
-							float64(info.System.Load5),
-							float64(info.System.Load15),
-						}
-					}
-					return [3]float64{}
-				},
-				func() int {
-					if info := app.MetricsByMachine.Get()[machineID]; info != nil && info.CPUCount > 0 {
-						return info.CPUCount
-					}
-					return 1
-				},
-			)
+			renderLoadRings(app, machineID)
 		})
 		theme.MetricView(func() string {
 			if info := app.MetricsByMachine.Get()[machineID]; info != nil {
@@ -405,19 +409,19 @@ func renderThroughputCard(app *state.AppState, hist *historyStore, machineID uui
 		lineCol = theme.CSeries2
 		fillCol = theme.CSeries2Fill
 	}
+	series := func() []float64 {
+		info := app.MetricsByMachine.Get()[machineID]
+		if isReceive {
+			return hist.rxSeries(machineID, info)
+		}
+		return hist.txSeries(machineID, info)
+	}
 	theme.CardChrome(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(theme.S4), s.PaddingBottom(theme.S2), s.Gap(theme.S1)).Children(func() {
 			theme.CardHead(title, func() {
 				ui.Text(func() string {
-					info := app.MetricsByMachine.Get()[machineID]
-					var series []float64
-					if isReceive {
-						series = hist.rxSeries(machineID, info)
-					} else {
-						series = hist.txSeries(machineID, info)
-					}
 					var peak float64
-					for _, v := range series {
+					for _, v := range series() {
 						if v > peak {
 							peak = v
 						}
@@ -428,38 +432,21 @@ func renderThroughputCard(app *state.AppState, hist *historyStore, machineID uui
 					return "peak " + FormatRate(int64(peak))
 				}).Style(theme.FHelp, theme.FTabular)
 			})
-			theme.MetricView(func() string {
-				if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-					rx, tx, _, _ := AggregateNetwork(info.Network)
-					if isReceive {
-						v, _ := FormatRateParts(rx)
-						return v
-					}
-					v, _ := FormatRateParts(tx)
-					return v
+			value, unit := metricParts(func() (string, string) {
+				info := app.MetricsByMachine.Get()[machineID]
+				if info == nil {
+					return "0", "B/s"
 				}
-				return "0"
-			}, func() string {
-				if info := app.MetricsByMachine.Get()[machineID]; info != nil {
-					rx, tx, _, _ := AggregateNetwork(info.Network)
-					if isReceive {
-						_, u := FormatRateParts(rx)
-						return u
-					}
-					_, u := FormatRateParts(tx)
-					return u
+				rx, tx, _, _ := AggregateNetwork(info.Network)
+				if isReceive {
+					return FormatRateParts(rx)
 				}
-				return "B/s"
-			}, false)
+				return FormatRateParts(tx)
+			})
+			theme.MetricView(value, unit, false)
 		})
 		ui.Spacer()
-		theme.Sparkline(func() []float64 {
-			info := app.MetricsByMachine.Get()[machineID]
-			if isReceive {
-				return hist.rxSeries(machineID, info)
-			}
-			return hist.txSeries(machineID, info)
-		}, lineCol, fillCol)
+		theme.Sparkline(series, lineCol, fillCol)
 	}, s.Grow(1), s.MinWidth(0), s.MinHeight(156))
 }
 

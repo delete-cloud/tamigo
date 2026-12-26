@@ -107,32 +107,32 @@ func TestEncodeSnippetInput(t *testing.T) {
 }
 
 func TestBracketedModeScanner(t *testing.T) {
-	var s1 bracketedModeScanner
-	if s1.Enabled() {
+	var s1 terminalModeScanner
+	if s1.bracketedPaste {
 		t.Fatal("scanner must start disabled")
 	}
 	// Byte-by-byte across arbitrary boundaries.
 	seq := []byte("prompt$ \x1b[?2004h")
 	for i := 0; i < len(seq); i++ {
 		s1.Feed(seq[i : i+1])
-		if i < len(seq)-1 && s1.Enabled() {
+		if i < len(seq)-1 && s1.bracketedPaste {
 			t.Fatalf("enabled before final byte at %d", i)
 		}
 	}
-	if !s1.Enabled() {
+	if !s1.bracketedPaste {
 		t.Fatal("expected ?2004h to enable")
 	}
 	s1.Feed([]byte("\x1b[?2004l"))
-	if s1.Enabled() {
+	if s1.bracketedPaste {
 		t.Fatal("expected ?2004l to disable")
 	}
 
 	s1.Feed([]byte("\x1b[?1000;2004;25h"))
-	if !s1.Enabled() {
+	if !s1.bracketedPaste {
 		t.Fatal("multi-param CSI with 2004 must enable")
 	}
 	s1.Feed([]byte("\x1b[?25;2004l"))
-	if s1.Enabled() {
+	if s1.bracketedPaste {
 		t.Fatal("multi-param CSI ?25;2004l must disable")
 	}
 
@@ -150,24 +150,44 @@ func TestBracketedModeScanner(t *testing.T) {
 		"\x1b[?2004m",          // wrong final byte
 	}
 	for _, seq := range negatives {
-		var s bracketedModeScanner
+		var s terminalModeScanner
 		s.Feed([]byte(seq))
-		if s.Enabled() {
+		if s.bracketedPaste {
 			t.Fatalf("sequence %q must not enable bracketed mode", seq)
 		}
 	}
 
 	// CSI starting with ESC after aborting another sequence.
-	var s2 bracketedModeScanner
+	var s2 terminalModeScanner
 	s2.Feed([]byte("\x1b[\x1b[?2004h"))
-	if !s2.Enabled() {
+	if !s2.bracketedPaste {
 		t.Fatal("nested ESC must restart CSI cleanly")
 	}
 	// 8-bit C1 CSI (0x9b).
-	var s3 bracketedModeScanner
+	var s3 terminalModeScanner
 	s3.Feed([]byte{0x9b, '?', '2', '0', '0', '4', 'h'})
-	if !s3.Enabled() {
+	if !s3.bracketedPaste {
 		t.Fatal("8-bit CSI 0x9b ?2004h must enable")
+	}
+}
+
+func TestTerminalModesAcrossChunks(t *testing.T) {
+	var scan terminalModeScanner
+	for _, step := range []struct {
+		chunk         string
+		cursor, paste bool
+	}{
+		{"\x1b[?1;20", false, false},
+		{"04h", true, true},
+		{"\x1b[?1l", false, true},
+		{"\x1b[?2004;1h", true, true},
+		{"\x9b?2004l", true, false},
+		{"\x1b[?1;2004l", false, false},
+	} {
+		scan.Feed([]byte(step.chunk))
+		if scan.appCursor != step.cursor || scan.bracketedPaste != step.paste {
+			t.Fatalf("after %q: cursor=%t paste=%t, want %t %t", step.chunk, scan.appCursor, scan.bracketedPaste, step.cursor, step.paste)
+		}
 	}
 }
 

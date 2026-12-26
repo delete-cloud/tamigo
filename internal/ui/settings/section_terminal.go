@@ -29,20 +29,6 @@ func updateGhostty(app *state.AppState, fn func(*domain.GhosttySettings)) error 
 	})
 }
 
-func normalizeGhosttyHexInput(val string) (string, bool) {
-	h := strings.TrimPrefix(strings.TrimSpace(val), "#")
-	if h == "" {
-		return "", true
-	}
-	if len(h) != 6 && len(h) != 8 {
-		return "", false
-	}
-	if _, err := strconv.ParseUint(h, 16, 32); err != nil {
-		return "", false
-	}
-	return "#" + strings.ToLower(h), true
-}
-
 func clampFloat32(v, lo, hi float32) float32 {
 	if v < lo {
 		return lo
@@ -86,31 +72,13 @@ func renderGeneralCategory(app *state.AppState, loc i18n.Locale, openBackup func
 	renderGroup(
 		trLoc(loc, "Sessions", "会话"),
 		nil,
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Show session automatically", "连接后自动打开会话界面",
-				"Switch to Terminal or Files automatically when opening a server session.", "从首页或服务器列表发起连接时自动切换到终端或文件界面。",
-				func(p domain.Preferences) bool { return p.OpenInterfaceAutomatically },
-				func(p *domain.Preferences, v bool) { p.OpenInterfaceAutomatically = v })
-		},
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Ask before closing active session", "关闭活动会话前确认",
-				"Confirm before closing a connected terminal tab to prevent losing running commands.", "关闭已连接的终端标签页前弹出确认提示，避免误中断任务。",
-				func(p domain.Preferences) bool { return !p.DisableConfirmation },
-				func(p *domain.Preferences, v bool) { p.DisableConfirmation = !v })
-		},
+		openSessionRow(app, loc),
+		confirmCloseRow(app, loc),
 	)
 	renderGroup(
 		trLoc(loc, "Files", "文件"),
 		nil,
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Show hidden files", "SFTP 显示隐藏文件",
-				"Show files whose names start with a dot in SFTP panes.", "在 SFTP 文件浏览器中显示以点号开头的隐藏文件。",
-				func(p domain.Preferences) bool { return p.ShowHiddenFiles },
-				func(p *domain.Preferences, v bool) { p.ShowHiddenFiles = v })
-		},
+		hiddenFilesRow(app, loc),
 	)
 	renderGroup(
 		trLoc(loc, "Backup & Sync", "备份与同步"),
@@ -139,32 +107,33 @@ func renderGSFloatStepperRow(
 ) {
 	preferenceRow(trLoc(loc, titleEN, titleZH), desc, func() {
 		ui.Row().Style(rowCenterGapStyle).Children(func() {
-			theme.SmallButton("-", theme.ButtonSecondary, func() {
+			adjust := func(delta float32) {
 				cur := get(parseGhosttyPeek(app))
-				next := clampFloat32(float32(math.Round(float64(cur-step)*1000))/1000, minVal, maxVal)
+				next := clampFloat32(float32(math.Round(float64(cur+delta)*1000))/1000, minVal, maxVal)
 				if next == cur {
 					return
 				}
 				if err := updateGhostty(app, func(gs *domain.GhosttySettings) { set(gs, next) }); err != nil {
 					app.ShowToast(err.Error(), theme.ToneDanger)
 				}
-			}).Label(trLoc(loc, "Decrease "+titleEN, "减小"+titleZH))
+			}
+			theme.SmallButton("-", theme.ButtonSecondary, func() { adjust(-step) }).Label(trLoc(loc, "Decrease "+titleEN, "减小"+titleZH))
 			ui.Text(func() string {
 				v := get(parseGhosttyTracked(app))
 				return strconv.FormatFloat(float64(v), 'f', -1, 32) + unit
 			}).Style(theme.FCode, theme.FTabular, s.MinWidth(54), s.TextAlign(s.Center))
-			theme.SmallButton("+", theme.ButtonSecondary, func() {
-				cur := get(parseGhosttyPeek(app))
-				next := clampFloat32(float32(math.Round(float64(cur+step)*1000))/1000, minVal, maxVal)
-				if next == cur {
-					return
-				}
-				if err := updateGhostty(app, func(gs *domain.GhosttySettings) { set(gs, next) }); err != nil {
-					app.ShowToast(err.Error(), theme.ToneDanger)
-				}
-			}).Label(trLoc(loc, "Increase "+titleEN, "增大"+titleZH))
+			theme.SmallButton("+", theme.ButtonSecondary, func() { adjust(step) }).Label(trLoc(loc, "Increase "+titleEN, "增大"+titleZH))
 		})
 	})
+}
+
+func bindGhosttySelection[T comparable](app *state.AppState, get func(domain.GhosttySettings) T, set func(*domain.GhosttySettings, T)) *ui.Signal[T] {
+	return bindSelection(app,
+		func() T { return get(parseGhosttyTracked(app)) },
+		func() T { return get(parseGhosttyPeek(app)) },
+		func(sel T) error {
+			return updateGhostty(app, func(gs *domain.GhosttySettings) { set(gs, sel) })
+		})
 }
 
 func renderGSSegmentedRow[T comparable](
@@ -175,21 +144,7 @@ func renderGSSegmentedRow[T comparable](
 	get func(domain.GhosttySettings) T,
 	set func(*domain.GhosttySettings, T),
 ) {
-	sig := ui.NewSignal(get(parseGhosttyPeek(app)))
-	ui.Watch(func() T {
-		return get(parseGhosttyTracked(app))
-	}, func(want, _ T) {
-		if sig.Peek() != want {
-			sig.Set(want)
-		}
-	})
-	ui.Watch(sig.Get, func(sel, _ T) {
-		if sel != get(parseGhosttyPeek(app)) {
-			if err := updateGhostty(app, func(gs *domain.GhosttySettings) { set(gs, sel) }); err != nil {
-				app.ShowToast(err.Error(), theme.ToneDanger)
-			}
-		}
-	})
+	sig := bindGhosttySelection(app, get, set)
 	preferenceRow(trLoc(loc, titleEN, titleZH), desc, func() {
 		theme.Segmented(sig, opts, compactSettings())
 	})
@@ -216,7 +171,7 @@ func renderGSHexColorRow(
 		return get(parseGhosttyTracked(app))
 	}, func(want, _ string) {
 		cur := sig.Peek()
-		if nc, ok := normalizeGhosttyHexInput(cur); ok && nc == want {
+		if nc, ok := domain.NormalizeGhosttyHex(cur); ok && nc == want {
 			return
 		}
 		if cur != want {
@@ -234,7 +189,7 @@ func renderGSHexColorRow(
 				s.BorderColor(theme.CFill8),
 				s.Background(func() s.Color {
 					gs := parseGhosttyTracked(app)
-					if raw, ok := normalizeGhosttyHexInput(get(gs)); ok && raw != "" {
+					if raw, ok := domain.NormalizeGhosttyHex(get(gs)); ok && raw != "" {
 						if c, err := s.ParseHex(raw); err == nil {
 							return c
 						}
@@ -246,7 +201,7 @@ func renderGSHexColorRow(
 			inp.Label(inputLabel)
 			inp.Style(s.Width(108), s.Shrink(0))
 			inp.OnChange(func() {
-				nc, ok := normalizeGhosttyHexInput(sig.Peek())
+				nc, ok := domain.NormalizeGhosttyHex(sig.Peek())
 				if !ok {
 					return
 				}

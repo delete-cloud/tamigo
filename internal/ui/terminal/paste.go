@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"bytes"
 	"errors"
 	"strconv"
 	"strings"
@@ -86,21 +87,19 @@ const (
 	pasteScanStr
 )
 
-// bracketedModeScanner tracks DEC private mode 2004 (bracketed paste) from a
+// terminalModeScanner tracks DEC modes 1 (cursor keys) and 2004 (bracketed paste) in a
 // byte stream of PTY output. Feed is safe across arbitrary chunk boundaries and
 // skips OSC/DCS/APC string payloads. Not safe for concurrent use.
-type bracketedModeScanner struct {
-	state    uint8
-	enabled  bool
-	params   [64]byte
-	n        int
-	over     bool
-	intermed bool
+type terminalModeScanner struct {
+	state                     uint8
+	appCursor, bracketedPaste bool
+	params                    [64]byte
+	n                         int
+	over                      bool
+	intermed                  bool
 }
 
-func (s *bracketedModeScanner) Enabled() bool { return s.enabled }
-
-func (s *bracketedModeScanner) Feed(p []byte) {
+func (s *terminalModeScanner) Feed(p []byte) {
 	for _, b := range p {
 		switch s.state {
 		case pasteScanGround:
@@ -152,38 +151,26 @@ func (s *bracketedModeScanner) Feed(p []byte) {
 	}
 }
 
-func (s *bracketedModeScanner) resetCSI() {
+func (s *terminalModeScanner) resetCSI() {
 	s.state = pasteScanCSI
 	s.n = 0
 	s.over = false
 	s.intermed = false
 }
 
-func (s *bracketedModeScanner) finishCSI(final byte) {
+func (s *terminalModeScanner) finishCSI(final byte) {
 	if s.over || s.intermed || s.n < 2 || s.params[0] != '?' || (final != 'h' && final != 'l') {
 		return
 	}
-	body := s.params[1:s.n]
-	for len(body) > 0 {
-		part := body
-		if i := indexByte(part, ';'); i >= 0 {
-			part, body = body[:i], body[i+1:]
-		} else {
-			body = nil
-		}
-		if string(part) == "2004" {
-			s.enabled = final == 'h'
+	enabled := final == 'h'
+	for part := range bytes.SplitSeq(s.params[1:s.n], []byte(";")) {
+		switch string(part) {
+		case "1":
+			s.appCursor = enabled
+		case "2004":
+			s.bracketedPaste = enabled
 		}
 	}
-}
-
-func indexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
-		}
-	}
-	return -1
 }
 
 // PasteController is the single paste-encoding and confirmation pipeline for

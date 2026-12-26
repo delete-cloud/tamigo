@@ -207,21 +207,6 @@ func (vm *backupSectionState) buildWithPreservedSecrets(app *state.AppState) (do
 	return profile, secret, nil
 }
 
-func syncStatusTone(st domain.BackupSyncStatus) theme.Tone {
-	switch st {
-	case domain.BackupStatusSynced:
-		return theme.ToneOK
-	case domain.BackupStatusSyncing:
-		return theme.ToneAccent
-	case domain.BackupStatusLocked:
-		return theme.ToneWarn
-	case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
-		return theme.ToneDanger
-	default:
-		return theme.ToneNeutral
-	}
-}
-
 func syncStatusLabel(app *state.AppState, st domain.BackupSyncStatus) string {
 	switch st {
 	case domain.BackupStatusOff:
@@ -322,7 +307,7 @@ func renderSyncOverviewGroup(app *state.AppState, vm *backupSectionState, loc i1
 					ui.Column().Style(s.Align(s.End), s.Gap(2)).Children(func() {
 						ui.Row().Style(rowCenterGapStyle).Children(func() {
 							theme.DynamicStatusDot(func() theme.Tone {
-								return syncStatusTone(app.SyncStatus.Get().Status)
+								return theme.SyncStatusTone(app.SyncStatus.Get().Status)
 							}, 8)
 							ui.Text(func() string {
 								return syncStatusLabel(app, app.SyncStatus.Get().Status)

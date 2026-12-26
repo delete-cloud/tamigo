@@ -64,6 +64,33 @@ func SafeAreaPadding(extra float32) s.Attr {
 	)
 }
 
+// SheetBackdrop centers a dialog with a desktop margin or the phone's live
+// safe-area insets. Only compact windows subscribe to inset changes.
+func SheetBackdrop(compact func() bool, margin float32) s.Attr {
+	insets := func() ui.Insets {
+		if compact() {
+			return ui.Current().SafeArea().Get()
+		}
+		return ui.Insets{Top: margin, Bottom: margin, Left: margin, Right: margin}
+	}
+	return s.Of(s.Background(CScrim), s.Align(s.Center), s.Justify(s.Center),
+		s.PaddingTop(func() float32 { return insets().Top }),
+		s.PaddingBottom(func() float32 { return insets().Bottom }),
+		s.PaddingLeft(func() float32 { return insets().Left }),
+		s.PaddingRight(func() float32 { return insets().Right }),
+	)
+}
+
+// SheetSize fills a compact window and otherwise uses the desktop dimension.
+func SheetSize(compact func() bool, desktop s.Length) func() s.Length {
+	return func() s.Length {
+		if compact() {
+			return s.Fill
+		}
+		return desktop
+	}
+}
+
 // BackNav is where a pushed phone page goes back to.
 type BackNav struct {
 	Label func() string

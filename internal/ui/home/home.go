@@ -366,7 +366,7 @@ func Page(app *state.AppState) ui.Element {
 									ui.For(filtered.Get, func(m domain.Machine) uuid.UUID {
 										return m.ID
 									}, func(m domain.Machine) {
-										renderCompactStatusCard(cards, clock, m, refreshingAll)
+										renderCompactStatusCard(cards, m, refreshingAll)
 									})
 								})
 							}, func() {
@@ -650,6 +650,45 @@ func refreshOneMachine(app *state.AppState, m domain.Machine) {
 	}()
 }
 
+func statusCardSelectionStyle(cards *cardSelection, mid uuid.UUID) s.Attr {
+	isSelected := func() bool { return cards.isSelectedTracked(mid) }
+	return s.Of(
+		s.Cursor(s.CursorPointer),
+		s.BorderWidth(func() float32 {
+			if isSelected() {
+				return 1.5
+			}
+			return 0.5
+		}),
+		s.BorderColor(func() s.Color {
+			if isSelected() {
+				return theme.CAccent.Alpha(0.70)
+			}
+			return s.Palette.Border
+		}),
+		s.When(func() bool { return !isSelected() }, statusCardHoverRing),
+	)
+}
+
+func machineOSLabel(app *state.AppState, mid uuid.UUID) string {
+	info := app.MetricsByMachine.Get()[mid]
+	if info == nil {
+		return ""
+	}
+	badge := FormatOSBadge(info.System.ReleaseName)
+	up := FormatUptime(info.System.UptimeSec)
+	switch {
+	case badge != "" && up != "—":
+		return badge + " · " + up
+	case badge != "":
+		return badge
+	case up != "—":
+		return up
+	default:
+		return ""
+	}
+}
+
 // renderDesktopStatusCard renders Tamio's 114pt StatusCard face.
 func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.Signal[bool], refreshAll func(), gridW func() float32) {
 	app := cards.app
@@ -658,7 +697,6 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 	flag := CountryFlag(baseName)
 	upperName := strings.ToUpper(baseName)
 
-	isSelected := func() bool { return cards.isSelectedTracked(mid) }
 	refreshOne := func() { refreshOneMachine(app, m) }
 
 	card := theme.Card(func() {
@@ -721,24 +759,7 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 									theme.OSLogo(rel, osLogoSize)
 								}
 							})
-							ui.Text(func() string {
-								info := app.MetricsByMachine.Get()[mid]
-								if info == nil {
-									return ""
-								}
-								badge := FormatOSBadge(info.System.ReleaseName)
-								up := FormatUptime(info.System.UptimeSec)
-								switch {
-								case badge != "" && up != "—":
-									return badge + " · " + up
-								case badge != "":
-									return badge
-								case up != "—":
-									return up
-								default:
-									return ""
-								}
-							}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							ui.Text(func() string { return machineOSLabel(app, mid) }).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 						})
 					})
 				})
@@ -770,56 +791,7 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 				switch st {
 				case 3:
 					ui.Row().Style(s.Width(s.Fill), s.Height(60), s.Shrink(0), s.Align(s.Start)).Children(func() {
-						renderGaugeSlot("CPU", func() {
-							theme.RingGauge(
-								func() float64 {
-									if info := app.MetricsByMachine.Get()[mid]; info != nil {
-										return float64(info.Processor.Summary.SumUsed) / 100
-									}
-									return 0
-								},
-								nil,
-								func() bool { return app.MetricsByMachine.Get()[mid] == nil },
-							)
-						})
-						renderGaugeSlot("MEM", func() {
-							theme.RingGauge(
-								func() float64 {
-									if info := app.MetricsByMachine.Get()[mid]; info != nil {
-										return info.Memory.UsedPercent() / 100
-									}
-									return 0
-								},
-								func() float64 {
-									if info := app.MetricsByMachine.Get()[mid]; info != nil {
-										return MemoryCacheFraction(info.Memory)
-									}
-									return 0
-								},
-								func() bool { return app.MetricsByMachine.Get()[mid] == nil },
-							)
-						})
-						renderGaugeSlot("DISK", func() {
-							theme.RingGauge(
-								func() float64 {
-									if info := app.MetricsByMachine.Get()[mid]; info != nil {
-										if mount, ok := PrimaryMount(info.FileSystem); ok {
-											return float64(mount.Percent) / 100
-										}
-									}
-									return 0
-								},
-								nil,
-								func() bool {
-									info := app.MetricsByMachine.Get()[mid]
-									if info == nil {
-										return true
-									}
-									_, ok := PrimaryMount(info.FileSystem)
-									return !ok
-								},
-							)
-						})
+						renderMachineGauges(app, mid)
 					})
 				case 2:
 					ui.Row().Style(s.Width(s.Fill), s.Height(60), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
@@ -862,20 +834,7 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 		s.PaddingTop(12),
 		s.PaddingBottom(8),
 		s.Gap(12),
-		s.Cursor(s.CursorPointer),
-		s.BorderWidth(func() float32 {
-			if isSelected() {
-				return 1.5
-			}
-			return 0.5
-		}),
-		s.BorderColor(func() s.Color {
-			if isSelected() {
-				return theme.CAccent.Alpha(0.70)
-			}
-			return s.Palette.Border
-		}),
-		s.When(func() bool { return !isSelected() }, statusCardHoverRing),
+		statusCardSelectionStyle(cards, mid),
 	)
 
 	card.Label(upperName)
@@ -898,7 +857,7 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 
 // renderCompactStatusCard renders Tamio's clean compact card face; GPU and
 // workload details live in the compact inspector opened by selecting the card.
-func renderCompactStatusCard(cards *cardSelection, _ *telemetryClock, m domain.Machine, refreshingAll *ui.Signal[bool]) {
+func renderCompactStatusCard(cards *cardSelection, m domain.Machine, refreshingAll *ui.Signal[bool]) {
 	app := cards.app
 	mid := m.ID
 	baseName := MachineBaseName(m)
@@ -906,28 +865,8 @@ func renderCompactStatusCard(cards *cardSelection, _ *telemetryClock, m domain.M
 	upperName := strings.ToUpper(baseName)
 	hasCreds := MachineHasCredentials(m)
 
-	isSelected := func() bool { return cards.isSelectedTracked(mid) }
 	selectCard := func() { cards.click(mid, false, false) }
 	refreshOne := func() { refreshOneMachine(app, m) }
-
-	buildCardMenu := func(menu *ui.Menu) {
-		menu.Item(app.TPeek(i18n.KeyHomeOpenTerminal)).Icon(theme.MenuIcon(theme.IconSquareTerminal)).OnClick(func() {
-			app.OpenTerminalForMachine(mid)
-		})
-		menu.Item(app.TPeek(i18n.KeyHomeOpenFiles)).Icon(theme.MenuIcon(theme.IconFolder)).OnClick(func() {
-			app.OpenSFTPForMachine(mid)
-		})
-		menu.Item(app.TPeek(i18n.KeyHomeOpenMonitor)).Icon(theme.MenuIcon(theme.IconActivity)).OnClick(func() {
-			app.OpenMonitorForMachine(mid)
-		})
-		menu.Separator()
-		menu.Item(app.TPeek(i18n.KeyHomeInspect)).Icon(theme.MenuIcon(theme.IconGauge)).OnClick(selectCard)
-		menu.Item(app.TPeek(i18n.KeyHomeRefreshStatus)).Icon(theme.MenuIcon(theme.IconRefreshCW)).OnClick(refreshOne)
-		menu.Item(app.TPeek(i18n.KeyHomeEditServer)).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
-			idCopy := mid
-			app.OpenServerEditor(&idCopy)
-		})
-	}
 
 	mswipeActions := newMSwipeParityHomeActions(app, mid, selectCard)
 	mswipeActions.refreshOne = refreshOne
@@ -991,24 +930,7 @@ func renderCompactStatusCard(cards *cardSelection, _ *telemetryClock, m domain.M
 							theme.OSLogo(rel, osLogoSize)
 						}
 					})
-					ui.Text(func() string {
-						info := app.MetricsByMachine.Get()[mid]
-						if info == nil {
-							return ""
-						}
-						badge := FormatOSBadge(info.System.ReleaseName)
-						up := FormatUptime(info.System.UptimeSec)
-						switch {
-						case badge != "" && up != "—":
-							return badge + " · " + up
-						case badge != "":
-							return badge
-						case up != "—":
-							return up
-						default:
-							return ""
-						}
-					}).Style(theme.FHelp, s.SingleLine(true))
+					ui.Text(func() string { return machineOSLabel(app, mid) }).Style(theme.FHelp, s.SingleLine(true))
 				})
 			})
 
@@ -1047,56 +969,7 @@ func renderCompactStatusCard(cards *cardSelection, _ *telemetryClock, m domain.M
 					s.Align(s.Center),
 					s.Justify(s.SpaceAround),
 				).Children(func() {
-					renderGaugeSlot("CPU", func() {
-						theme.RingGauge(
-							func() float64 {
-								if info := app.MetricsByMachine.Get()[mid]; info != nil {
-									return float64(info.Processor.Summary.SumUsed) / 100
-								}
-								return 0
-							},
-							nil,
-							func() bool { return app.MetricsByMachine.Get()[mid] == nil },
-						)
-					})
-					renderGaugeSlot("MEM", func() {
-						theme.RingGauge(
-							func() float64 {
-								if info := app.MetricsByMachine.Get()[mid]; info != nil {
-									return info.Memory.UsedPercent() / 100
-								}
-								return 0
-							},
-							func() float64 {
-								if info := app.MetricsByMachine.Get()[mid]; info != nil {
-									return MemoryCacheFraction(info.Memory)
-								}
-								return 0
-							},
-							func() bool { return app.MetricsByMachine.Get()[mid] == nil },
-						)
-					})
-					renderGaugeSlot("DISK", func() {
-						theme.RingGauge(
-							func() float64 {
-								if info := app.MetricsByMachine.Get()[mid]; info != nil {
-									if mount, ok := PrimaryMount(info.FileSystem); ok {
-										return float64(mount.Percent) / 100
-									}
-								}
-								return 0
-							},
-							nil,
-							func() bool {
-								info := app.MetricsByMachine.Get()[mid]
-								if info == nil {
-									return true
-								}
-								_, ok := PrimaryMount(info.FileSystem)
-								return !ok
-							},
-						)
-					})
+					renderMachineGauges(app, mid)
 				})
 			}, func() {
 				ui.Show(func() bool { return !app.Preferences.Get().LiveMonitorEnabled }, func() {
@@ -1179,27 +1052,10 @@ func renderCompactStatusCard(cards *cardSelection, _ *telemetryClock, m domain.M
 		s.PaddingTop(theme.S3),
 		s.PaddingBottom(theme.S2),
 		s.Gap(theme.S3),
-		s.Cursor(s.CursorPointer),
-		s.BorderWidth(func() float32 {
-			if isSelected() {
-				return 1.5
-			}
-			return 0.5
-		}),
-		s.BorderColor(func() s.Color {
-			if isSelected() {
-				return theme.CAccent.Alpha(0.70)
-			}
-			return s.Palette.Border
-		}),
-		s.When(func() bool { return !isSelected() }, statusCardHoverRing),
+		statusCardSelectionStyle(cards, mid),
 	)
 
-	if compact := true; compact {
-		card.ContextMenu(func(mn *ui.Menu) { mswipeActions.contextMenu(cards, mn) })
-	} else {
-		card.ContextMenu(buildCardMenu)
-	}
+	card.ContextMenu(func(mn *ui.Menu) { mswipeActions.contextMenu(cards, mn) })
 	card.OnClick(func() {
 		if len(cards.batch.Peek()) > 0 {
 			cards.click(mid, true, false)
@@ -1230,6 +1086,59 @@ func localTextReactive(app *state.AppState, en, zh string) string {
 		return zh
 	}
 	return en
+}
+
+func renderMachineGauges(app *state.AppState, mid uuid.UUID) {
+	renderGaugeSlot("CPU", func() {
+		theme.RingGauge(
+			func() float64 {
+				if info := app.MetricsByMachine.Get()[mid]; info != nil {
+					return float64(info.Processor.Summary.SumUsed) / 100
+				}
+				return 0
+			},
+			nil,
+			func() bool { return app.MetricsByMachine.Get()[mid] == nil },
+		)
+	})
+	renderGaugeSlot("MEM", func() {
+		theme.RingGauge(
+			func() float64 {
+				if info := app.MetricsByMachine.Get()[mid]; info != nil {
+					return info.Memory.UsedPercent() / 100
+				}
+				return 0
+			},
+			func() float64 {
+				if info := app.MetricsByMachine.Get()[mid]; info != nil {
+					return MemoryCacheFraction(info.Memory)
+				}
+				return 0
+			},
+			func() bool { return app.MetricsByMachine.Get()[mid] == nil },
+		)
+	})
+	renderGaugeSlot("DISK", func() {
+		theme.RingGauge(
+			func() float64 {
+				if info := app.MetricsByMachine.Get()[mid]; info != nil {
+					if mount, ok := PrimaryMount(info.FileSystem); ok {
+						return float64(mount.Percent) / 100
+					}
+				}
+				return 0
+			},
+			nil,
+			func() bool {
+				info := app.MetricsByMachine.Get()[mid]
+				if info == nil {
+					return true
+				}
+				_, ok := PrimaryMount(info.FileSystem)
+				return !ok
+			},
+		)
+	})
 }
 
 func renderGaugeSlot(caption string, gauge func()) {

@@ -20,7 +20,7 @@ type previewColors struct {
 }
 
 func parseHexColor(value string) (s.Color, bool) {
-	nc, ok := normalizeGhosttyHexInput(value)
+	nc, ok := domain.NormalizeGhosttyHex(value)
 	if !ok || nc == "" {
 		return s.Color{}, false
 	}
@@ -44,24 +44,7 @@ func tamigoPreviewTheme(dark bool) *previewTheme {
 		Cursor:     theme.CTerminalCursor,
 		CursorText: bg,
 		Selection:  s.RGBA(0x85, 0x83, 0xFF, 0.35),
-		Palette: [16]s.Color{
-			s.Hex("#2E3138"),
-			theme.CTerminalRed,
-			theme.CTerminalGreen,
-			theme.CTerminalYellow,
-			theme.CTerminalBlue,
-			s.Hex("#9B8CFF"),
-			s.Hex("#56C7E8"),
-			theme.CTerminalFg,
-			theme.CTerminalMuted,
-			s.Hex("#FF948C"),
-			s.Hex("#7BE09B"),
-			s.Hex("#F3D382"),
-			s.Hex("#99C9FF"),
-			theme.CTerminalCursor,
-			s.Hex("#82DCF5"),
-			theme.COnAccent,
-		},
+		Palette:    theme.TerminalPalette(),
 	}
 }
 

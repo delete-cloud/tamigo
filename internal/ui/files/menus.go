@@ -2,7 +2,6 @@ package files
 
 import (
 	"path"
-	"sort"
 	"strings"
 
 	"github.com/delete-cloud/tamigo/internal/i18n"
@@ -29,11 +28,7 @@ func paneSourceNamePeek(ctrl *Controller, pane *PaneState) string {
 	if id == uuid.Nil {
 		return trPeek(ctrl.app, i18n.KeyFilesNoServer)
 	}
-	name := ctrl.MachineName(id)
-	if flag := theme.Flag(name); flag != "" {
-		return flag + " " + name
-	}
-	return name
+	return formatNameWithFlag(ctrl.MachineName(id))
 }
 
 // visibleEntriesPeek mirrors VisibleEntriesFor without subscribing to signals.
@@ -43,34 +38,7 @@ func (c *Controller) visibleEntriesPeek(pane *PaneState) []sftp.FileEntry {
 	sortCol := pane.SortBy.Peek()
 	asc := pane.SortAsc.Peek()
 
-	out := make([]sftp.FileEntry, 0, len(base))
-	for _, e := range base {
-		if needle != "" && !strings.Contains(strings.ToLower(e.Name), needle) {
-			continue
-		}
-		out = append(out, e)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
-		}
-		var less bool
-		switch sortCol {
-		case SortModified:
-			less = out[i].ModTime.Before(out[j].ModTime)
-		case SortSize:
-			less = out[i].Size < out[j].Size
-		case SortKind:
-			less = strings.ToLower(FileKind(out[i])) < strings.ToLower(FileKind(out[j]))
-		default:
-			less = strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
-		}
-		if !asc {
-			return !less
-		}
-		return less
-	})
-	return out
+	return sortedEntries(base, needle, sortCol, asc)
 }
 
 func (c *Controller) visibleSelectionPeek(pane *PaneState) []sftp.FileEntry {
@@ -78,13 +46,7 @@ func (c *Controller) visibleSelectionPeek(pane *PaneState) []sftp.FileEntry {
 	if len(selected) == 0 {
 		return nil
 	}
-	var out []sftp.FileEntry
-	for _, e := range c.visibleEntriesPeek(pane) {
-		if selected[e.Path] {
-			out = append(out, e)
-		}
-	}
-	return out
+	return filterSelectedEntries(c.visibleEntriesPeek(pane), selected)
 }
 
 func copyPathToClipboard(app *state.AppState, uiCtx *ui.Context, p string) {
@@ -117,18 +79,33 @@ func addShowHiddenItem(app *state.AppState, ctrl *Controller, m *ui.Menu) {
 	})
 }
 
-// desktopPaneActionItems mirrors Tamio's pane Actions menu (650-684) and keeps
-// Tamigo's collision policy and transfer queue controls in a submenu/section.
-func desktopPaneActionItems(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, m *ui.Menu) {
+func addNewFolderItem(app *state.AppState, ctrl *Controller, pane *PaneState, m *ui.Menu) {
 	m.Item(trPeek(app, i18n.KeyFilesNewFolderEllipsis)).Icon(theme.MenuIcon(theme.IconFolderPlus)).Disabled(!paneReady(pane)).OnClick(func() {
 		ctrl.focusPane(pane)
 		pane.NewFolderOpen.Set(true)
 	})
+}
+
+func addUploadFilesItem(app *state.AppState, ctrl *Controller, pane *PaneState, m *ui.Menu, disabled bool) {
+	m.Item(trPeek(app, i18n.KeyFilesUploadFiles)).Disabled(disabled).OnClick(func() {
+		ctrl.focusPane(pane)
+		ctrl.chooseUpload(pane, trPeek(app, i18n.KeyFilesUploadFiles))
+	})
+}
+
+func addRefreshItem(app *state.AppState, ctrl *Controller, pane *PaneState, m *ui.Menu) {
+	m.Item(trPeek(app, i18n.KeyCommonRefresh)).Icon(theme.MenuIcon(theme.IconRefreshCW)).Disabled(!paneReady(pane)).OnClick(func() {
+		ctrl.focusPane(pane)
+		ctrl.RefreshPane(pane)
+	})
+}
+
+// desktopPaneActionItems mirrors Tamio's pane Actions menu (650-684) and keeps
+// Tamigo's collision policy and transfer queue controls in a submenu/section.
+func desktopPaneActionItems(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, m *ui.Menu) {
+	addNewFolderItem(app, ctrl, pane, m)
 	if pane.Kind.Peek() == PaneRemote {
-		m.Item(trPeek(app, i18n.KeyFilesUploadFiles)).Disabled(pane.MachineID.Peek() == uuid.Nil).OnClick(func() {
-			ctrl.focusPane(pane)
-			ctrl.chooseUpload(pane, trPeek(app, i18n.KeyFilesUploadFiles))
-		})
+		addUploadFilesItem(app, ctrl, pane, m, pane.MachineID.Peek() == uuid.Nil)
 	}
 	if other != nil {
 		if sel := ctrl.visibleSelectionPeek(pane); len(sel) > 0 && paneReady(other) {
@@ -144,11 +121,7 @@ func desktopPaneActionItems(app *state.AppState, ctrl *Controller, pane, other *
 
 	addGoToFolderItem(app, ctrl, pane, m)
 	addGoToTerminalFolderItem(app, ctrl, pane, m)
-
-	m.Item(trPeek(app, i18n.KeyCommonRefresh)).Icon(theme.MenuIcon(theme.IconRefreshCW)).Disabled(!paneReady(pane)).OnClick(func() {
-		ctrl.focusPane(pane)
-		ctrl.RefreshPane(pane)
-	})
+	addRefreshItem(app, ctrl, pane, m)
 	addShowHiddenItem(app, ctrl, m)
 	m.Item(trPeek(app, i18n.KeyFilesCopyPath)).Icon(theme.MenuIcon(theme.IconCopy)).Disabled(pane.CurrentPath.Peek() == "").OnClick(func() {
 		copyPathToClipboard(app, uiCtx, pane.CurrentPath.Peek())
@@ -228,16 +201,10 @@ func desktopRowMenu(app *state.AppState, ctrl *Controller, pane, other *PaneStat
 // blankAreaMenu is the desktop context menu for non-entry space and the parent
 // ".." row, where Tamio (972-979) offers New Folder and Refresh.
 func blankAreaMenu(app *state.AppState, ctrl *Controller, pane *PaneState, uiCtx *ui.Context, m *ui.Menu) {
-	m.Item(trPeek(app, i18n.KeyFilesNewFolderEllipsis)).Icon(theme.MenuIcon(theme.IconFolderPlus)).Disabled(!paneReady(pane)).OnClick(func() {
-		ctrl.focusPane(pane)
-		pane.NewFolderOpen.Set(true)
-	})
+	addNewFolderItem(app, ctrl, pane, m)
 	if pane.Kind.Peek() == PaneRemote {
 		noServer := pane.MachineID.Peek() == uuid.Nil
-		m.Item(trPeek(app, i18n.KeyFilesUploadFiles)).Disabled(noServer).OnClick(func() {
-			ctrl.focusPane(pane)
-			ctrl.chooseUpload(pane, trPeek(app, i18n.KeyFilesUploadFiles))
-		})
+		addUploadFilesItem(app, ctrl, pane, m, noServer)
 		paste := m.Item(trPeek(app, i18n.KeyFilesPasteFiles)).Shortcut(ui.Cmd, ui.KeyV).Disabled(noServer)
 		if app != nil && app.Locked.Peek() {
 			paste.Disabled(true)
@@ -248,10 +215,7 @@ func blankAreaMenu(app *state.AppState, ctrl *Controller, pane *PaneState, uiCtx
 
 	addGoToFolderItem(app, ctrl, pane, m)
 	addGoToTerminalFolderItem(app, ctrl, pane, m)
-	m.Item(trPeek(app, i18n.KeyCommonRefresh)).Icon(theme.MenuIcon(theme.IconRefreshCW)).Disabled(!paneReady(pane)).OnClick(func() {
-		ctrl.focusPane(pane)
-		ctrl.RefreshPane(pane)
-	})
+	addRefreshItem(app, ctrl, pane, m)
 	addShowHiddenItem(app, ctrl, m)
 }
 

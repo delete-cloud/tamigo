@@ -787,34 +787,30 @@ func (c *identitiesController) deleteIdentity(red domain.RedactedIdentity) {
 	c.app.ShowToast(c.app.TfPeek(i18n.KeyIdentitiesDeletedToast, red.DisplayName), theme.ToneOK)
 }
 
-func (c *identitiesController) machinesUsingIdentity(id uuid.UUID) []string {
+func machinesUsingIdentityList(machines []domain.Machine, id uuid.UUID) []string {
 	idStr := id.String()
 	var names []string
-	for _, m := range c.app.Machines.Get() {
+	for _, m := range machines {
 		if m.AssociatedIdentity != nil && *m.AssociatedIdentity == idStr {
-			name := strings.TrimSpace(m.Name)
-			if name == "" {
-				name = m.RemoteAddress
-			}
-			names = append(names, name)
+			names = append(names, machineDisplayName(m))
 		}
 	}
 	return names
 }
 
+func (c *identitiesController) machinesUsingIdentity(id uuid.UUID) []string {
+	return machinesUsingIdentityList(c.app.Machines.Get(), id)
+}
+
 func (c *identitiesController) machinesUsingIdentityPeek(id uuid.UUID) []string {
-	idStr := id.String()
-	var names []string
-	for _, m := range c.app.Machines.Peek() {
-		if m.AssociatedIdentity != nil && *m.AssociatedIdentity == idStr {
-			name := strings.TrimSpace(m.Name)
-			if name == "" {
-				name = m.RemoteAddress
-			}
-			names = append(names, name)
-		}
+	return machinesUsingIdentityList(c.app.Machines.Peek(), id)
+}
+
+func compareRedactedIdentity(a, b domain.RedactedIdentity) int {
+	if c := strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName)); c != 0 {
+		return c
 	}
-	return names
+	return strings.Compare(a.DisplayName, b.DisplayName)
 }
 
 func (c *identitiesController) commitDetailIfValid() {
@@ -865,12 +861,7 @@ func (c *identitiesController) page() ui.Element {
 			}
 			out = append(out, id)
 		}
-		slices.SortFunc(out, func(a, b domain.RedactedIdentity) int {
-			if c := strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName)); c != 0 {
-				return c
-			}
-			return strings.Compare(a.DisplayName, b.DisplayName)
-		})
+		slices.SortFunc(out, compareRedactedIdentity)
 		return out
 	}, nil)
 
@@ -899,12 +890,7 @@ func (c *identitiesController) page() ui.Element {
 		buckets := make([]identityGroupBucket, 0, len(names))
 		for _, name := range names {
 			items := byGroup[name]
-			slices.SortFunc(items, func(a, b domain.RedactedIdentity) int {
-				if c := strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName)); c != 0 {
-					return c
-				}
-				return strings.Compare(a.DisplayName, b.DisplayName)
-			})
+			slices.SortFunc(items, compareRedactedIdentity)
 			buckets = append(buckets, identityGroupBucket{
 				Name:       name,
 				Identities: items,
@@ -973,10 +959,7 @@ func (c *identitiesController) page() ui.Element {
 	identParityBindAgentSource(c.detailAgentSource, c.detailMode, c.detailAgent)
 	identParityBindAgentSource(c.editorAgentSource, c.authMode, c.editorAgent)
 
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		type toolbarKey struct {
@@ -1257,66 +1240,16 @@ func (c *identitiesController) detailCard(loc i18n.Locale, red domain.RedactedId
 }
 
 func (c *identitiesController) editorDialog() {
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(
-			s.Background(theme.CScrim),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.PaddingTop(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Top
-				}
-				return theme.S5
-			}),
-			s.PaddingBottom(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Bottom
-				}
-				return theme.S5
-			}),
-			s.PaddingLeft(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Left
-				}
-				return theme.S5
-			}),
-			s.PaddingRight(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Right
-				}
-				return theme.S5
-			}),
-		)
+		backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S5))
 		panel.Style(
-			s.Width(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(540)
-			}),
-			s.Height(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(600)
-			}),
-			s.MaxHeight(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(600)
-			}),
+			s.Width(theme.SheetSize(isCompact.Get, s.Px(540))),
+			s.Height(theme.SheetSize(isCompact.Get, s.Px(600))),
+			s.MaxHeight(theme.SheetSize(isCompact.Get, s.Px(600))),
 			s.Radius(theme.RadiusLG),
-			s.Background(theme.CSurfaceSolid),
-			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-			s.Enter(s.Opacity(0), s.Scale(0.96)),
-			s.Exit(s.Opacity(0), s.Scale(0.96)),
+			modalTransitionStyle(),
 		)
 
 		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
@@ -1352,66 +1285,16 @@ func (c *identitiesController) editorDialog() {
 }
 
 func (c *identitiesController) keygenDialog() {
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 
 	ui.DialogBase(c.keygenOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(
-			s.Background(theme.CScrim),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.PaddingTop(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Top
-				}
-				return theme.S5
-			}),
-			s.PaddingBottom(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Bottom
-				}
-				return theme.S5
-			}),
-			s.PaddingLeft(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Left
-				}
-				return theme.S5
-			}),
-			s.PaddingRight(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Right
-				}
-				return theme.S5
-			}),
-		)
+		backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S5))
 		panel.Style(
-			s.Width(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(540)
-			}),
-			s.Height(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(600)
-			}),
-			s.MaxHeight(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(600)
-			}),
+			s.Width(theme.SheetSize(isCompact.Get, s.Px(540))),
+			s.Height(theme.SheetSize(isCompact.Get, s.Px(600))),
+			s.MaxHeight(theme.SheetSize(isCompact.Get, s.Px(600))),
 			s.Radius(theme.RadiusCard),
-			s.Background(theme.CSurfaceSolid),
-			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-			s.Enter(s.Opacity(0), s.Scale(0.96)),
-			s.Exit(s.Opacity(0), s.Scale(0.96)),
+			modalTransitionStyle(),
 		)
 
 		loc := c.app.Locale.Peek()
@@ -1423,12 +1306,7 @@ func (c *identitiesController) keygenDialog() {
 					s.Width(s.Fill),
 					s.Grow(1),
 					s.MinHeight(0),
-					s.MaxHeight(func() s.Length {
-						if isCompact.Get() {
-							return s.Fill
-						}
-						return s.Px(520)
-					}),
+					s.MaxHeight(theme.SheetSize(isCompact.Get, s.Px(520))),
 				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S3)).Children(func() {
 						ui.Show(func() bool { return c.keygenErr.Get() != "" }, func() {

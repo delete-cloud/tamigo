@@ -57,14 +57,10 @@ func newForwardsController(app *state.AppState) *forwardsController {
 }
 
 func (c *forwardsController) openCreate() {
-	c.editingID.Set(uuid.Nil)
-	c.orientation.Set(domain.ForwardLocal)
-	c.machineID.Set("")
-	c.bindPort.Set("")
-	c.targetHost.Set("127.0.0.1")
-	c.targetPort.Set("")
-	c.editorErr.Set("")
-	c.editorOpen.Set(true)
+	c.openEdit(domain.PortForward{
+		ForwardOrientation: domain.ForwardLocal,
+		TargetHost:         "127.0.0.1",
+	})
 }
 
 func (c *forwardsController) openEdit(pf domain.PortForward) {
@@ -158,7 +154,7 @@ func (c *forwardsController) toggleForward(id uuid.UUID) {
 	if ts, ok := m[id]; ok {
 		st = ts.State
 	}
-	if st == tunnel.StateActive || st == tunnel.StateStarting {
+	if forwardRunning(st) {
 		if err := c.app.StopPortForward(id); err != nil {
 			c.app.ShowToast(text(c.app, "Stop tunnel failed: ", "停止隧道失败：")+err.Error(), theme.ToneDanger)
 			c.opTick.Set(c.opTick.Peek() + 1)
@@ -170,7 +166,7 @@ func (c *forwardsController) toggleForward(id uuid.UUID) {
 
 func (c *forwardsController) stopAll() {
 	for id, ts := range c.app.ForwardStatuses.Peek() {
-		if ts.State == tunnel.StateActive || ts.State == tunnel.StateStarting {
+		if forwardRunning(ts.State) {
 			if err := c.app.StopPortForward(id); err != nil {
 				c.app.ShowToast(text(c.app, "Stop tunnel failed: ", "停止隧道失败：")+err.Error(), theme.ToneDanger)
 			}
@@ -191,10 +187,7 @@ func (c *forwardsController) machineNameFor(pf domain.PortForward) string {
 		return "No server"
 	}
 	if m, ok := c.app.MachineByID(*pf.UsingMachine); ok {
-		if name := strings.TrimSpace(m.Name); name != "" {
-			return name
-		}
-		return m.RemoteAddress
+		return machineDisplayName(m)
 	}
 	return "Unknown"
 }
@@ -277,10 +270,7 @@ func (c *forwardsController) page() ui.Element {
 		return out
 	}, nil)
 
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 
 	return ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.DynamicOn(c.app.Locale.Get, func(loc i18n.Locale) {
@@ -376,20 +366,9 @@ func (c *forwardsController) page() ui.Element {
 							case st[0] > 0 && st[1] > 0:
 								c.fwdParityDesktopTable(loc, filteredMemo)
 							case st[0] == 0:
-								theme.CardChrome(func() {
-									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
-										theme.Icon(theme.IconArrowRight, 32, theme.CInkTertiary)
-										ui.Text(c.app.TLoc(loc, fwdParityEmptyAll)).Style(theme.FSheetTitle, s.TextColor(theme.CInk))
-										theme.Button(c.app.TLoc(loc, i18n.KeyForwardsNewTitle), theme.ButtonPrimary, c.openCreate)
-									})
-								}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+								renderDesktopEmptyCard(theme.IconArrowRight, c.app.TLoc(loc, fwdParityEmptyAll), theme.FSheetTitle, c.app.TLoc(loc, i18n.KeyForwardsNewTitle), c.openCreate)
 							default:
-								theme.CardChrome(func() {
-									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
-										theme.Icon(theme.IconSearch, 32, theme.CInkTertiary)
-										ui.Text(c.app.TLoc(loc, i18n.KeyCommonNoMatches)).Style(theme.FSheetTitle, s.TextColor(theme.CInk))
-									})
-								}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+								renderDesktopEmptyCard(theme.IconSearch, c.app.TLoc(loc, i18n.KeyCommonNoMatches), theme.FSheetTitle, "", nil)
 							}
 						})
 					})
@@ -419,6 +398,10 @@ func fwdParityColumnAttrs(col int) []s.Attr {
 	}
 }
 
+func fwdParityCellAttrs(col int) []s.Attr {
+	return append(fwdParityColumnAttrs(col), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))
+}
+
 func (c *forwardsController) fwdParityDesktopTable(loc i18n.Locale, filteredMemo *ui.Memo[[]domain.PortForward]) {
 	theme.CardChrome(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
@@ -428,7 +411,7 @@ func (c *forwardsController) fwdParityDesktopTable(loc i18n.Locale, filteredMemo
 			).Children(func() {
 				keys := []i18n.Key{fwdParityColDirection, fwdParityColBind, fwdParityColThrough, fwdParityColTarget, fwdParityColStatus}
 				for col, key := range keys {
-					ui.Row().Style(append(fwdParityColumnAttrs(col), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+					ui.Row().Style(fwdParityCellAttrs(col)...).Children(func() {
 						ui.Text(c.app.TLoc(loc, key)).Style(s.FontSize(12), s.TextColor(theme.CInkTertiary), s.SingleLine(true))
 					})
 				}
@@ -465,17 +448,17 @@ func (c *forwardsController) fwdParityDesktopRow(loc i18n.Locale, pf domain.Port
 		}).ContextMenu(func(m *ui.Menu) {
 			c.fwdParityDesktopMenu(m, loc, pf)
 		}).Children(func() {
-			ui.Row().Style(append(fwdParityColumnAttrs(0), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+			ui.Row().Style(fwdParityCellAttrs(0)...).Children(func() {
 				if pf.ForwardOrientation == domain.ForwardRemote {
 					theme.Tag(c.app.TLoc(loc, fwdParityRemoteTag), "", theme.TagNeutral)
 				} else {
 					theme.Tag(c.app.TLoc(loc, fwdParityLocalTag), "", theme.TagAccent)
 				}
 			})
-			ui.Row().Style(append(fwdParityColumnAttrs(1), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+			ui.Row().Style(fwdParityCellAttrs(1)...).Children(func() {
 				ui.Text(fmt.Sprintf(":%d", pf.BindPort)).Style(theme.FCode, s.TextColor(theme.CInk))
 			})
-			ui.Row().Style(append(fwdParityColumnAttrs(2), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+			ui.Row().Style(fwdParityCellAttrs(2)...).Children(func() {
 				ui.Text(func() string {
 					for _, m := range c.app.Machines.Get() {
 						if pf.UsingMachine != nil && m.ID == *pf.UsingMachine {
@@ -488,10 +471,10 @@ func (c *forwardsController) fwdParityDesktopRow(loc i18n.Locale, pf domain.Port
 					return "—"
 				}).Style(theme.FBody, s.TextColor(theme.CInk), s.SingleLine(true))
 			})
-			ui.Row().Style(append(fwdParityColumnAttrs(3), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+			ui.Row().Style(fwdParityCellAttrs(3)...).Children(func() {
 				ui.Text(fmt.Sprintf("%s:%d", pf.TargetHost, pf.TargetPort)).Style(theme.FCode, s.TextColor(theme.CInk), s.SingleLine(true))
 			})
-			ui.Row().Style(append(fwdParityColumnAttrs(4), s.PaddingLeft(6), s.Align(s.Center), s.Justify(s.Start))...).Children(func() {
+			ui.Row().Style(fwdParityCellAttrs(4)...).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Shrink(0), s.Background(func() s.Color {
 						if forwardRunning(c.app.ForwardStatuses.Get()[pf.ID].State) {
@@ -567,31 +550,8 @@ func (c *forwardsController) fwdParityDeleteSelected() {
 	}
 }
 
-func (c *forwardsController) buildForwardContextMenu(m *ui.Menu, rule domain.PortForward) {
-	pf := rule
-	m.Item(text(c.app, "Edit…", "编辑…")).Icon(theme.MenuIcon(theme.IconPencil)).OnClick(func() {
-		c.openEdit(pf)
-	})
-	m.Item(c.app.TPeek(i18n.KeyCommonDuplicate)).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
-		c.duplicateForward(pf)
-	})
-	if cmd := c.sshForwardCommand(pf); cmd != "" {
-		m.Item(text(c.app, "Copy SSH Command", "复制 SSH 命令")).Icon(theme.MenuIcon(theme.IconCopy)).OnClick(func() {
-			ui.Current().WriteClipboard(cmd)
-			c.app.ShowToast(text(c.app, "Copied SSH command", "已复制 SSH 命令"), theme.ToneOK)
-		})
-	}
-	m.Separator()
-	m.Item(c.app.TPeek(i18n.KeyCommonDelete)).Danger().Icon(theme.MenuIcon(theme.IconTrash)).OnClick(func() {
-		c.deleteForward(pf)
-	})
-}
-
 func (c *forwardsController) editorDialog() {
-	winSize := ui.Current().Size()
-	isCompact := ui.NewMemo(func() bool {
-		return theme.IsCompactSize(winSize.Get())
-	})
+	isCompact := isCompactWindowMemo()
 	validMemo := ui.NewMemo(func() bool {
 		bp, e1 := strconv.Atoi(strings.TrimSpace(c.bindPort.Get()))
 		tp, e2 := strconv.Atoi(strings.TrimSpace(c.targetPort.Get()))
@@ -606,58 +566,16 @@ func (c *forwardsController) editorDialog() {
 	optsMemo := ui.NewMemoFunc(func() []theme.Option[string] { return c.fwdParityPickerOptions() }, nil)
 
 	ui.DialogBase(c.editorOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(
-			s.Background(theme.CScrim),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.PaddingTop(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Top
-				}
-				return theme.S5
-			}),
-			s.PaddingBottom(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Bottom
-				}
-				return theme.S5
-			}),
-			s.PaddingLeft(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Left
-				}
-				return theme.S5
-			}),
-			s.PaddingRight(func() float32 {
-				if isCompact.Get() {
-					return ui.Current().SafeArea().Get().Right
-				}
-				return theme.S5
-			}),
-		)
+		backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S5))
 		panel.Style(
-			s.Width(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(520)
-			}),
-			s.Height(func() s.Length {
-				if isCompact.Get() {
-					return s.Fill
-				}
-				return s.Px(420)
-			}),
+			s.Width(theme.SheetSize(isCompact.Get, s.Px(520))),
+			s.Height(theme.SheetSize(isCompact.Get, s.Px(420))),
 			s.MaxWidth(s.Fill),
 			s.MaxHeight(s.Fill),
 			s.Padding(0),
 			s.Gap(0),
-			s.Background(theme.CSurfaceSolid),
 			s.Radius(theme.RadiusCard),
-			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-			s.Enter(s.Opacity(0), s.Scale(0.96)),
-			s.Exit(s.Opacity(0), s.Scale(0.96)),
+			modalTransitionStyle(),
 		)
 
 		panel.Children(func() {
@@ -689,12 +607,7 @@ func (c *forwardsController) editorDialog() {
 							s.PaddingLeft(theme.S5), s.PaddingRight(theme.S5),
 							s.PaddingTop(theme.S4), s.PaddingBottom(theme.S2),
 						).Children(func() {
-							ui.Show(func() bool { return c.editorErr.Get() != "" }, func() {
-								ui.Row().Style(errorBannerStyle).Children(func() {
-									theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
-									ui.Text(c.editorErr).Style(theme.FHelp, s.TextColor(theme.CDanger))
-								})
-							})
+							renderErrorBanner(c.editorErr)
 
 							snipParityFormField(c.app.TLoc(loc, fwdParityOrientationCaption), func() {
 								theme.Tabs(c.orientation, []theme.Option[domain.ForwardOrientation]{

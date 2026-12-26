@@ -26,6 +26,48 @@ var (
 	)
 )
 
+func modalTransitionStyle() s.Attr {
+	return s.Of(
+		s.Background(theme.CSurfaceSolid),
+		s.Overflow(s.Clip),
+		ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
+		s.Enter(s.Opacity(0), s.Scale(0.96)),
+		s.Exit(s.Opacity(0), s.Scale(0.96)),
+	)
+}
+
+func isCompactWindowMemo() *ui.Memo[bool] {
+	winSize := ui.Current().Size()
+	return ui.NewMemo(func() bool {
+		return theme.IsCompactSize(winSize.Get())
+	})
+}
+
+func errorBannerRow(errSig *ui.Signal[string]) {
+	ui.Row().Style(errorBannerStyle).Children(func() {
+		theme.Icon(theme.IconTriangleAlert, 14, theme.CDanger)
+		ui.Text(errSig).Style(theme.FHelp, s.TextColor(theme.CDanger))
+	})
+}
+
+func renderErrorBanner(errSig *ui.Signal[string]) {
+	ui.Show(func() bool { return errSig.Get() != "" }, func() {
+		errorBannerRow(errSig)
+	})
+}
+
+func renderDesktopEmptyCard(icon theme.IconName, title string, titleStyle s.Attr, actionLabel string, onAction func()) {
+	theme.CardChrome(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(theme.S3)).Children(func() {
+			theme.Icon(icon, 32, theme.CInkTertiary)
+			ui.Text(title).Style(titleStyle, s.TextColor(theme.CInk))
+			if onAction != nil {
+				theme.Button(actionLabel, theme.ButtonPrimary, onAction)
+			}
+		})
+	}, s.Width(s.Fill), s.Height(200), s.MarginTop(theme.S5), s.Shrink(0))
+}
+
 // IdentitiesPage renders Tamigo's standalone Identities Manage page with a master-detail
 // identity list, write-only secret badges, inline editor, Add/Edit sheet, and Ed25519 keygen sheet.
 func IdentitiesPage(app *state.AppState) ui.Element {

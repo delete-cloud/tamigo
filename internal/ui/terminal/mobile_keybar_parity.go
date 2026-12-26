@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -273,86 +272,6 @@ func mtermParityProcessWebInput(m *MTermParityStickyMachine, raw []byte) (out []
 	}
 	ctrl, alt, super, next := m.ConsumeForNextKey()
 	return mtermParityConsumeTypedInput(raw, ctrl, alt, super), next
-}
-
-type mtermParityAppCursorScanner struct {
-	state    uint8
-	enabled  bool
-	params   [64]byte
-	n        int
-	over     bool
-	intermed bool
-}
-
-func (s *mtermParityAppCursorScanner) Enabled() bool { return s.enabled }
-
-func (s *mtermParityAppCursorScanner) resetCSI() {
-	s.state = pasteScanCSI
-	s.n = 0
-	s.over = false
-	s.intermed = false
-}
-
-func (s *mtermParityAppCursorScanner) finishCSI(final byte) {
-	if s.over || s.intermed || s.n < 2 || s.params[0] != '?' || (final != 'h' && final != 'l') {
-		return
-	}
-	for _, part := range strings.Split(string(s.params[1:s.n]), ";") {
-		if part == "1" {
-			s.enabled = (final == 'h')
-		}
-	}
-}
-
-func (s *mtermParityAppCursorScanner) Feed(p []byte) {
-	for _, b := range p {
-		switch s.state {
-		case pasteScanGround:
-			if b == 0x1b {
-				s.state = pasteScanEsc
-			} else if b == 0x9b {
-				s.resetCSI()
-			}
-		case pasteScanEsc:
-			switch {
-			case b == '[':
-				s.resetCSI()
-			case b == ']' || b == 'P' || b == 'X' || b == '^' || b == '_':
-				s.state = pasteScanStr
-			case b == 0x1b:
-			default:
-				s.state = pasteScanGround
-			}
-		case pasteScanStr:
-			switch b {
-			case 0x07:
-				s.state = pasteScanGround
-			case 0x1b:
-				s.state = pasteScanEsc
-			case 0x18, 0x1a:
-				s.state = pasteScanGround
-			}
-		case pasteScanCSI:
-			switch {
-			case b == 0x18 || b == 0x1a:
-				s.state = pasteScanGround
-			case b == 0x1b:
-				s.state = pasteScanEsc
-			case b >= 0x30 && b <= 0x3f:
-				if s.n < len(s.params) {
-					s.params[s.n] = b
-					s.n++
-				} else {
-					s.over = true
-				}
-			case b >= 0x20 && b <= 0x2f:
-				s.intermed = true
-			case b >= 0x40 && b <= 0x7e:
-				s.finishCSI(b)
-				s.state = pasteScanGround
-			}
-		}
-	}
 }
 
 type MTermParityKeyBarOptions struct {

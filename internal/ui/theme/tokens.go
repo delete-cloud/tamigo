@@ -295,6 +295,22 @@ func ResolveThemeWith(mode domain.AppearanceMode, systemDark, glass bool) *ui.Th
 	}
 }
 
+// SyncStatusTone keeps backup status colors consistent across settings and navigation.
+func SyncStatusTone(status domain.BackupSyncStatus) Tone {
+	switch status {
+	case domain.BackupStatusSynced:
+		return ToneOK
+	case domain.BackupStatusSyncing:
+		return ToneAccent
+	case domain.BackupStatusLocked:
+		return ToneWarn
+	case domain.BackupStatusFailed, domain.BackupStatusUnreadable:
+		return ToneDanger
+	default:
+		return ToneNeutral
+	}
+}
+
 // ToneColor maps a semantic Tone to its colour token.
 func ToneColor(tone Tone) s.Color {
 	switch tone {
@@ -380,3 +396,26 @@ var (
 		s.Background(s.Palette.Border),
 	)
 )
+
+// TerminalPalette returns the same concrete ANSI colors for the settings
+// preview and the desktop renderer. Each caller can apply overrides locally.
+func TerminalPalette() [16]s.Color {
+	return [16]s.Color{
+		s.Hex("#2E3138"), // 0 black (distinct from dark terminal background)
+		CTerminalRed,     // 1 red
+		CTerminalGreen,   // 2 green
+		CTerminalYellow,  // 3 yellow
+		CTerminalBlue,    // 4 blue
+		s.Hex("#9B8CFF"), // 5 magenta (indigo-violet)
+		s.Hex("#56C7E8"), // 6 cyan
+		CTerminalFg,      // 7 white
+		CTerminalMuted,   // 8 bright black
+		s.Hex("#FF948C"), // 9 bright red
+		s.Hex("#7BE09B"), // 10 bright green
+		s.Hex("#F3D382"), // 11 bright yellow
+		s.Hex("#99C9FF"), // 12 bright blue
+		CTerminalCursor,  // 13 bright magenta
+		s.Hex("#82DCF5"), // 14 bright cyan
+		COnAccent,        // 15 bright white
+	}
+}

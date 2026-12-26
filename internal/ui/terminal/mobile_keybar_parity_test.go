@@ -274,40 +274,40 @@ func TestMTermParityKeyEncodingAndTypedInput(t *testing.T) {
 
 func TestMTermParityAppCursorScannerAndDECCKM(t *testing.T) {
 	up := MTermParityBarItem{Kind: MTermParityKeyArrowUp}
-	var scan mtermParityAppCursorScanner
-	if scan.Enabled() {
+	var scan terminalModeScanner
+	if scan.appCursor {
 		t.Fatal("scanner starts enabled")
 	}
 	scan.Feed([]byte("\x1b[?"))
-	if scan.Enabled() {
+	if scan.appCursor {
 		t.Fatal("enabled before final byte")
 	}
 	scan.Feed([]byte("1h"))
-	if !scan.Enabled() {
+	if !scan.appCursor {
 		t.Fatal("?1h across chunks must enable")
 	}
 	scan.Feed([]byte("\x1b[?1l"))
-	if scan.Enabled() {
+	if scan.appCursor {
 		t.Fatal("?1l must disable")
 	}
 	scan.Feed([]byte("\x1b[?2004;1h"))
-	if !scan.Enabled() {
+	if !scan.appCursor {
 		t.Fatal("multi-param ?2004;1h must enable")
 	}
 	scan.Feed([]byte("\x1b]0;?1l\x07"))
-	if !scan.Enabled() {
+	if !scan.appCursor {
 		t.Fatal("OSC payload must not disable DECCKM")
 	}
 	scan.Feed([]byte("\x1bP1$r?1l\x1b\\"))
-	if !scan.Enabled() {
+	if !scan.appCursor {
 		t.Fatal("DCS payload must not disable DECCKM")
 	}
 
-	if got := MTermParityEncodeBarKey(up, false, false, false, scan.Enabled()); string(got) != "\x1bOA" {
+	if got := MTermParityEncodeBarKey(up, false, false, false, scan.appCursor); string(got) != "\x1bOA" {
 		t.Fatalf("DECCKM on Up = %q, want \\x1bOA", got)
 	}
 	scan.Feed([]byte("\x1b[?1l"))
-	if got := MTermParityEncodeBarKey(up, false, false, false, scan.Enabled()); string(got) != "\x1b[A" {
+	if got := MTermParityEncodeBarKey(up, false, false, false, scan.appCursor); string(got) != "\x1b[A" {
 		t.Fatalf("DECCKM off Up = %q, want \\x1b[A", got)
 	}
 }

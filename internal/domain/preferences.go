@@ -362,9 +362,9 @@ func formatGhosttyFloat(v float32) string {
 	return strconv.FormatFloat(float64(v), 'f', -1, 32)
 }
 
-// normalizeGhosttyHex validates #rrggbb or #rrggbbaa (optional leading #) and
+// NormalizeGhosttyHex validates #rrggbb or #rrggbbaa (optional leading #) and
 // canonicalizes to lowercase #rrggbb / #rrggbbaa. "" means theme default.
-func normalizeGhosttyHex(val string) (string, bool) {
+func NormalizeGhosttyHex(val string) (string, bool) {
 	h := strings.TrimPrefix(strings.TrimSpace(val), "#")
 	if h == "" {
 		return "", true
@@ -434,14 +434,14 @@ func sanitizeGhosttySettings(gs *GhosttySettings) {
 	gs.CellHeight = rangedFloat32(gs.CellHeight, 0.5, 2.5, def.CellHeight)
 
 	for _, p := range []*string{&gs.Foreground, &gs.Background, &gs.CursorColor, &gs.CursorText, &gs.SelectionText, &gs.SelectionBackground} {
-		if h, ok := normalizeGhosttyHex(*p); ok {
+		if h, ok := NormalizeGhosttyHex(*p); ok {
 			*p = h
 		} else {
 			*p = ""
 		}
 	}
 	for i := range gs.Palette {
-		if h, ok := normalizeGhosttyHex(gs.Palette[i]); ok {
+		if h, ok := NormalizeGhosttyHex(gs.Palette[i]); ok {
 			gs.Palette[i] = h
 		} else {
 			gs.Palette[i] = ""
@@ -523,17 +523,17 @@ func ParseGhosttySettings(raw []byte) GhosttySettings {
 		case "adjust-cell-height":
 			gs.CellHeight = parseRangedFloat(val, 0.5, 2.5, 1, true)
 		case "foreground":
-			gs.Foreground, _ = normalizeGhosttyHex(val)
+			gs.Foreground, _ = NormalizeGhosttyHex(val)
 		case "background":
-			gs.Background, _ = normalizeGhosttyHex(val)
+			gs.Background, _ = NormalizeGhosttyHex(val)
 		case "cursor-color":
-			gs.CursorColor, _ = normalizeGhosttyHex(val)
+			gs.CursorColor, _ = NormalizeGhosttyHex(val)
 		case "cursor-text":
-			gs.CursorText, _ = normalizeGhosttyHex(val)
+			gs.CursorText, _ = NormalizeGhosttyHex(val)
 		case "selection-foreground":
-			gs.SelectionText, _ = normalizeGhosttyHex(val)
+			gs.SelectionText, _ = NormalizeGhosttyHex(val)
 		case "selection-background":
-			gs.SelectionBackground, _ = normalizeGhosttyHex(val)
+			gs.SelectionBackground, _ = NormalizeGhosttyHex(val)
 		case "palette":
 			idxStr, hexStr, ok := strings.Cut(val, "=")
 			if !ok {
@@ -543,7 +543,7 @@ func ParseGhosttySettings(raw []byte) GhosttySettings {
 			if err != nil || n < 0 || n > 15 {
 				continue
 			}
-			gs.Palette[n], _ = normalizeGhosttyHex(hexStr)
+			gs.Palette[n], _ = NormalizeGhosttyHex(hexStr)
 		case "cursor-style-blink":
 			gs.CursorBlink, _ = parseBoolStrictDefault(val, true)
 		case "background-opacity":

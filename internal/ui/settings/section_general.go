@@ -55,39 +55,33 @@ func enableBiometricLockWithVerification(
 	return app.SetBiometricLockEnabled(true)
 }
 
-func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
-	// Sync appearance & language signals with AppState for Tamio's Segmented controls.
-	appearanceSig := ui.NewSignal(app.Preferences.Peek().Appearance)
-	ui.Watch(func() domain.AppearanceMode {
-		return app.Preferences.Get().Appearance
-	}, func(want, _ domain.AppearanceMode) {
-		if appearanceSig.Peek() != want {
-			appearanceSig.Set(want)
+// Only the read watcher tracks external changes. Peek before saving so an
+// update from the app never feeds back into the preference store.
+func bindSelection[T comparable](app *state.AppState, read, peek func() T, save func(T) error) *ui.Signal[T] {
+	sig := ui.NewSignal(peek())
+	ui.Watch(read, func(want, _ T) {
+		if sig.Peek() != want {
+			sig.Set(want)
 		}
 	})
-	ui.Watch(appearanceSig.Get, func(sel, _ domain.AppearanceMode) {
-		if sel != app.Preferences.Peek().Appearance {
-			if err := app.UpdatePreferences(func(p *domain.Preferences) {
-				p.Appearance = sel
-			}); err != nil {
+	ui.Watch(sig.Get, func(sel, _ T) {
+		if sel != peek() {
+			if err := save(sel); err != nil {
 				app.ShowToast(err.Error(), theme.ToneDanger)
 			}
 		}
 	})
+	return sig
+}
 
-	localeSig := ui.NewSignal(app.Locale.Peek())
-	ui.Watch(app.Locale.Get, func(want, _ i18n.Locale) {
-		if localeSig.Peek() != want {
-			localeSig.Set(want)
-		}
-	})
-	ui.Watch(localeSig.Get, func(sel, _ i18n.Locale) {
-		if sel != app.Locale.Peek() {
-			if err := app.SetLocale(sel); err != nil {
-				app.ShowToast(err.Error(), theme.ToneDanger)
-			}
-		}
-	})
+func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
+	appearanceSig := bindSelection(app,
+		func() domain.AppearanceMode { return app.Preferences.Get().Appearance },
+		func() domain.AppearanceMode { return app.Preferences.Peek().Appearance },
+		func(sel domain.AppearanceMode) error {
+			return app.UpdatePreferences(func(p *domain.Preferences) { p.Appearance = sel })
+		})
+	localeSig := bindSelection(app, app.Locale.Get, app.Locale.Peek, app.SetLocale)
 
 	if compactSettings() {
 		mobileAppearance(app, loc, appearanceSig, localeSig)
@@ -135,69 +129,46 @@ func renderAppearanceSection(app *state.AppState, loc i18n.Locale) {
 	)
 }
 
+func openSessionRow(app *state.AppState, loc i18n.Locale) func() {
+	return func() {
+		renderPrefSwitchRow(app, loc,
+			"Show session automatically", "连接后自动打开会话界面",
+			"Switch to Terminal or Files automatically when opening a server session.", "从首页或服务器列表发起连接时自动切换到终端或文件界面。",
+			func(p domain.Preferences) bool { return p.OpenInterfaceAutomatically },
+			func(p *domain.Preferences, v bool) { p.OpenInterfaceAutomatically = v })
+	}
+}
+
+func confirmCloseRow(app *state.AppState, loc i18n.Locale) func() {
+	return func() {
+		renderPrefSwitchRow(app, loc,
+			"Ask before closing active session", "关闭活动会话前确认",
+			"Confirm before closing a connected terminal tab to prevent losing running commands.", "关闭已连接的终端标签页前弹出确认提示，避免误中断任务。",
+			func(p domain.Preferences) bool { return !p.DisableConfirmation },
+			func(p *domain.Preferences, v bool) { p.DisableConfirmation = !v })
+	}
+}
+
+func hiddenFilesRow(app *state.AppState, loc i18n.Locale) func() {
+	return func() {
+		renderPrefSwitchRow(app, loc,
+			"Show hidden files", "SFTP 显示隐藏文件",
+			"Show files whose names start with a dot in SFTP panes.", "在 SFTP 文件浏览器中显示以点号开头的隐藏文件。",
+			func(p domain.Preferences) bool { return p.ShowHiddenFiles },
+			func(p *domain.Preferences, v bool) { p.ShowHiddenFiles = v })
+	}
+}
+
 func renderTerminalSection(app *state.AppState, loc i18n.Locale) {
-	termThemeSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).Theme)
-	ui.Watch(func() string {
-		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).Theme
-	}, func(want, _ string) {
-		if termThemeSig.Peek() != want {
-			termThemeSig.Set(want)
-		}
-	})
-	ui.Watch(termThemeSig.Get, func(sel, _ string) {
-		cur := domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).Theme
-		if sel != cur {
-			if err := app.UpdatePreferences(func(p *domain.Preferences) {
-				p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
-					gs.Theme = sel
-				})
-			}); err != nil {
-				app.ShowToast(err.Error(), theme.ToneDanger)
-			}
-		}
-	})
-
-	cursorSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).CursorStyle)
-	ui.Watch(func() domain.TerminalCursorStyle {
-		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).CursorStyle
-	}, func(want, _ domain.TerminalCursorStyle) {
-		if cursorSig.Peek() != want {
-			cursorSig.Set(want)
-		}
-	})
-	ui.Watch(cursorSig.Get, func(sel, _ domain.TerminalCursorStyle) {
-		cur := domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).CursorStyle
-		if sel != cur {
-			if err := app.UpdatePreferences(func(p *domain.Preferences) {
-				p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
-					gs.CursorStyle = sel
-				})
-			}); err != nil {
-				app.ShowToast(err.Error(), theme.ToneDanger)
-			}
-		}
-	})
-
-	minContrastSig := ui.NewSignal(domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).MinimumContrast)
-	ui.Watch(func() float32 {
-		return domain.ParseGhosttySettings(app.Preferences.Get().GhosttyConfig).MinimumContrast
-	}, func(want, _ float32) {
-		if minContrastSig.Peek() != want {
-			minContrastSig.Set(want)
-		}
-	})
-	ui.Watch(minContrastSig.Get, func(sel, _ float32) {
-		cur := domain.ParseGhosttySettings(app.Preferences.Peek().GhosttyConfig).MinimumContrast
-		if sel != cur {
-			if err := app.UpdatePreferences(func(p *domain.Preferences) {
-				p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
-					gs.MinimumContrast = sel
-				})
-			}); err != nil {
-				app.ShowToast(err.Error(), theme.ToneDanger)
-			}
-		}
-	})
+	termThemeSig := bindGhosttySelection(app,
+		func(gs domain.GhosttySettings) string { return gs.Theme },
+		func(gs *domain.GhosttySettings, v string) { gs.Theme = v })
+	cursorSig := bindGhosttySelection(app,
+		func(gs domain.GhosttySettings) domain.TerminalCursorStyle { return gs.CursorStyle },
+		func(gs *domain.GhosttySettings, v domain.TerminalCursorStyle) { gs.CursorStyle = v })
+	minContrastSig := bindGhosttySelection(app,
+		func(gs domain.GhosttySettings) float32 { return gs.MinimumContrast },
+		func(gs *domain.GhosttySettings, v float32) { gs.MinimumContrast = v })
 
 	displayRows := []func(){
 		func() {
@@ -265,65 +236,33 @@ func renderTerminalSection(app *state.AppState, loc i18n.Locale) {
 	)
 	terminalRows := []func(){
 		func() {
-			renderPrefSwitchRow(app, loc,
+			renderGSSwitchRow(app, loc,
 				"Copy on select", "选中即复制",
-				"Automatically copy selected terminal text to the clipboard.", "在终端内拖动选中文本时自动复制到剪贴板。",
-				func(p domain.Preferences) bool { return domain.ParseGhosttySettings(p.GhosttyConfig).CopyOnSelect },
-				func(p *domain.Preferences, v bool) {
-					p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
-						gs.CopyOnSelect = v
-					})
-				})
+				trLoc(loc, "Automatically copy selected terminal text to the clipboard.", "在终端内拖动选中文本时自动复制到剪贴板。"),
+				func(gs domain.GhosttySettings) bool { return gs.CopyOnSelect },
+				func(gs *domain.GhosttySettings, v bool) { gs.CopyOnSelect = v })
 		},
 		func() {
-			renderPrefSwitchRow(app, loc,
+			renderGSSwitchRow(app, loc,
 				"Allow OSC 52 clipboard writes", "允许远程程序写入剪贴板 (OSC 52)",
-				"Applies to new terminal sessions. Let remote apps (vim, tmux) copy to clipboard via OSC 52; clipboard reads remain denied.", "对新建终端会话生效。允许远端程序（如 vim、tmux）通过 OSC 52 写入剪贴板；静默读取始终拒绝。",
-				func(p domain.Preferences) bool {
-					return domain.ParseGhosttySettings(p.GhosttyConfig).AllowClipboardWrite
-				},
-				func(p *domain.Preferences, v bool) {
-					p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
-						gs.AllowClipboardWrite = v
-					})
-				})
+				trLoc(loc, "Applies to new terminal sessions. Let remote apps (vim, tmux) copy to clipboard via OSC 52; clipboard reads remain denied.", "对新建终端会话生效。允许远端程序（如 vim、tmux）通过 OSC 52 写入剪贴板；静默读取始终拒绝。"),
+				func(gs domain.GhosttySettings) bool { return gs.AllowClipboardWrite },
+				func(gs *domain.GhosttySettings, v bool) { gs.AllowClipboardWrite = v })
 		},
 	}
 	if runtime.GOOS == "darwin" {
 		terminalRows = append(terminalRows, func() {
-			renderPrefSwitchRow(app, loc,
+			renderGSSwitchRow(app, loc,
 				"Option key as Alt / Meta", "Option 键作为 Alt / Meta",
-				"Treat macOS Option key as Meta in new terminal sessions instead of accented input.", "在新建终端会话中将 macOS Option 键作为 Meta 键使用。",
-				func(p domain.Preferences) bool { return domain.ParseGhosttySettings(p.GhosttyConfig).OptionAsAlt },
-				func(p *domain.Preferences, v bool) {
-					p.GhosttyConfig = domain.UpdateGhosttySettings(p.GhosttyConfig, func(gs *domain.GhosttySettings) {
-						gs.OptionAsAlt = v
-					})
-				})
+				trLoc(loc, "Treat macOS Option key as Meta in new terminal sessions instead of accented input.", "在新建终端会话中将 macOS Option 键作为 Meta 键使用。"),
+				func(gs domain.GhosttySettings) bool { return gs.OptionAsAlt },
+				func(gs *domain.GhosttySettings, v bool) { gs.OptionAsAlt = v })
 		})
 	}
 	terminalRows = append(terminalRows,
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Show session automatically", "连接后自动打开会话界面",
-				"Switch to Terminal or Files automatically when opening a server session.", "从首页或服务器列表发起连接时自动切换到终端或文件界面。",
-				func(p domain.Preferences) bool { return p.OpenInterfaceAutomatically },
-				func(p *domain.Preferences, v bool) { p.OpenInterfaceAutomatically = v })
-		},
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Ask before closing active session", "关闭活动会话前确认",
-				"Confirm before closing a connected terminal tab to prevent losing running commands.", "关闭已连接的终端标签页前弹出确认提示，避免误中断任务。",
-				func(p domain.Preferences) bool { return !p.DisableConfirmation },
-				func(p *domain.Preferences, v bool) { p.DisableConfirmation = !v })
-		},
-		func() {
-			renderPrefSwitchRow(app, loc,
-				"Show hidden files", "SFTP 显示隐藏文件",
-				"Show files whose names start with a dot in SFTP panes.", "在 SFTP 文件浏览器中显示以点号开头的隐藏文件。",
-				func(p domain.Preferences) bool { return p.ShowHiddenFiles },
-				func(p *domain.Preferences, v bool) { p.ShowHiddenFiles = v })
-		},
+		openSessionRow(app, loc),
+		confirmCloseRow(app, loc),
+		hiddenFilesRow(app, loc),
 	)
 	if compactSettings() {
 		renderGroup(trLoc(loc, "Terminal", "终端"), nil, displayRows...)

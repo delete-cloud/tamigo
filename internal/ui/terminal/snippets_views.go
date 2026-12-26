@@ -22,13 +22,6 @@ func tf(app *state.AppState, key i18n.Key, args ...any) string {
 	return fmt.Sprintf(i18n.Default().T(key), args...)
 }
 
-func tfPeek(app *state.AppState, key i18n.Key, args ...any) string {
-	if app != nil {
-		return app.TfPeek(key, args...)
-	}
-	return fmt.Sprintf(i18n.Default().T(key), args...)
-}
-
 // iconChoicesFor mirrors Tamio's icon picker choices: the 24 SF Symbols in order,
 // or when a custom icon is set, that icon followed by the first 23 defaults.
 func iconChoicesFor(symbol string) []string {
