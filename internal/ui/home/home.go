@@ -236,14 +236,36 @@ func Page(app *state.AppState) ui.Element {
 		return !isCompact.Get() || selectedKey() == uuid.Nil
 	})
 
-	rootEl := ui.Column().Style(homeRootStyle)
+	rootEl := ui.Column().Style(homeRootStyle, theme.DetailMotion(func() int {
+		if !isCompact.Get() {
+			return -1
+		}
+		if showFleetChrome.Get() {
+			return 0
+		}
+		return 1
+	}))
 	rootSize := rootEl.Size()
 	rootW := func() float32 {
 		if w := rootSize.Get().Width; w > 0 {
 			return w
 		}
-		return winSize.Get().Width
+		w := winSize.Get().Width
+		if !isCompact.Get() {
+			w -= theme.DesktopSidebarWidth()
+		}
+		return w
 	}
+
+	// The grid's last measurement still includes the inspector's space on
+	// the frame it opens. Derive both widths from the same page geometry.
+	gridWidth := ui.NewMemo(func() float32 {
+		w := rootW()
+		if selectedKey() != uuid.Nil && !isCompact.Get() {
+			w -= inspectorDesktopWidth(w)
+		}
+		return w - theme.S4*2
+	})
 
 	rootEl.Children(func() {
 		homeConfirmDialog(cards.confirm)
@@ -413,7 +435,7 @@ func Page(app *state.AppState) ui.Element {
 							case 1:
 								renderDesktopNoMatchCard(app, resolvedGroup, searchQuery)
 							default:
-								renderDesktopGrid(app, cards, filtered, refreshingAll, refreshAll, gridFallbackW(rootW))
+								renderDesktopGrid(cards, filtered, refreshingAll, refreshAll, gridWidth.Get)
 							}
 						})
 					})
@@ -441,10 +463,6 @@ func Page(app *state.AppState) ui.Element {
 	})
 
 	return rootEl
-}
-
-func gridFallbackW(rootW func() float32) func() float32 {
-	return func() float32 { return rootW() - theme.S4*2 }
 }
 
 func renderDesktopGroupTabs(app *state.AppState, raw *ui.Signal[string], resolved *ui.Memo[string], groups []string, loc i18n.Locale) {
@@ -572,7 +590,7 @@ func renderDesktopNoMatchCard(app *state.AppState, resolvedGroup *ui.Memo[string
 	})
 }
 
-func renderDesktopGrid(app *state.AppState, cards *cardSelection, filtered *ui.Memo[[]domain.Machine], refreshingAll *ui.Signal[bool], refreshAll func(), fallbackW func() float32) {
+func renderDesktopGrid(cards *cardSelection, filtered *ui.Memo[[]domain.Machine], refreshingAll *ui.Signal[bool], refreshAll func(), gridW func() float32) {
 	gridOuter := ui.Column().Style(
 		s.Width(s.Fill),
 		s.PaddingLeft(theme.S4),
@@ -584,16 +602,6 @@ func renderDesktopGrid(app *state.AppState, cards *cardSelection, filtered *ui.M
 		gridCol := ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start), s.MinWidth(0))
 		cards.shortcuts(gridCol)
 		gridCol.OnClick(cards.clear)
-		gridSize := gridCol.Size()
-		gridW := func() float32 {
-			if w := gridSize.Get().Width; w > 0 {
-				return w
-			}
-			if w := fallbackW(); w > 0 {
-				return w
-			}
-			return 960
-		}
 		rowsMemo := ui.NewMemoFunc(func() [][]domain.Machine {
 			cols, _ := homeGridColumns(gridW())
 			items := filtered.Get()
@@ -628,7 +636,6 @@ func renderDesktopGrid(app *state.AppState, cards *cardSelection, filtered *ui.M
 			})
 		})
 	})
-	_ = app
 }
 
 func refreshOneMachine(app *state.AppState, m domain.Machine) {

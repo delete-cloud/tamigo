@@ -379,7 +379,15 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 			s.Background(theme.CWindow),
 			s.Overflow(s.Clip),
 		).Children(func() {
-			renderActivePage(app, pages)
+			// Keep the window background and clipping stationary on glass.
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill),
+				theme.PageMotion(app.ActiveRoute.Get, func(from, to state.Route) theme.PageShift {
+					if to == state.RouteTerminal || (from.IsSession() && to.IsSession()) {
+						return theme.PageShift{}
+					}
+					return theme.Rise()
+				}),
+			).Children(func() { renderActivePage(app, pages) })
 		})
 
 		// Persistent toolbar toggle (Tamio ToolbarID.sidebarToggle): always mounted right

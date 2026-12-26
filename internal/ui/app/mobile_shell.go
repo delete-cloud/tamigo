@@ -81,6 +81,44 @@ func mobileTabBarShown(app *state.AppState, mode *ui.Signal[mobileMode]) bool {
 	return !(theme.ShortWindow() && mode.Get() == mobileModeRoute && app.ActiveRoute.Get().IsSession())
 }
 
+// Follow the visual order of the five tabs, independently of the route
+// underneath the Sessions and More hubs.
+func (o mobileOrigin) tabIndex() int {
+	switch {
+	case o.route == state.RouteHome:
+		return 0
+	case o.route == state.RouteServers:
+		return 1
+	case o.mode == mobileModeSessions || o.route.IsSession():
+		return 2
+	case o.route == state.RouteSnippets:
+		return 3
+	default:
+		return 4
+	}
+}
+
+type mobilePage struct {
+	mobileOrigin
+	depth int
+}
+
+func (n *mnavParityNav) mobilePageShift(from, to mobilePage) theme.PageShift {
+	tab := n.tabTarget == to.mobileOrigin
+	n.tabTarget = mobileOrigin{}
+	if to.route == state.RouteTerminal || (from.route.IsSession() && to.route.IsSession()) {
+		return theme.PageShift{}
+	}
+	// Tapping a tab is different from popping to the same destination.
+	if !tab && (mobilePushed(to.route) || mobilePushed(from.route)) {
+		return theme.DetailShift(mobilePushed(to.route) && to.depth >= from.depth)
+	}
+	if to.tabIndex() == from.tabIndex() {
+		return theme.DetailShift(false)
+	}
+	return theme.TabShift(to.tabIndex() > from.tabIndex())
+}
+
 func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobileMode], origin *ui.Signal[mobileOrigin]) {
 	termCtrl := terminal.Shared(app)
 	sessions := newSidebarSessions(app, termCtrl, files.Shared(app))
@@ -89,8 +127,8 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 	ui.Watch(app.ActiveRoute.Get, func(route, prev state.Route) {
 		// Session teardown may reset the underlying route to Home, and a
 		// reopened monitor may immediately change it back. Keep the visible
-		// hub and its captured confirmation. The Home tab sets mode itself.
-		if mMode.Peek() == mobileModeSessions && ((prev.IsSession() && route == state.RouteHome) ||
+		// hub and its captured confirmation unless a tab was explicitly tapped.
+		if n.tabTarget.route != route && mMode.Peek() == mobileModeSessions && ((prev.IsSession() && route == state.RouteHome) ||
 			(sessions.pending.Peek() != nil && route.IsSession())) {
 			return
 		}
@@ -174,7 +212,20 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 				ui.Shortcut(0, ui.KeyEscape, n.mnavParityBackHandler)
 			})
 		})
-		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.When(overlay, s.Overflow(s.Clip))).Children(func() {
+		page := func() mobilePage {
+			var o mobilePage
+			o.mode = mMode.Get()
+			if o.mode == mobileModeRoute {
+				o.route = app.ActiveRoute.Get()
+				// Snapshot the stack after onRoute has handled the change.
+				o.depth = len(n.history)
+			}
+			return o
+		}
+		ui.Box().Style(
+			s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.When(overlay, s.Overflow(s.Clip)),
+			theme.PageMotion(page, n.mobilePageShift),
+		).Children(func() {
 			ui.DynamicOn(mMode.Get, func(mode mobileMode) {
 				switch mode {
 				case mobileModeSessions:

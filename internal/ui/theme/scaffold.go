@@ -57,6 +57,15 @@ func BindDesktopSidebarSlide(slide *ui.Animated) {
 	desktopSidebarSlide = slide
 }
 
+// DesktopSidebarWidth is the visible span before a newly mounted page
+// has its own measurement. Standalone views have no shell sidebar.
+func DesktopSidebarWidth() float32 {
+	if desktopSidebarSlide == nil {
+		return 0
+	}
+	return SidebarSpan + desktopSidebarSlide.Get()
+}
+
 // DesktopSidebarToggleLeft returns the window X of the persistent sidebar toggle
 // button in the 52pt desktop toolbar band, right after the window controls.
 func DesktopSidebarToggleLeft() float32 {

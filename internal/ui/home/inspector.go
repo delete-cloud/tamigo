@@ -33,7 +33,7 @@ const (
 
 var (
 	inspectorSlideAnim = ui.Animate(&ui.Transition{
-		Animation: ui.Smooth,
+		Animation: theme.DetailAnimation(220 * time.Millisecond),
 		Opacity:   true,
 		Pose:      true,
 	})
@@ -204,8 +204,8 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 			s.PaddingRight(theme.S3),
 			s.PaddingBottom(theme.S4),
 			inspectorSlideAnim,
-			s.Enter(s.Opacity(0), s.X(28)),
-			s.Exit(s.Opacity(0), s.X(28)),
+			s.Enter(s.Opacity(0.6), s.X(22)),
+			s.Exit(s.Opacity(0), s.X(22)),
 		)
 	}
 
@@ -263,6 +263,7 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 					s.PaddingX(theme.S4),
 					s.PaddingBottom(theme.S4),
 					s.Gap(theme.S3),
+					theme.RevealMotion(is.tab.Get),
 				).Children(func() {
 					ui.DynamicOn(tabLoc.Get, func(k tabLocaleKey) {
 						switch k.tab {

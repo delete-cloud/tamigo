@@ -18,6 +18,7 @@ type mnavParityNav struct {
 	history       []mobileOrigin
 	intentParent  *mobileOrigin
 	popConsumeFor state.Route
+	tabTarget     mobileOrigin // explicit bottom-bar action, consumed by the next page change
 }
 
 func mnavParityNewNav(app *state.AppState, mMode *ui.Signal[mobileMode], origin *ui.Signal[mobileOrigin]) *mnavParityNav {
@@ -33,6 +34,7 @@ func mnavParityDefaultOrigin(m mobileMode) mobileOrigin {
 
 func (n *mnavParityNav) clearHistoryOnly() {
 	n.history = nil
+	n.tabTarget = mobileOrigin{}
 	n.intentParent = nil
 	n.popConsumeFor = ""
 }
@@ -54,6 +56,7 @@ func (n *mnavParityNav) canShellBack() bool {
 }
 
 func (n *mnavParityNav) open(from mobileMode, route state.Route) {
+	n.tabTarget = mobileOrigin{}
 	p := mobileOrigin{mode: from}
 	if from == mobileModeRoute {
 		p.route = n.app.ActiveRoute.Peek()
@@ -133,6 +136,7 @@ func (n *mnavParityNav) back() {
 	if n.mMode.Peek() != mobileModeRoute || !mobilePushed(n.app.ActiveRoute.Peek()) {
 		return
 	}
+	n.tabTarget = mobileOrigin{}
 	var to mobileOrigin
 	if len(n.history) > 0 {
 		to = n.history[len(n.history)-1]
@@ -162,17 +166,24 @@ func (n *mnavParityNav) back() {
 
 func (n *mnavParityNav) resetToHub(m mobileMode) {
 	n.clearHistoryOnly()
+	target := mobileOrigin{mode: m}
+	n.tabTarget = target
 	n.mMode.Set(m)
-	n.origin.Set(mobileOrigin{mode: m})
+	n.origin.Set(target)
 }
 
 func (n *mnavParityNav) resetToTabRoot(route state.Route) {
 	n.clearHistoryOnly()
-	n.mMode.Set(mobileModeRoute)
-	n.origin.Set(mobileOrigin{mode: mobileModeRoute, route: route})
-	if n.app.ActiveRoute.Peek() != route {
-		n.app.Navigate(route)
+	target := mobileOrigin{mode: mobileModeRoute, route: route}
+	n.tabTarget = target
+	n.origin.Set(target)
+	if n.app.ActiveRoute.Peek() == route {
+		n.mMode.Set(mobileModeRoute)
+		return
 	}
+	// Keep a visible hub until onRoute receives the requested page. Revealing
+	// its old underlying route first would also change the slide direction.
+	n.app.Navigate(route)
 }
 
 func mnavParityPlainBack(cur state.Route, to mobileOrigin) bool {

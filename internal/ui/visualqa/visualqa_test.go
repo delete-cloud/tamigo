@@ -144,9 +144,11 @@ func newRichDemoState(t *testing.T) (*state.AppState, uuid.UUID, uuid.UUID) {
 	now := time.Date(2026, 12, 14, 17, 30, 0, 0, time.UTC)
 	st.MetricsByMachine.Set(map[uuid.UUID]*domain.ServerStatusInfo{
 		mJP.ID: {
+			// This is the monitor target. A fixed date would expire and start
+			// a background poll against a demo host during offscreen rendering.
 			MachineID:   mJP.ID.String(),
 			Scope:       domain.MonitorScopeFull,
-			CollectedAt: now,
+			CollectedAt: time.Time{},
 			CPUCount:    8,
 			Processor: domain.ProcessorInfo{
 				Summary: domain.CorePercentInfo{SumUsed: 42, SumUser: 31, SumSystem: 9, SumIOWait: 1.5, SumNice: 0.5},

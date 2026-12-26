@@ -443,7 +443,24 @@ func Page(app *state.AppState) ui.Element {
 		})
 	}
 
-	rootEl := ui.Box().Style(settingsRootStyle)
+	rootEl := ui.Box().Style(settingsRootStyle, theme.DetailMotion(func() int {
+		if !isCompact.Get() {
+			return -1
+		}
+		if !mobileDetailOpen.Get() {
+			return 0
+		}
+		if activeTab.Get() == tabBackup {
+			switch backupVM.currentPage() {
+			case backupPageWizard:
+				return 3
+			case backupPageOverview:
+			default:
+				return 2
+			}
+		}
+		return 1
+	}))
 	rootSize := rootEl.Size()
 	rootEl.Children(func() {
 		ui.DynamicOn(isCompact.Get, func(compact bool) {
@@ -537,7 +554,7 @@ func renderDesktopSettings(
 								s.Gap(theme.S5),
 								s.PaddingTop(theme.S4),
 							).Children(func() {
-								ui.ScrollView().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+								ui.ScrollView().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), theme.RevealMotion(activeTab.Get)).Children(func() {
 									type bodyKey struct {
 										tab string
 										loc i18n.Locale
