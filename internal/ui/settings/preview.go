@@ -8,7 +8,6 @@ import (
 	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
-	pluginterm "github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -34,12 +33,12 @@ func parseHexColor(value string) (s.Color, bool) {
 
 // tamigoPreviewTheme mirrors tamigoTerminalTheme in internal/ui/terminal/view_desktop.go
 // with concrete sRGB colors so preview matches the real Ghostty default theme.
-func tamigoPreviewTheme(dark bool) *pluginterm.Theme {
+func tamigoPreviewTheme(dark bool) *previewTheme {
 	bg := s.Hex("#16171A")
 	if dark {
 		bg = s.Hex("#121316")
 	}
-	return &pluginterm.Theme{
+	return &previewTheme{
 		Foreground: theme.CTerminalFg,
 		Background: bg,
 		Cursor:     theme.CTerminalCursor,
@@ -70,28 +69,7 @@ func tamigoPreviewTheme(dark bool) *pluginterm.Theme {
 // window's current light/dark appearance, then applies Ghostty hex overrides.
 func resolvePreviewTheme(th *ui.Theme, gs domain.GhosttySettings) previewColors {
 	darkWin := th.Dark
-	var base *pluginterm.Theme
-	switch strings.ToLower(strings.TrimSpace(gs.Theme)) {
-	case "", "tamigo":
-		base = tamigoPreviewTheme(darkWin)
-	case "auto", "system":
-		if darkWin {
-			base = pluginterm.DarkTheme()
-		} else {
-			base = pluginterm.LightTheme()
-		}
-	case "dark":
-		base = pluginterm.DarkTheme()
-	case "light":
-		base = pluginterm.LightTheme()
-	default:
-		if bt, err := pluginterm.GhosttyTheme(strings.TrimSpace(gs.Theme)); err == nil && bt != nil {
-			base = bt
-		} else {
-			base = tamigoPreviewTheme(darkWin)
-		}
-	}
-
+	base := platformPreviewTheme(gs.Theme, darkWin)
 	fallbackPal := tamigoPreviewTheme(darkWin).Palette
 	resolveOr := func(c s.Color, fallback s.Color) s.Color {
 		if rc := th.Resolve(c); rc.A > 0 {

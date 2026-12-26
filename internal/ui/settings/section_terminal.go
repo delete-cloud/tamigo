@@ -3,7 +3,6 @@ package settings
 import (
 	"fmt"
 	"math"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"github.com/delete-cloud/tamigo/internal/i18n"
 	"github.com/delete-cloud/tamigo/internal/ui/state"
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
-	pluginterm "github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -397,7 +395,7 @@ func renderColorsCategory(app *state.AppState, loc i18n.Locale) {
 	}
 
 	// Deduplicate bundled Ghostty theme names case-insensitively once per mount.
-	rawNames := pluginterm.GhosttyThemes()
+	rawNames := bundledThemeNames()
 	seenNames := make(map[string]bool, len(rawNames))
 	var allNames []string
 	for _, n := range rawNames {
@@ -416,9 +414,7 @@ func renderColorsCategory(app *state.AppState, loc i18n.Locale) {
 	themeFilter := ui.NewSignal("")
 	paletteOpen := ui.NewSignal(false)
 
-	renderGroup(
-		trLoc(loc, "Theme", "配色主题"),
-		nil,
+	themeRows := []func(){
 		func() {
 			renderGSSegmentedRow[string](app, loc,
 				"Preset", "预设",
@@ -439,6 +435,9 @@ func renderColorsCategory(app *state.AppState, loc i18n.Locale) {
 					cur := parseGhosttyTracked(app).Theme
 					return trLoc(loc, "Current theme: ", "当前主题：") + themeLabelForPreset(loc, cur)
 				}).Style(theme.FBodyStrong)
+				if len(allNames) == 0 {
+					return
+				}
 				ui.Text(trLoc(loc, "Popular Ghostty themes (click to apply):", "常用 Ghostty 主题（点击应用）：")).Style(theme.FHelp)
 				ui.DynamicOn(func() string { return parseGhosttyTracked(app).Theme }, func(cur string) {
 					ui.Show(func() bool { return strings.TrimSpace(themeFilter.Get()) == "" }, func() {
@@ -456,7 +455,9 @@ func renderColorsCategory(app *state.AppState, loc i18n.Locale) {
 				})
 			})
 		},
-		func() {
+	}
+	if len(allNames) > 0 {
+		themeRows = append(themeRows, func() {
 			ui.Column().Style(s.Width(s.Fill)).Children(func() {
 				preferenceRow(
 					trLoc(loc, "All Ghostty themes", "全部 Ghostty 主题"),
@@ -513,8 +514,9 @@ func renderColorsCategory(app *state.AppState, loc i18n.Locale) {
 					})
 				})
 			})
-		},
-	)
+		})
+	}
+	renderGroup(trLoc(loc, "Theme", "配色主题"), nil, themeRows...)
 
 	renderGroup(trLoc(loc, "Text and Background", "文字与背景"), nil,
 		func() {
@@ -787,66 +789,6 @@ func renderInputCategory(app *state.AppState, loc i18n.Locale) {
 	)
 }
 
-func renderKeyboardCategory(app *state.AppState, loc i18n.Locale) {
-	type actionGroup struct {
-		action pluginterm.Action
-		binds  []pluginterm.Keybind
-	}
-	var groups []actionGroup
-	for _, kb := range pluginterm.DefaultKeybinds() {
-		idx := slices.IndexFunc(groups, func(g actionGroup) bool { return g.action == kb.Action })
-		if idx < 0 {
-			groups = append(groups, actionGroup{action: kb.Action, binds: []pluginterm.Keybind{kb}})
-		} else {
-			groups[idx].binds = append(groups[idx].binds, kb)
-		}
-	}
-
-	shortcutRows := []func(){
-		func() {
-			ui.Column().Style(s.Width(s.Fill), s.PaddingY(theme.S3), s.Gap(theme.S2)).Children(func() {
-				ui.Text(tLoc(app, loc, i18n.KeySettingsKeyboardShortcutsDesc)).Style(theme.FHelp, s.Width(s.Fill))
-			})
-		},
-	}
-	for _, g := range groups {
-		grp := g
-		shortcutRows = append(shortcutRows, func() {
-			desc := ""
-			perf := false
-			for _, kb := range grp.binds {
-				if kb.Performable {
-					perf = true
-					break
-				}
-			}
-			if perf {
-				desc = trLoc(loc, "Passes key to the program when the action cannot run.", "当动作无法执行时，按键会透传给终端程序。")
-			}
-			theme.FormRow(shortcutActionLabel(app, loc, grp.action), desc, func() {
-				ui.Row().Style(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(theme.S2), s.Align(s.Center), s.Justify(s.End)).Children(func() {
-					for _, kb := range grp.binds {
-						theme.KeyHint(formatKeybind(kb))
-					}
-				})
-			})
-		})
-	}
-	renderGroup(tLoc(app, loc, i18n.KeySettingsKeyboardShortcutsReadonly), func() {
-		theme.Tag(tLoc(app, loc, i18n.KeySettingsBadgeReadOnly), "", theme.TagNeutral)
-	}, shortcutRows...)
-
-	renderGroup(trLoc(loc, "Modifier Keys", "修饰键"), nil,
-		func() {
-			renderGSSwitchRow(app, loc,
-				"Option key as Alt / Meta", "Option 键作为 Alt / Meta",
-				newSessionDesc(app, loc, "Use macOS Option as Alt/Meta in programs (macos-option-as-alt, default false).", "在程序中将 macOS Option 键作为 Alt/Meta（macos-option-as-alt，默认关闭）。"),
-				func(gs domain.GhosttySettings) bool { return gs.OptionAsAlt },
-				func(gs *domain.GhosttySettings, v bool) { gs.OptionAsAlt = v })
-		},
-	)
-}
-
 func renderAdvancedCategory(app *state.AppState, loc i18n.Locale) {
 	const mb = 1024 * 1024
 	renderGroup(trLoc(loc, "Memory", "内存"), nil,
@@ -902,7 +844,7 @@ func renderAdvancedCategory(app *state.AppState, loc i18n.Locale) {
 						if gs.ImageStorageLimit < 16*mb {
 							return 16
 						}
-						return float32(math.Round(float64(gs.ImageStorageLimit)/float64(mb)))
+						return float32(math.Round(float64(gs.ImageStorageLimit) / float64(mb)))
 					},
 					func(gs *domain.GhosttySettings, v float32) {
 						n := int(math.Round(float64(v)))
@@ -914,125 +856,4 @@ func renderAdvancedCategory(app *state.AppState, loc i18n.Locale) {
 			})
 		},
 	)
-}
-
-func shortcutActionLabel(app *state.AppState, loc i18n.Locale, a pluginterm.Action) string {
-	var key i18n.Key
-	switch a {
-	case pluginterm.ActionCopy:
-		key = i18n.KeySettingsShortcutCopy
-	case pluginterm.ActionPaste:
-		key = i18n.KeySettingsShortcutPaste
-	case pluginterm.ActionSelectAll:
-		key = i18n.KeySettingsShortcutSelectAll
-	case pluginterm.ActionClearScreen:
-		key = i18n.KeySettingsShortcutClear
-	case pluginterm.ActionIncreaseFontSize:
-		key = i18n.KeySettingsShortcutZoomIn
-	case pluginterm.ActionDecreaseFontSize:
-		key = i18n.KeySettingsShortcutZoomOut
-	case pluginterm.ActionResetFontSize:
-		key = i18n.KeySettingsShortcutZoomReset
-	case pluginterm.ActionScrollPageUp:
-		key = i18n.KeySettingsShortcutScrollPageUp
-	case pluginterm.ActionScrollPageDown:
-		key = i18n.KeySettingsShortcutScrollPageDown
-	case pluginterm.ActionScrollToTop:
-		key = i18n.KeySettingsShortcutScrollTop
-	case pluginterm.ActionScrollToBottom:
-		key = i18n.KeySettingsShortcutScrollBottom
-	default:
-		return fmt.Sprintf("Action %d", int(a))
-	}
-	return tLoc(app, loc, key)
-}
-
-func formatKeybind(kb pluginterm.Keybind) string {
-	keyPart := keyDisplayName(kb.Key)
-	if runtime.GOOS != "darwin" {
-		var parts []string
-		if kb.Mods&ui.Ctrl != 0 {
-			parts = append(parts, "Ctrl")
-		}
-		if kb.Mods&ui.Alt != 0 {
-			parts = append(parts, "Alt")
-		}
-		if kb.Mods&ui.Shift != 0 {
-			parts = append(parts, "Shift")
-		}
-		if kb.Mods&ui.Super != 0 {
-			parts = append(parts, "Super")
-		}
-		parts = append(parts, keyPart)
-		return strings.Join(parts, "+")
-	}
-	var sb strings.Builder
-	if kb.Mods&ui.Ctrl != 0 {
-		sb.WriteString("⌃")
-	}
-	if kb.Mods&ui.Alt != 0 {
-		sb.WriteString("⌥")
-	}
-	if kb.Mods&ui.Shift != 0 {
-		sb.WriteString("⇧")
-	}
-	if kb.Mods&ui.Super != 0 {
-		sb.WriteString("⌘")
-	}
-	sb.WriteString(keyPart)
-	return sb.String()
-}
-
-func keyDisplayName(k ui.Key) string {
-	switch k {
-	case ui.KeyEqual:
-		return "="
-	case ui.KeyMinus:
-		return "-"
-	case ui.KeyComma:
-		return ","
-	case ui.KeyPeriod:
-		return "."
-	case ui.KeySlash:
-		return "/"
-	case ui.KeySpace:
-		return "Space"
-	case ui.KeyEnter:
-		return "Enter"
-	case ui.KeyTab:
-		return "Tab"
-	case ui.KeyEscape:
-		return "Esc"
-	case ui.KeyBackspace:
-		return "⌫"
-	case ui.KeyDelete:
-		return "⌦"
-	case ui.KeyInsert:
-		return "Ins"
-	case ui.KeyPageUp:
-		return "PgUp"
-	case ui.KeyPageDown:
-		return "PgDn"
-	case ui.KeyHome:
-		return "Home"
-	case ui.KeyEnd:
-		return "End"
-	case ui.KeyLeft:
-		return "←"
-	case ui.KeyRight:
-		return "→"
-	case ui.KeyUp:
-		return "↑"
-	case ui.KeyDown:
-		return "↓"
-	case ui.Key0:
-		return "0"
-	}
-	if k >= ui.KeyA && k <= ui.KeyZ {
-		return string(rune('A' + (k - ui.KeyA)))
-	}
-	if k >= ui.Key0 && k <= ui.Key9 {
-		return string(rune('0' + (k - ui.Key0)))
-	}
-	return fmt.Sprintf("Key %d", int(k))
 }

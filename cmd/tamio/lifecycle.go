@@ -544,7 +544,8 @@ func buildDesktopAppMenu(goos string, cb appMenuCallbacks) *mygo.Menu {
 				roleItem(mygo.RoleHideOthers, i18n.KeyMenuHideOthers),
 				roleItem(mygo.RoleUnhide, i18n.KeyMenuShowAll),
 				mygo.Separator(),
-				roleItem(mygo.RoleQuit, i18n.KeyMenuQuit),
+				// The role default follows the build host, not the requested menu.
+				{Role: mygo.RoleQuit, Label: menuLabel(i18n.KeyMenuQuit, loc), Accelerator: "Cmd+Q"},
 			},
 		})
 	}
