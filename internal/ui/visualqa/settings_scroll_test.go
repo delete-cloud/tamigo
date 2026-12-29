@@ -11,18 +11,24 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func TestDesktopAboutScrollbarLeavesLogButtonClickable(t *testing.T) {
+func desktopAbout(t *testing.T) *ui.Tester {
+	t.Helper()
 	st, _, _ := newRichDemoState(t)
 	st.Navigate(state.RouteSettings)
 	st.SettingsTabRequest.Set("about")
 	tt := ui.NewTester(func() {
 		ui.Themed(theme.Light()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { app.Shell(st, allPages()) })
 	}, 1311, 780)
-	defer tt.Close()
+	t.Cleanup(tt.Close)
 	tt.SetScale(2)
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 34, ControlsLeft: 20})
 	tt.Frame()
 	tt.Advance(time.Second)
+	return tt
+}
+
+func TestDesktopAboutScrollbarLeavesLogButtonClickable(t *testing.T) {
+	tt := desktopAbout(t)
 	r, ok := tt.Find("View log")
 	if !ok {
 		t.Fatal(tt.Texts())
@@ -42,4 +48,45 @@ func TestDesktopAboutScrollbarLeavesLogButtonClickable(t *testing.T) {
 		t.Fatalf("details did not scroll: %v -> %v", r, after)
 	}
 	assertReactiveClean(t, "about", tt)
+}
+
+func TestDesktopSettingsCategoryStartsAtTop(t *testing.T) {
+	for _, tc := range []struct{ category, control string }{
+		{"OpenDAL Backup", "Sync Servers"},
+		{"MCP & Approvals", "Start MCP Server"},
+	} {
+		t.Run(tc.category, func(t *testing.T) {
+			tt := desktopAbout(t)
+			switchTo := func(category string) {
+				t.Helper()
+				if err := tt.Click(category); err != nil {
+					t.Fatal(err)
+				}
+				tt.Advance(time.Second)
+			}
+			y := func(label string) float32 {
+				t.Helper()
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("missing %q", label)
+				}
+				return r.Y
+			}
+
+			switchTo(tc.category)
+			top := y(tc.control)
+			switchTo("About")
+			before := y("View log")
+			tt.Scroll(ui.Point{X: 660, Y: 475}, 0, 1700)
+			tt.Advance(time.Second)
+			if y("View log") >= before {
+				t.Fatal("About did not scroll")
+			}
+			switchTo(tc.category)
+			if got := y(tc.control); got != top {
+				t.Errorf("%s inherited the About scroll offset: y=%v, want %v", tc.control, got, top)
+			}
+			assertReactiveClean(t, tc.category, tt)
+		})
+	}
 }

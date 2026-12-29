@@ -554,9 +554,13 @@ func renderDesktopSettings(
 								s.Gap(theme.S5),
 								s.PaddingTop(theme.S4),
 							).Children(func() {
+								// Categories share the viewport, but not its scroll position.
+								detail := ui.ScrollView()
+								ui.Watch(activeTab.Get, func(_, _ string) { detail.ScrollTo(0, 0) })
+
 								// Put the overlay scrollbar and its hit area in the existing
 								// gap beside the preview or the page's trailing inset.
-								ui.ScrollView().Style(
+								detail.Style(
 									s.Grow(1), s.MinWidth(0), s.Height(s.Fill),
 									s.MarginRight(-theme.S4), s.PaddingRight(theme.S4),
 									theme.RevealMotion(activeTab.Get),
