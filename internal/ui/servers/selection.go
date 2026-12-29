@@ -26,7 +26,11 @@ func (c *controller) clearMultiSelect() {
 func (c *controller) selectRow(visible []domain.Machine, id uuid.UUID, mods ui.Modifiers, checkbox bool) {
 	toggle, extend := mods&ui.Cmd != 0, mods&ui.Shift != 0
 	if !checkbox && !toggle && !extend {
-		c.clearMultiSelect()
+		// Only notify the batch subscribers when leaving multi-selection.
+		c.pendingDelete.Set(nil)
+		if len(c.selectedIDs.Peek()) > 0 {
+			c.selectedIDs.Set(nil)
+		}
 		c.anchor = id
 		c.selectedID.Set(id)
 		c.app.SelectMachine(&id)

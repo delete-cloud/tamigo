@@ -542,10 +542,11 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 
 		theme.Hairline(false)
 
+		selected := ui.NewSelector(c.selectedID)
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
 				ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
-					c.desktopRow(m, filteredMemo, colsMemo)
+					c.desktopRow(m, filteredMemo, colsMemo, selected)
 				})
 			})
 		})
@@ -556,6 +557,7 @@ func (c *controller) desktopRow(
 	m domain.Machine,
 	visible *ui.Memo[[]domain.Machine],
 	cols *ui.Memo[serverColumns],
+	selected *ui.Selector[uuid.UUID],
 ) {
 	machine := m
 	title := displayMachineName(machine)
@@ -571,13 +573,12 @@ func (c *controller) desktopRow(
 
 	row := ui.Row().Focusable().OnKey(func(k ui.KeyEvent) bool { return c.selectionKey(visible.Peek(), k) }).Style(
 		tableBodyRowStyle,
-		s.Background(func() s.Color {
-			if c.selectedID.Get() == machine.ID || c.selectedIDs.Get()[machine.ID] {
-				return theme.CRowSelected
+		s.Dynamic(func() s.Attr {
+			if selected.Is(machine.ID) || c.selectedIDs.Get()[machine.ID] {
+				return s.Background(theme.CRowSelected)
 			}
-			return s.Transparent
+			return s.Hover(s.Background(theme.CRowHover))
 		}),
-		s.Hover(s.Background(theme.CRowHover)),
 	).OnClick(func() {
 		c.selectRow(visible.Peek(), machine.ID, ui.Current().Modifiers(), false)
 	}).ObserveInput(func(ev ui.InputEvent) {
@@ -589,7 +590,7 @@ func (c *controller) desktopRow(
 			c.selectionMenu(menu, visible)
 			return
 		}
-		if !c.selectedIDs.Peek()[machine.ID] {
+		if c.selectedID.Peek() != machine.ID && !c.selectedIDs.Peek()[machine.ID] {
 			c.selectRow(visible.Peek(), machine.ID, 0, false)
 		}
 		c.buildContextMenu(menu, machine)
