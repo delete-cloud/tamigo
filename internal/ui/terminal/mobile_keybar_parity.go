@@ -377,6 +377,7 @@ func MTermParityKeyBar(opts MTermParityKeyBarOptions) ui.Element {
 	loc := localeFn()
 
 	return ui.Row().Style(
+		// The root follows each native IME inset; a second tween would lag the keyboard.
 		s.Width(s.Fill), s.Height(mtermParityBarHeight), s.Shrink(0),
 		s.Background(s.Palette.Surface),
 		s.BorderWidth(0.5, 0, 0, 0), s.BorderColor(s.Palette.Border),

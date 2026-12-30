@@ -190,7 +190,7 @@ func renderPhonePicker(app *state.AppState, ctrl *Controller, open *ui.Signal[bo
 	})
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(theme.CWindow), theme.SafeAreaPadding(0))
-		panel.Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))
 		theme.Toolbar(theme.ToolbarSpec{Compact: &theme.CompactBar{
 			Title: func() string { return tr(app, i18n.KeyTerminalNewTerminal) },
 			Back:  &theme.BackNav{Label: func() string { return tr(app, i18n.KeyCommonBack) }, Go: func() { open.Set(false) }},
@@ -226,7 +226,7 @@ func renderPhoneSessions(app *state.AppState, ctrl *Controller, open *ui.Signal[
 						s.Gap(theme.S3),
 						s.Background(s.Transparent),
 						s.BorderWidth(0),
-						s.Pressed(s.Background(theme.CFill7)),
+						theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 					).OnClick(func() {
 						ctrl.SelectTab(tab.ID)
 						open.Set(false)

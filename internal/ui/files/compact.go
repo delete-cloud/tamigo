@@ -221,13 +221,14 @@ func renderCompactEntry(app *state.AppState, ctrl *Controller, pane *PaneState, 
 			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Radius(theme.RadiusLG),
+			theme.SelectionMotion,
 			s.Background(func() s.Color {
 				if selected() {
 					return theme.CRowSelected
 				}
 				return s.Transparent
 			}),
-		).ContextMenu(func(m *ui.Menu) { mswipeParityFileContextMenu(app, ctrl, pane, other, entry, m, delReq) }).Children(func() {
+		).ContextMenu(theme.MotionMenu(func(m *ui.Menu) { mswipeParityFileContextMenu(app, ctrl, pane, other, entry, m, delReq) })).Children(func() {
 			ui.ButtonBase().Label(entry.Name).Style(
 				s.Grow(1),
 				s.MinWidth(0),
@@ -239,7 +240,7 @@ func renderCompactEntry(app *state.AppState, ctrl *Controller, pane *PaneState, 
 				s.Radius(theme.RadiusLG),
 				s.Background(s.Transparent),
 				s.BorderWidth(0),
-				s.Pressed(s.Background(theme.CFill7)),
+				theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 			).OnClick(func() {
 				ctrl.focusPane(pane)
 				if entry.IsDir && len(ctrl.visibleSelection(pane)) == 0 {

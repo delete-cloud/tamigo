@@ -28,7 +28,7 @@ type homeConfirm struct {
 
 func homeConfirmDialog(req *ui.Signal[*homeConfirm]) {
 	ui.DialogFor(req, func(c *homeConfirm, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S4), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S4), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
 		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 			ui.Text(c.Title).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.MaxLines(3))
 			if c.Message != "" {
@@ -62,17 +62,16 @@ func homeConfirmDialog(req *ui.Signal[*homeConfirm]) {
 // Single selection belongs to the inspector. Only a selection of two or
 // more is kept locally, so closing the inspector also deselects its card.
 type cardSelection struct {
-	app       *state.AppState
-	inspector *inspectorState
-	visible   *ui.Memo[[]domain.Machine]
-	batch     *ui.Signal[map[uuid.UUID]bool]
-	anchor    uuid.UUID
-	confirm   *ui.Signal[*homeConfirm]
+	app     *state.AppState
+	visible *ui.Memo[[]domain.Machine]
+	batch   *ui.Signal[map[uuid.UUID]bool]
+	anchor  uuid.UUID
+	confirm *ui.Signal[*homeConfirm]
 }
 
-func newCardSelection(app *state.AppState, inspector *inspectorState, visible *ui.Memo[[]domain.Machine], compact *ui.Memo[bool]) *cardSelection {
+func newCardSelection(app *state.AppState, visible *ui.Memo[[]domain.Machine], compact *ui.Memo[bool]) *cardSelection {
 	c := &cardSelection{
-		app: app, inspector: inspector, visible: visible,
+		app: app, visible: visible,
 		batch:   ui.NewSignalFunc[map[uuid.UUID]bool](nil, nil),
 		confirm: ui.NewSignal[*homeConfirm](nil),
 	}
@@ -199,7 +198,6 @@ func (c *cardSelection) apply(ids map[uuid.UUID]bool, anchor uuid.UUID) {
 	}
 	c.batch.Set(ids)
 	if c.single() != target {
-		c.inspector.resetTransient()
 		c.app.SelectMachine(&target) // SelectMachine maps uuid.Nil to no inspector.
 	}
 }
@@ -296,7 +294,7 @@ func (c *cardSelection) actionBar() {
 		).Children(func() {
 			ui.Text(func() string { return c.app.Tf(i18n.KeyHomeSelectedCount, len(c.batch.Get())) }).Style(theme.FBodyStrong, s.TextColor(theme.CAccent))
 			theme.ButtonWith(t(i18n.KeyHomeOpenTerminals), theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, c.openTerminals)
-			theme.ButtonWith(t(i18n.KeyHomeCopyAddresses), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, c.copyAddresses)
+			selection.CopyAddressButton(c.app, c.visible.Peek, c.current)
 			theme.ButtonWith(func() string { return c.app.T("home.parity.delete_ellipsis") }, theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, c.askDelete)
 			theme.SmallButton(t(i18n.KeyCommonDeselectAll), theme.ButtonGhost, c.clear)
 		})

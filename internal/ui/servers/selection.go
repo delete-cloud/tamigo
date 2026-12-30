@@ -1,7 +1,10 @@
 package servers
 
 import (
+	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
@@ -66,6 +69,30 @@ func (c *controller) selectAll(list []domain.Machine, toggle bool) {
 
 func (c *controller) selectionKey(list []domain.Machine, k ui.KeyEvent) bool {
 	switch {
+	case k.Key == ui.KeySpace && k.Mods == 0:
+		if c.app.Locked.Peek() || c.redaction.Peek() != domain.RedactedNone || c.selectedID.Peek() == uuid.Nil || len(c.selectedIDs.Peek()) > 1 {
+			return false
+		}
+		for _, m := range list {
+			if m.ID != c.selectedID.Peek() {
+				continue
+			}
+			port := strings.TrimSpace(m.RemotePort)
+			if port == "" {
+				port = "22"
+			}
+			detail := "SSH · " + port
+			if g := strings.TrimSpace(m.Group); g != "" {
+				detail = g + "  ·  " + detail
+			}
+			if info := c.app.MetricsByMachine.Peek()[m.ID]; info != nil && !info.CollectedAt.IsZero() {
+				// This is a snapshot, not a live subscription.
+				detail += fmt.Sprintf("  ·  CPU %.0f%% (%s)", float64(info.Processor.Summary.SumUsed), info.CollectedAt.Local().Format(time.DateTime))
+			}
+			c.preview.Set(&theme.Preview{Icon: theme.IconServer, Title: displayMachineName(m), Value: m.RemoteAddress, Detail: detail})
+			return true
+		}
+		return false
 	case k.Key == ui.KeyA && k.Mods == ui.Cmd:
 		c.selectAll(list, false)
 	case k.Key == ui.KeyEscape && k.Mods == 0:
@@ -125,7 +152,7 @@ func (c *controller) selectionMenu(menu *ui.Menu, visible *ui.Memo[[]domain.Mach
 // Row actions always target just that row, even when a batch is selected.
 func (c *controller) singleDeleteDialog(visible *ui.Memo[[]domain.Machine]) {
 	ui.DialogFor(c.singleDelete, func(id uuid.UUID, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S3), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusBox), s.BorderWidth(0.5), s.BorderColor(theme.CHairlineSolid))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S3), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusBox), s.BorderWidth(0.5), s.BorderColor(theme.CHairlineSolid))
 		ui.Text(func() string {
 			name := redactedText
 			if m, ok := c.app.MachineByID(id); ok && c.redaction.Get() == domain.RedactedNone {
@@ -158,7 +185,7 @@ func (c *controller) confirmDialog() {
 		if item == nil {
 			return
 		}
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S3), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusBox), s.BorderWidth(0.5), s.BorderColor(theme.CHairlineSolid))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S5), s.Gap(theme.S3), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusBox), s.BorderWidth(0.5), s.BorderColor(theme.CHairlineSolid))
 		ui.Text(item.Title).Style(theme.FBodyStrong, s.FontSize(14), s.TextColor(s.Palette.Text))
 		if item.Message != "" {
 			ui.Text(item.Message).Style(theme.FHelp, s.TextColor(s.Palette.TextMuted))

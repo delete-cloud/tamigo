@@ -222,7 +222,7 @@ func (c *controller) compactRow(machine domain.Machine, openRowID *ui.Signal[str
 				}).Style(
 					s.Grow(1), s.MinWidth(0), s.MinHeight(68), s.PaddingLeft(theme.S4), s.PaddingRight(theme.S1),
 					s.PaddingY(10), s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(theme.S3),
-					s.Background(s.Transparent), s.BorderWidth(0), s.Cursor(s.CursorPointer), s.Pressed(s.Background(theme.CFill7)),
+					s.Background(s.Transparent), s.BorderWidth(0), s.Cursor(s.CursorPointer), theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 				).OnClick(func() {
 					if len(c.selectedIDs.Peek()) > 0 {
 						c.selectRow(filtered.Peek(), machine.ID, 0, true)

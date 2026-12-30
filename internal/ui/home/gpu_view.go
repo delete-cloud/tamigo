@@ -48,7 +48,7 @@ func miniBar(frac func() float64, color func() s.Color, height float32) ui.Eleme
 		ui.Box().Style(
 			s.Height(s.Fill),
 			s.Radius(theme.RadiusPill),
-			s.Width(func() s.Length { return s.Percent(float32(clampFrac(frac()) * 100)) }),
+			theme.MeterMotion, s.Width(func() s.Length { return s.Percent(float32(clampFrac(frac()) * 100)) }),
 			s.Background(color),
 		)
 	})
@@ -191,7 +191,7 @@ func gpuFact(name, label string, value, unit func() string, dot s.Color) {
 			)
 		})
 		mustFit(ui.Row().Style(s.Align(s.Baseline), s.Gap(2), s.MinWidth(0)).Children(func() {
-			ui.Text(value).Style(
+			ui.Text(value).Style(theme.ValueMotion(value),
 				s.FontSize(14), s.FontWeight(s.Bold), theme.FTabular,
 				s.TextColor(s.Palette.Text), s.SingleLine(true),
 			)
@@ -371,7 +371,7 @@ func renderMeterRow(label string, frac func() float64, color func() s.Color, det
 		ui.Box().Style(s.Grow(1), s.MinWidth(24)).Children(func() {
 			miniBar(frac, color, 6)
 		})
-		ui.Text(detail).Style(
+		ui.Text(detail).Style(theme.ValueMotion(detail),
 			s.FontSize(theme.FontCaption),
 			s.FontWeight(s.Semibold),
 			theme.FTabular,
@@ -462,7 +462,8 @@ func renderWorkloadDetailRow(app *state.AppState, clock *telemetryClock, loc i18
 						return tagInk(workloadTone(w().State))
 					}, 6)
 				})
-				ui.Text(func() string { f, _ := workloadFraction(w()); return formatPercentFrac(f) }).Style(
+				pct := func() string { f, _ := workloadFraction(w()); return formatPercentFrac(f) }
+				ui.Text(pct).Style(theme.ValueMotion(pct),
 					s.FontSize(theme.FontCaption), s.FontWeight(s.Semibold), theme.FTabular,
 					s.TextColor(s.Palette.Text), s.SingleLine(true), s.Shrink(0),
 				)

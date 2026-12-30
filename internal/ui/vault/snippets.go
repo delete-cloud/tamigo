@@ -182,6 +182,13 @@ func (c *snippetsController) runSnippet(item domain.Snippet) {
 }
 
 func (c *snippetsController) page() ui.Element {
+	ui.Watch(c.app.SnippetSearch.Get, func(q, _ string) {
+		if q != "" {
+			c.selectedGroup.Set(snippetGroupAll)
+			c.query.Set(q)
+			c.app.SnippetSearch.Set("")
+		}
+	})
 	if sheet := snippetWindows[snippetWindow{ui.Current(), c.app}]; sheet != nil {
 		c.snippetBatchSheet = sheet
 	} else {
@@ -383,6 +390,7 @@ func (c *snippetsController) groupTabs(groupsMemo *ui.Memo[[]string], effectiveG
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Cursor(s.CursorPointer),
+				theme.SelectionMotion,
 				s.Background(func() s.Color {
 					if effectiveGroup.Get() == grp {
 						return theme.CTabSelected
@@ -459,6 +467,7 @@ func (c *snippetsController) snippetTile(sn domain.Snippet) {
 					c.runInTerminal(item)
 				}).Style(s.Width(22), s.Height(22))
 				ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Shrink(0)).Children(func() {
+					theme.CopyIcon(c.app.TLoc(loc, snipParityCopyCommand), func() string { return item.Code })
 					theme.SmallButton(c.app.TLoc(loc, i18n.KeyCommonEdit), theme.ButtonGhost, func() { c.openEdit(item) })
 					theme.ButtonWith(c.app.TLoc(loc, snipParityRunEllipsis), theme.IconPlay, theme.ButtonSecondary, theme.ButtonSmall, func() {
 						c.runSnippet(item)
@@ -466,9 +475,9 @@ func (c *snippetsController) snippetTile(sn domain.Snippet) {
 				})
 			})
 		})
-	}, s.Width(s.Fill), s.Height(172), s.Shrink(0), s.Padding(theme.S4), s.Gap(0), s.Overflow(s.Clip)).ContextMenu(func(m *ui.Menu) {
+	}, s.Width(s.Fill), s.Height(172), s.Shrink(0), s.Padding(theme.S4), s.Gap(0), s.Overflow(s.Clip)).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 		c.desktopSnippetMenu(m, item)
-	})
+	}))
 }
 
 func (c *snippetsController) desktopSnippetMenu(m *ui.Menu, item domain.Snippet) {
@@ -570,6 +579,7 @@ func (c *snippetsController) editorDialog() {
 													ui.ButtonBase().Style(
 														s.Grow(1), s.MinWidth(0), s.Height(28), s.Radius(6),
 														s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+														theme.SelectionMotion,
 														s.Background(func() s.Color {
 															if c.iconChoice.Get() == sym {
 																return theme.CAccentSolid

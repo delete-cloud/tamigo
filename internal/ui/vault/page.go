@@ -30,9 +30,7 @@ func modalTransitionStyle() s.Attr {
 	return s.Of(
 		s.Background(theme.CSurfaceSolid),
 		s.Overflow(s.Clip),
-		ui.Animate(&ui.Transition{Animation: ui.Snappy, Opacity: true, Pose: true}),
-		s.Enter(s.Opacity(0), s.Scale(0.96)),
-		s.Exit(s.Opacity(0), s.Scale(0.96)),
+		theme.DialogMotion(),
 	)
 }
 

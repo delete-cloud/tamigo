@@ -302,7 +302,7 @@ func renderMobileProfileRow(app *state.AppState, vm *backupSectionState, prof do
 			s.Gap(theme.S3),
 			s.Background(s.Transparent),
 			s.BorderWidth(0),
-			s.Pressed(s.Background(theme.CFill7)),
+			theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 		).OnClick(func() { vm.openEditWizard(app, prof) }).Children(func() {
 			theme.SymbolTile(SchemeIcon(backup.Scheme(prof.Scheme)), 32, true)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Align(s.Start)).Children(func() {

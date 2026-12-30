@@ -38,8 +38,9 @@ func mnavParityEdgeEnabled(appLocked func() bool, canBack func() bool) func() bo
 // mnavParityEdgeStrip mounts the left-bezel strip once per shown lifetime.
 // tryBack receives final dx and speed and must call the shared back handler
 // only when thresholds pass. PointerCancel never triggers back.
-func mnavParityEdgeStrip(app *state.AppState, mMode *ui.Signal[mobileMode], tryBack func(dx float32, vx float64, hasSpeed bool)) {
+func mnavParityEdgeStrip(app *state.AppState, mMode *ui.Signal[mobileMode], drag *ui.Animated, tryBack func(dx float32, vx float64, hasSpeed bool)) {
 	st := &mnavParitySwipeState{}
+	ui.OnCleanup(func() { drag.Jump(0) })
 	uiCtx := ui.Current()
 	// A popover menu's outside press dismisses it inside pointerDown before
 	// hit-testing, then falls through to this strip in the same event. Swallow
@@ -107,6 +108,9 @@ func mnavParityEdgeStrip(app *state.AppState, mMode *ui.Signal[mobileMode], tryB
 			if dx >= mnavParityEdgeSlop && adx >= ady*1.5 {
 				st.locked = true
 			}
+			if st.locked && !ui.Untrack(uiCtx.Preferences).ReduceMotion {
+				drag.Jump(max(0, min(dx, uiCtx.Size().Peek().Width)))
+			}
 			if ev.Time > 0 {
 				if st.lastT > 0 && ev.Time > st.lastT {
 					st.prevT, st.prevX = st.lastT, st.lastX
@@ -114,8 +118,10 @@ func mnavParityEdgeStrip(app *state.AppState, mMode *ui.Signal[mobileMode], tryB
 				st.lastT, st.lastX = ev.Time, float64(ev.Window.X)
 			}
 		case ui.PointerCancel:
+			drag.Set(0)
 			*st = mnavParitySwipeState{}
 		case ui.PointerRelease:
+			drag.Set(0)
 			if !st.down || st.cancelled {
 				*st = mnavParitySwipeState{}
 				return

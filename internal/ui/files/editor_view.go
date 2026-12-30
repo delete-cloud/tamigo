@@ -73,7 +73,7 @@ func renderEditorSheet(c *Controller) {
 	visible := controlledDialogVisible(e.Open, c.CloseEditor)
 	ui.DialogBase(visible, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
-		panel.Style(s.Width(s.Fill), s.MaxWidth(760), s.MaxHeight(s.Fill))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(760), s.MaxHeight(s.Fill))
 		theme.Sheet(trPeek(c.app, i18n.KeyFilesRemoteEditorTitle), "", func() {
 			ui.Column().Style(s.Width(s.Fill), s.MinHeight(0), s.Gap(theme.S2)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {
@@ -129,7 +129,7 @@ func renderEditorConfirmation(c *Controller) {
 	e := c.Editor
 	ui.DialogBase(e.ConfirmClose, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
-		panel.Style(s.Width(s.Fill), s.MaxWidth(480))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(480))
 		theme.Sheet(c.editorLabel("Save changes?", "保存修改？"), path.Base(e.FilePath.Peek()), func() {
 			ui.Text(c.editorLabel("Unsaved changes will be lost.", "未保存的修改将会丢失。")).Style(theme.FHelp)
 		}, func() {

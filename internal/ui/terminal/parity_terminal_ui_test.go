@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
@@ -687,3 +688,25 @@ func TestParityZoomPersistenceClampResetAndNoLoop(t *testing.T) {
 	h.assertReactiveClean(t)
 }
 
+func TestReconnectNoticeAfterSelection(t *testing.T) {
+	h := newParityUIHarness(t, 1280, 820)
+	a, b := h.openConnectedRemote(t, h.m1.ID), h.openConnectedRemote(t, h.m2.ID)
+	selectTab := func(tab *Tab) { h.ctrl.SelectTab(tab.ID); h.tt.Advance(time.Second) }
+	selectTab(a)
+	a.Status.Set(StatusDisconnected)
+	h.tt.Advance(time.Second)
+	a.StatusMessage.Set("attempt two")
+	a.Status.Set(StatusConnecting)
+	h.tt.Advance(time.Second)
+	for _, tab := range []*Tab{a, b, a} {
+		selectTab(tab)
+		if h.tt.HasExactText("attempt two") != (tab == a) {
+			t.Fatal("reconnect notice did not follow its session")
+		}
+	}
+	a.Status.Set(StatusConnected)
+	h.tt.Advance(time.Second)
+	if h.tt.HasExactText("attempt two") {
+		t.Fatal("stale reconnect notice")
+	}
+}

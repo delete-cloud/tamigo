@@ -170,3 +170,64 @@ func TestSessionSwitchStaysStill(t *testing.T) {
 		tt.Close()
 	}
 }
+
+// Probe the selection fill beside the label/icon, away from page motion.
+func TestNavigationSelectionMotion(t *testing.T) {
+	for _, width := range []float32{390, 1280} {
+		for _, reduce := range []bool{false, true} {
+			st := newTestAppState(t)
+			tt := ui.NewTesterWith(func() { app.Shell(st, stubPages()) }, width, 820, ui.TesterOptions{ReduceMotion: reduce})
+			defer tt.Close()
+			tt.Advance(time.Second)
+			r := motionRect(t, tt, "Servers")
+			x, y := r.X+r.W-12, r.Center().Y
+			if width == 390 {
+				x, y = r.Center().X+18, r.Y+16
+			}
+			sample := func() uint8 { return tt.Image().RGBAAt(int(x), int(y)).R }
+			start := sample()
+			st.Navigate(state.RouteServers)
+			tt.Frame()
+			mid := sample()
+			// During a slide the destination remains unpainted until the
+			// highlight reaches it. Sweep the frames through arrival.
+			moving := false
+			for range 10 {
+				tt.Frame()
+				if sample() != mid {
+					moving = true
+				}
+			}
+			tt.Advance(200 * time.Millisecond)
+			end := sample()
+			t.Log(width, reduce, start, mid, end)
+			if start == end || reduce && (mid != end || moving) || !reduce && (!moving || mid == end) {
+				t.Error("wrong selection transition")
+			}
+		}
+	}
+}
+
+func TestMobileEdgeDragTracksAndCancels(t *testing.T) {
+	st := newTestAppState(t)
+	tt, click := mobileShell(t, st, stubPages())
+	click("More")
+	click("Identities")
+	mnavParityTestSettle(tt)
+	at := func() float32 { return motionRect(t, tt, "PAGE_IDENTITIES_MARKER").X }
+	start := at()
+	tt.FingerDown(ui.Point{X: 5, Y: 340})
+	tt.Frame()
+	for _, delta := range []float32{16, 38, 67, 42} {
+		tt.FingerMove(ui.Point{X: 5 + delta, Y: 340})
+		tt.Frame()
+		if dx := at() - start; dx < delta-1 || dx > delta+1 {
+			t.Fatalf("drag %v moved %v", delta, dx)
+		}
+	}
+	tt.FingerCancel()
+	mnavParityTestSettle(tt)
+	if at() != start || st.ActiveRoute.Peek() != state.RouteIdentities {
+		t.Fatal("cancel did not restore page")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -32,6 +33,7 @@ func RingGauge(fraction, cache func() float64, empty func() bool) ui.Element {
 		used   float64
 		cached float64
 		empty  bool
+		motion bool
 	}
 	var cur snap
 	var box ui.Element
@@ -51,9 +53,18 @@ func RingGauge(fraction, cache func() float64, empty func() bool) ui.Element {
 		if empty != nil {
 			em = empty()
 		}
-		return snap{used: u, cached: c, empty: em}
+		return snap{used: u, cached: c, empty: em, motion: motionAllowed()}
 	}
 
+	// Animate only the arc. The label always shows the latest measurement.
+	arc := ui.NewAnimated(float32(ui.Untrack(read).used), DetailAnimation(190*time.Millisecond))
+	ui.Watch(read, func(next, prev snap) {
+		if next.empty || prev.empty || !next.motion {
+			arc.Jump(float32(next.used))
+		} else if next.used != prev.used {
+			arc.Set(float32(next.used))
+		}
+	})
 	return ui.Box().Ref(&box).Style(
 		s.Size(40, 40),
 		s.Shrink(0),
@@ -61,6 +72,10 @@ func RingGauge(fraction, cache func() float64, empty func() bool) ui.Element {
 		s.Justify(s.Center),
 		s.Dynamic(func() s.Attr {
 			cur = read()
+			if cur.motion {
+				cur.used = float64(arc.Get())
+				cur.cached = min(cur.cached, 1-cur.used)
+			}
 			box.Repaint()
 			return s.Attr{}
 		}),
@@ -187,7 +202,7 @@ func UsageBar(fraction func() float64, color s.Color, thresholds bool, height fl
 		ui.Box().Style(
 			s.Height(s.Fill),
 			s.Radius(RadiusPill),
-			s.Width(func() s.Length {
+			MeterMotion, s.Width(func() s.Length {
 				return s.Percent(float32(read() * 100))
 			}),
 			s.Background(func() s.Color {

@@ -218,7 +218,7 @@ func categoryLabel(app *state.AppState, loc i18n.Locale, c settingsCategory) str
 }
 
 var (
-	settingsRootStyle = s.Of(
+	settingsRootStyle = s.Of(theme.SurfaceMotion,
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.MinWidth(0),
@@ -624,16 +624,13 @@ func renderCategoryRow(
 		s.Align(s.Center),
 		s.Gap(theme.S2),
 		s.Cursor(s.CursorPointer),
-		s.Background(func() s.Color {
-			if isSel() {
-				return theme.CCategorySelect
-			}
-			return s.Transparent
-		}),
+		theme.SelectionMotion,
+		s.Background(s.Transparent),
 		s.When(func() bool { return !isSel() }, categoryRowHover),
 	).OnClick(func() {
 		selectCategory(id)
 	}).Children(func() {
+		theme.Indicator(activeTab, isSel, theme.CCategorySelect, theme.RadiusPill)
 		ui.Box().Style(s.Width(18), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			ui.DynamicOn(isSel, func(sel bool) {
 				col := s.Palette.TextMuted

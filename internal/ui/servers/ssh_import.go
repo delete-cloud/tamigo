@@ -50,6 +50,7 @@ func (c *controller) importDialog() {
 	ui.DialogBase(c.importOpen, func(backdrop, panel ui.Element) {
 		backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S6))
 		panel.Style(
+			theme.DialogMotion(),
 			s.Width(theme.SheetSize(isCompact.Get, s.Px(680))),
 			s.Height(theme.SheetSize(isCompact.Get, s.Px(540))),
 			s.MaxHeight(theme.SheetSize(isCompact.Get, s.Px(540))),

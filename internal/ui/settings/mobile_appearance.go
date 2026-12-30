@@ -26,7 +26,7 @@ func mobileAppearance(app *state.AppState, loc i18n.Locale, appearance *ui.Signa
 					// slab, so the three previews compare on equal footing.
 					s.BorderColor(s.Transparent), s.Background(s.Transparent),
 					s.Checked(s.BorderColor(theme.CAccent)),
-					s.Pressed(s.Opacity(.75)),
+					theme.PressMotion, s.Pressed(s.Opacity(.75)),
 				).OnClick(func() { appearance.Set(opt.Value) }).Children(func() {
 					themeSample(opt.Value)
 					ui.Text(opt.Label).Style(s.FontSize(14), s.FontWeight(s.Medium), s.SingleLine(true), s.TextColor(func() s.Color {
@@ -64,7 +64,7 @@ func mobileAppearance(app *state.AppState, loc i18n.Locale, appearance *ui.Signa
 	option := func(lang i18n.Locale, label string) func() {
 		return func() {
 			ui.ButtonBase().Label(label).Checked(func() bool { return language.Get() == lang }).Style(s.Width(s.Fill), s.Height(56), s.Direction(s.Horizontal), s.Align(s.Center),
-				s.PaddingX(theme.S4), s.Background(s.Transparent), s.BorderWidth(0), s.Pressed(s.Background(theme.CFill7)),
+				s.PaddingX(theme.S4), s.Background(s.Transparent), s.BorderWidth(0), theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 			).OnClick(func() { language.Set(lang) }).Children(func() {
 				ui.Text(label).Style(theme.FBody)
 				ui.Spacer()

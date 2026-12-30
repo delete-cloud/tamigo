@@ -281,7 +281,7 @@ func (c *sidebarSessions) apply(p *sessionClose) {
 
 func (c *sidebarSessions) renderConfirmation() {
 	ui.DialogFor(c.pending, func(p *sessionClose, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S6), s.Gap(theme.S4), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(400), s.Padding(theme.S6), s.Gap(theme.S4), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
 		ui.Text(func() string {
 			if p.count == 1 && len(p.tabs) == 1 {
 				tab := p.tabs[0]

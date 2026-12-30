@@ -162,6 +162,15 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 		if title != "" && tb.Compact == nil {
 			tb.Compact = &CompactBar{Title: func() string { return title }}
 		}
+		var scroll *ui.ScrollState
+		if scrolls {
+			scroll = ui.NewScrollState()
+			if tb.Compact != nil {
+				bar := *tb.Compact
+				bar.Scroll = scroll
+				tb.Compact = &bar
+			}
+		}
 		if tb.HasToolbar() {
 			Toolbar(tb)
 		} else {
@@ -224,7 +233,7 @@ func PageScaffold(title string, tb ToolbarSpec, scrolls bool, header, content fu
 		}
 
 		if scrolls {
-			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(body)
+			ui.ScrollView().TrackScroll(scroll).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(body)
 		} else {
 			body()
 		}

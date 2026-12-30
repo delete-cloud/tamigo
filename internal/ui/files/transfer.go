@@ -34,6 +34,7 @@ func (l paneLocation) current() bool {
 type paneDragItem struct {
 	source  paneLocation
 	entries []sftp.FileEntry
+	spring  *springTarget
 }
 
 func (c *Controller) drop(item paneDragItem, dst *PaneState, dir string) error {

@@ -437,6 +437,7 @@ func (c *forwardsController) fwdParityDesktopRow(loc i18n.Locale, pf domain.Port
 	ui.Row().Style(s.Width(s.Fill), s.Height(theme.TableRowHeight), s.Shrink(0), s.PaddingLeft(4), s.PaddingRight(4), s.Align(s.Center)).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill), s.Grow(1), s.Height(38), s.Radius(7), s.Align(s.Center), s.Cursor(s.CursorPointer),
+			theme.SelectionMotion,
 			s.Background(func() s.Color {
 				if c.selectedID.Get() == pf.ID {
 					return theme.CRowSelected
@@ -445,9 +446,9 @@ func (c *forwardsController) fwdParityDesktopRow(loc i18n.Locale, pf domain.Port
 			}),
 		).OnClick(func() {
 			c.selectedID.Set(pf.ID)
-		}).ContextMenu(func(m *ui.Menu) {
+		}).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 			c.fwdParityDesktopMenu(m, loc, pf)
-		}).Children(func() {
+		})).Children(func() {
 			ui.Row().Style(fwdParityCellAttrs(0)...).Children(func() {
 				if pf.ForwardOrientation == domain.ForwardRemote {
 					theme.Tag(c.app.TLoc(loc, fwdParityRemoteTag), "", theme.TagNeutral)

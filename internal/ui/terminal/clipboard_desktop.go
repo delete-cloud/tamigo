@@ -180,7 +180,7 @@ func (c *desktopClipboard) render(paste func(string)) {
 		c.mu.Unlock()
 	})
 	ui.DialogFor(v.paste, func(text string, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(500), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(500), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
 		ui.Text(c.tr("Paste text that could run commands?", "粘贴可能执行命令的文本？")).Style(theme.FSheetTitle)
 		ui.Text(c.tr("Line breaks or control characters may run commands immediately.", "文本包含换行或控制字符，粘贴后可能立即执行命令。")).Style(theme.FBody)
 		preview, truncated := pastePreview(text)

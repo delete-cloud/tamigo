@@ -2134,3 +2134,47 @@ func TestC2bPendingPublishedScopePreservesRawWhitespace(t *testing.T) {
 		t.Fatalf("scope key leaked secret option value: %q", secretKey)
 	}
 }
+
+func TestInspectorActionSnapshotBeforeDial(t *testing.T) {
+	st := newTestAppState(t, nil)
+	var dials []string
+	st.dialFn = func(_ context.Context, o tssh.DialOptions) (*tssh.Client, error) {
+		dials = append(dials, o.Machine.RemoteAddress)
+		return nil, errors.New("offline dial")
+	}
+	m := domain.Machine{ID: uuid.New(), Name: "redirect", RemoteAddress: "one.example", RemotePort: "22"}
+	save := func(address string) domain.Machine {
+		t.Helper()
+		m.RemoteAddress = address
+		if err := st.SaveMachine(m); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := st.MachineByID(m.ID)
+		return got
+	}
+	a := save("one.example")
+	b := save("two.example")
+	probe := func(target domain.Machine) {
+		_, _ = st.FetchProcesses(t.Context(), target)
+		_, _, _ = st.FetchContainers(t.Context(), target)
+		_, _, _, _ = st.RunCommandSnapshot(t.Context(), target, "fixture")
+	}
+	probe(a)
+	if len(dials) != 0 {
+		t.Fatal("stale snapshot dialed", dials)
+	}
+	probe(b)
+	if len(dials) != 3 {
+		t.Fatal("live snapshot did not reach dialer", dials)
+	}
+	for _, addr := range dials {
+		if addr != b.RemoteAddress {
+			t.Fatal("wrong address", addr)
+		}
+	}
+	save(a.RemoteAddress)
+	probe(b)
+	if len(dials) != 3 {
+		t.Fatal("stale action followed redirect back to original host", dials)
+	}
+}

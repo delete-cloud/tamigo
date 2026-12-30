@@ -71,6 +71,7 @@ type Tab struct {
 	Title         *ui.Signal[string]
 	Status        *ui.Signal[SessionStatus]
 	StatusMessage *ui.Signal[string]
+	hasConnected  bool // UI thread. Survives viewport changes during reconnect.
 	CurrentDir    *ui.Signal[string]
 	HostKeyPrompt *ui.Signal[*HostKeyPrompt]
 	Renderer      *ui.Signal[TerminalRenderer]
@@ -657,6 +658,7 @@ func (c *Controller) connect(tab *Tab, previousSeq uint64, attempt int) {
 			return
 		}
 		tab.Renderer.Set(rend)
+		tab.hasConnected = true
 		tab.Status.Set(StatusConnected)
 		tab.StatusMessage.Set("Connected")
 	})

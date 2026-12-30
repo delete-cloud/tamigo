@@ -67,6 +67,8 @@ type AppState struct {
 	SyncStatus             *ui.Signal[SyncStatusInfo]
 	Locale                 *ui.Signal[i18n.Locale]
 	ActiveRoute            *ui.Signal[Route]
+	ServerRedaction        *ui.Signal[domain.RedactedLevel]
+	SnippetSearch          *ui.Signal[string]
 	SidebarCollapsed       *ui.Signal[bool]
 	SelectedMachineID      *ui.Signal[*uuid.UUID]
 	ActiveSessionMachineID *ui.Signal[*uuid.UUID]
@@ -209,6 +211,8 @@ func NewAppState(opts Options) (*AppState, error) {
 		SyncStatus:             ui.NewSignalFunc(SyncStatusInfo{Status: domain.BackupStatusOff}, nil),
 		Locale:                 ui.NewSignal(cat.Locale()),
 		ActiveRoute:            ui.NewSignal(RouteHome),
+		ServerRedaction:        ui.NewSignal(domain.RedactedNone),
+		SnippetSearch:          ui.NewSignal(""),
 		SidebarCollapsed:       ui.NewSignal(false),
 		SelectedMachineID:      ui.NewSignal[*uuid.UUID](nil),
 		ActiveSessionMachineID: ui.NewSignal[*uuid.UUID](nil),
@@ -1068,9 +1072,9 @@ func (s *AppState) publishMetricsSnapshotLocked() {
 	s.MetricsByMachine.Set(snap)
 }
 
-// FetchProcesses retrieves the top remote processes on machineID.
-func (s *AppState) FetchProcesses(ctx context.Context, machineID uuid.UUID) ([]domain.ProcessInfo, error) {
-	client, err := s.DialMachine(ctx, machineID)
+// FetchProcesses retrieves the top remote processes for the displayed server snapshot.
+func (s *AppState) FetchProcesses(ctx context.Context, target domain.Machine) ([]domain.ProcessInfo, error) {
+	client, err := s.DialTerminalSnapshot(ctx, target, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1078,14 +1082,25 @@ func (s *AppState) FetchProcesses(ctx context.Context, machineID uuid.UUID) ([]d
 	return monitor.FetchProcesses(ctx, client)
 }
 
-// FetchContainers retrieves Docker/Podman containers and runtime name on machineID.
-func (s *AppState) FetchContainers(ctx context.Context, machineID uuid.UUID) ([]domain.ContainerInfo, string, error) {
-	client, err := s.DialMachine(ctx, machineID)
+// FetchContainers retrieves Docker/Podman containers and runtime name for the displayed server snapshot.
+func (s *AppState) FetchContainers(ctx context.Context, target domain.Machine) ([]domain.ContainerInfo, string, error) {
+	client, err := s.DialTerminalSnapshot(ctx, target, false)
 	if err != nil {
 		return nil, "", err
 	}
 	defer func() { _ = client.Close() }()
 	return monitor.FetchContainers(ctx, client)
+}
+
+// RunCommandSnapshot uses the same target as the process or container list.
+// Re-resolving a UUID after a confirmation could send the command to a new host.
+func (s *AppState) RunCommandSnapshot(ctx context.Context, target domain.Machine, command string) (string, string, int, error) {
+	client, err := s.DialTerminalSnapshot(ctx, target, false)
+	if err != nil {
+		return "", "", -1, err
+	}
+	defer func() { _ = client.Close() }()
+	return client.RunCommand(ctx, command)
 }
 
 // RunRemoteCommand executes command on machineID over SSH and returns stdout, stderr, exitCode.

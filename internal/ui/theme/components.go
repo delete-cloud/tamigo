@@ -75,7 +75,7 @@ var (
 		s.Shadow(s.BoxShadow{Y: 2, Blur: 12, Color: CAccentSolid.Alpha(0.25)}),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Opacity(0.92)),
-		s.Pressed(s.Opacity(0.85)),
+		PressMotion, s.Pressed(s.Opacity(0.76)),
 	)
 	btnPrimarySmall = s.Of(
 		s.Height(SmallControlHeight),
@@ -92,7 +92,7 @@ var (
 		s.Shadow(s.BoxShadow{Y: 2, Blur: 10, Color: CAccentSolid.Alpha(0.22)}),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Opacity(0.92)),
-		s.Pressed(s.Opacity(0.85)),
+		PressMotion, s.Pressed(s.Opacity(0.76)),
 	)
 	btnSecondaryRegular = s.Of(
 		s.Height(ControlHeight),
@@ -108,7 +108,7 @@ var (
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(CFill11)),
-		s.Pressed(s.Background(CFill16)),
+		PressMotion, s.Pressed(s.Background(CFill16)),
 	)
 	btnSecondarySmall = s.Of(
 		s.Height(SmallControlHeight),
@@ -124,7 +124,7 @@ var (
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(CFill11)),
-		s.Pressed(s.Background(CFill16)),
+		PressMotion, s.Pressed(s.Background(CFill16)),
 	)
 	btnDangerRegular = s.Of(
 		s.Height(ControlHeight),
@@ -140,7 +140,7 @@ var (
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Opacity(0.92)),
-		s.Pressed(s.Opacity(0.85)),
+		PressMotion, s.Pressed(s.Opacity(0.76)),
 	)
 	btnDangerSmall = s.Of(
 		s.Height(SmallControlHeight),
@@ -156,7 +156,7 @@ var (
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Opacity(0.92)),
-		s.Pressed(s.Opacity(0.85)),
+		PressMotion, s.Pressed(s.Opacity(0.76)),
 	)
 	btnGhostRegular = s.Of(
 		s.Height(ControlHeight),
@@ -172,7 +172,7 @@ var (
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(CFill7), s.TextColor(s.Palette.Text)),
-		s.Pressed(s.Background(CFill12), s.TextColor(s.Palette.Text)),
+		PressMotion, s.Pressed(s.Background(CFill12), s.TextColor(s.Palette.Text)),
 	)
 	btnGhostSmall = s.Of(
 		s.Height(SmallControlHeight),
@@ -188,10 +188,10 @@ var (
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(CFill7), s.TextColor(s.Palette.Text)),
-		s.Pressed(s.Background(CFill12), s.TextColor(s.Palette.Text)),
+		PressMotion, s.Pressed(s.Background(CFill12), s.TextColor(s.Palette.Text)),
 	)
 
-	cardChromeStyle = s.Of(
+	cardChromeStyle = s.Of(SurfaceMotion,
 		s.Width(s.Fill),
 		s.Background(s.Palette.Surface),
 		s.BorderWidth(0.5),
@@ -200,7 +200,7 @@ var (
 		s.Shadow(s.BoxShadow{Y: 3, Blur: 16, Color: CCardShadow}),
 		s.Overflow(s.Clip),
 	)
-	boxStyle = s.Of(
+	boxStyle = s.Of(SurfaceMotion,
 		s.Width(s.Fill),
 		s.Padding(S3),
 		s.Gap(S3),
@@ -208,6 +208,7 @@ var (
 		s.Background(CSurfaceSunken),
 	)
 	emptyStateStyle = s.Of(
+		SurfaceMotion,
 		s.Width(s.Fill),
 		s.Padding(Space2XL),
 		s.Align(s.Center),
@@ -646,7 +647,7 @@ func ToolbarPrimary(title string, icon IconName, onClick func()) ui.Element {
 		s.Cursor(s.CursorPointer),
 		s.Shrink(0),
 		s.Hover(s.Opacity(0.92)),
-		s.Pressed(s.Opacity(0.85)),
+		PressMotion, s.Pressed(s.Opacity(0.76)),
 	).Children(func() {
 		if icon != "" {
 			Icon(icon, 11, COnAccent)
@@ -665,6 +666,7 @@ func ToolbarPrimary(title string, icon IconName, onClick func()) ui.Element {
 }
 
 var optionStyle = s.Of(
+	s.Pressed(s.Opacity(0.80)),
 	s.Height(24),
 	s.PaddingX(12),
 	s.Radius(6),
@@ -718,6 +720,7 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 					s.Width(1),
 					s.Height(14),
 					s.Shrink(0),
+					SelectionMotion,
 					s.Background(func() s.Color {
 						cur := sel.Get()
 						if cur == item.Value || cur == prevVal {
@@ -729,12 +732,8 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 			}
 			itemAttrs := []s.Attr{
 				optionStyle,
-				s.Background(func() s.Color {
-					if sel.Get() == item.Value {
-						return CAccentSolid
-					}
-					return s.Transparent
-				}),
+				SelectionMotion,
+				s.Background(s.Transparent),
 				s.TextColor(func() s.Color {
 					if sel.Get() == item.Value {
 						return COnAccent
@@ -752,6 +751,7 @@ func Segmented[T comparable](sel *ui.Signal[T], opts []Option[T], fullWidth bool
 			ui.ButtonBase().Style(itemAttrs...).OnClick(func() {
 				sel.Set(item.Value)
 			}).Children(func() {
+				Indicator(sel, func() bool { return sel.Get() == item.Value }, CAccentSolid, 6)
 				optionLabel(sel, item, s.Of(
 					s.FontSize(FontBody),
 					s.When(Compact, s.FontSize(14)),
@@ -776,18 +776,15 @@ func Tabs[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 			ui.ButtonBase().Style(
 				s.MinWidth(52),
 				optionStyle,
-				s.Background(func() s.Color {
-					if sel.Get() == item.Value {
-						return CTabSelected
-					}
-					return s.Transparent
-				}),
+				SelectionMotion,
+				s.Background(s.Transparent),
 				s.When(func() bool { return sel.Get() != item.Value }, s.Hover(s.Background(CFill6))),
 				s.TextColor(s.Palette.Text),
 				s.When(Compact, s.Height(TouchSmallHeight), s.HitSlopY(touchSlop)),
 			).OnClick(func() {
 				sel.Set(item.Value)
 			}).Children(func() {
+				Indicator(sel, func() bool { return sel.Get() == item.Value }, CTabSelected, 6)
 				optionLabel(sel, item, s.Of(s.FontSize(12.5), s.When(Compact, s.FontSize(14))))
 			})
 		}
@@ -917,8 +914,9 @@ func Picker[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 		s.Gap(S2),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(CFill10)),
+		PressMotion, s.Pressed(s.Background(CFill16)),
 		s.When(Compact, s.Height(TouchTarget), s.PaddingX(S3), s.Radius(RadiusLG)),
-	).Menu(func(m *ui.Menu) {
+	).Menu(MotionMenu(func(m *ui.Menu) {
 		cur := sel.Peek()
 		for _, opt := range opts {
 			item := opt
@@ -929,7 +927,7 @@ func Picker[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 				mi.Icon(MenuIcon(item.Icon))
 			}
 		}
-	}).Children(func() {
+	})).Children(func() {
 		ui.Text(labelOf).Style(FBody, s.SingleLine(true), s.MinWidth(0))
 		Icon(IconChevronsUpDown, 12, s.Palette.TextMuted).Style(touchGlyphXS)
 	})
@@ -1033,28 +1031,17 @@ func TabStrip(items []TabItem, active *ui.Signal[string], onSelect func(string))
 				staticLabel := it.Label
 				labelFn = func() string { return staticLabel }
 			}
-			ui.Button(labelFn).Style(
-				s.MinWidth(52),
+			ui.ButtonBase().Label(labelFn).Style(s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.Background(s.Transparent), s.MinWidth(52),
 				s.Height(24),
 				s.PaddingX(12),
 				s.Radius(6),
 				s.BorderWidth(0),
-				s.FontSize(12.5),
-				s.FontWeight(func() s.Weight {
-					if active.Get() == it.ID {
-						return s.Medium
-					}
-					return s.Regular
-				}),
-				s.Background(func() s.Color {
-					if active.Get() == it.ID {
-						return CTabSelected
-					}
-					return s.Transparent
-				}),
-				s.TextColor(s.Palette.Text),
-				s.When(Compact, s.Height(TouchSmallHeight), s.FontSize(14), s.HitSlopY(touchSlop)),
-			).OnClick(func() {
+				s.When(Compact, s.Height(TouchSmallHeight), s.HitSlopY(touchSlop)),
+			).Children(func() {
+				selected := func() bool { return active.Get() == it.ID }
+				Indicator(active, selected, CTabSelected, 6)
+				ui.Text(labelFn).Style(s.FontSize(12.5), s.TextColor(s.Palette.Text), s.When(selected, s.FontWeight(s.Medium)), s.When(Compact, s.FontSize(14)))
+			}).OnClick(func() {
 				active.Set(it.ID)
 				if onSelect != nil {
 					onSelect(it.ID)

@@ -188,7 +188,7 @@ func renderMobileSessionRow(rowID string, openRowID *ui.Signal[string], icon the
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 					s.Cursor(s.CursorPointer),
-					s.Pressed(s.Background(theme.CFill7)),
+					theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 				).OnClick(open).Children(func() {
 					theme.SymbolTile(icon, 32, true)
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {

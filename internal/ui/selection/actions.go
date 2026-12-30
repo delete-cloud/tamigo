@@ -28,21 +28,39 @@ func OpenTerminals(app *state.AppState, ids []uuid.UUID) {
 	}
 }
 
-func CopyAddresses(app *state.AppState, visible []domain.Machine, selected map[uuid.UUID]bool) {
+func addresses(visible []domain.Machine, selected map[uuid.UUID]bool) []string {
 	var addresses []string
 	for _, m := range visible {
 		if addr := strings.TrimSpace(m.RemoteAddress); selected[m.ID] && addr != "" {
 			addresses = append(addresses, addr)
 		}
 	}
-	if len(addresses) > 0 {
-		ui.Current().WriteClipboard(strings.Join(addresses, "\n"))
-		if len(addresses) == 1 {
-			app.ShowToast(app.TPeek(i18n.KeyServersCopiedAddress), theme.ToneOK)
-		} else {
-			app.ShowToast(app.TfPeek(i18n.KeyHomeCopiedCount, len(addresses)), theme.ToneOK)
-		}
+	return addresses
+}
+func reportCopy(app *state.AppState, count int, err error) {
+	if err != nil {
+		app.ShowToast(err.Error(), theme.ToneDanger)
+		return
 	}
+	if count == 1 {
+		app.ShowToast(app.TPeek(i18n.KeyServersCopiedAddress), theme.ToneOK)
+	} else {
+		app.ShowToast(app.TfPeek(i18n.KeyHomeCopiedCount, count), theme.ToneOK)
+	}
+}
+func CopyAddresses(app *state.AppState, visible []domain.Machine, selected map[uuid.UUID]bool) {
+	a := addresses(visible, selected)
+	if len(a) > 0 {
+		ui.Current().WriteClipboardThen(strings.Join(a, "\n"), func(err error) { reportCopy(app, len(a), err) })
+	}
+}
+func CopyAddressButton(app *state.AppState, visible func() []domain.Machine, selected func() map[uuid.UUID]bool) {
+	count := 0
+	theme.CopyAction(func() string { return app.T(i18n.KeyHomeCopyAddresses) }, func() string {
+		a := addresses(visible(), selected())
+		count = len(a)
+		return strings.Join(a, "\n")
+	}, func(err error) { reportCopy(app, count, err) })
 }
 
 // DeleteConfirmed stops on the first failure, including a cleanup failure

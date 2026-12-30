@@ -28,7 +28,9 @@ func TestContainerTerminalActions(t *testing.T) {
 	if err := app.SaveMachine(domain.Machine{ID: id, Name: "fixture", RemoteAddress: "fixture.invalid", RemotePort: "22"}); err != nil {
 		t.Fatal(err)
 	}
+	app.SelectMachine(&id)
 	is := newInspectorState()
+	is.target, _ = app.MachineByID(id)
 	is.containerRuntime.Set("podman")
 	is.containers.Set([]domain.ContainerInfo{{ID: "abc", Name: "app", State: "running"}})
 	tt := ui.NewTester(func() {

@@ -18,7 +18,7 @@ type Confirm struct {
 // Dismissing it any other way than through its action does nothing.
 func ConfirmDialog(req *ui.Signal[*Confirm]) {
 	ui.DialogFor(req, func(c *Confirm, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(S5), s.Gap(S4), s.Background(CSurfaceSolid), s.Radius(RadiusCard))
+		panel.Style(DialogMotion(), s.Width(s.Fill), s.MaxWidth(400), s.Padding(S5), s.Gap(S4), s.Background(CSurfaceSolid), s.Radius(RadiusCard))
 		ui.Column().Style(s.Width(s.Fill), s.Gap(S2)).Children(func() {
 			ui.Text(c.Title).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.MaxLines(3))
 			if c.Message != "" {

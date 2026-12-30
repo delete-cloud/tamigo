@@ -63,3 +63,49 @@ func TestProcessKillOnPhoneNamesTheProcess(t *testing.T) {
 		t.Fatalf("reactive diagnostics: %v %v", u, e)
 	}
 }
+
+func TestInspectorActionTarget(t *testing.T) {
+	v, err := store.OpenVault(t.TempDir(), store.NewMemoryKeyStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	app, err := state.NewAppState(state.Options{Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	m := domain.Machine{ID: uuid.New(), Name: "first", RemoteAddress: "one.example", RemotePort: "22"}
+	if err := app.SaveMachine(m); err != nil {
+		t.Fatal(err)
+	}
+	app.SelectMachine(&m.ID)
+	is := newInspectorState()
+	is.target, _ = app.MachineByID(m.ID)
+	if !is.canAct(app, m.ID) {
+		t.Fatal("live action blocked")
+	}
+	other := uuid.New()
+	app.SelectMachine(&other)
+	if is.canAct(app, m.ID) || is.canAct(app, other) {
+		t.Fatal("action crossed hosts")
+	}
+	app.SelectMachine(&m.ID)
+	app.SetLocked(true)
+	if is.canAct(app, m.ID) {
+		t.Fatal("locked action allowed")
+	}
+	app.SetLocked(false)
+	m.RemoteAddress = "two.example"
+	if err := app.SaveMachine(m); err != nil {
+		t.Fatal(err)
+	}
+	if is.canAct(app, m.ID) {
+		t.Fatal("action followed redirect")
+	}
+	is.target, _ = app.MachineByID(m.ID)
+	is.dispose()
+	if is.canAct(app, m.ID) {
+		t.Fatal("action survived disposal")
+	}
+}

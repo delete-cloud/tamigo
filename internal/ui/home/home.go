@@ -13,6 +13,7 @@ import (
 	"github.com/delete-cloud/tamigo/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 	"github.com/google/uuid"
 )
 
@@ -131,10 +132,12 @@ var (
 		s.Align(s.Start),
 	)
 	statusCardHoverRing = s.Hover(
-		s.BorderWidth(1),
+		s.BorderWidth(1), s.Shadow(s.BoxShadow{Y: 3, Blur: 14, Color: theme.CCardShadow}),
 		s.BorderColor(theme.CAccent.Alpha(0.30)),
 	)
 )
+
+type cardMotionID uuid.UUID
 
 const osLogoSize = 12
 
@@ -143,12 +146,13 @@ const osLogoSize = 12
 //   - New capsule, and 200pt search field on desktop; phone header on compact.
 //   - 114pt fixed-height cards in 12pt-gap explicit rows (min item width 240pt),
 //     clean card face (status dot, flag, uppercase name, OS · uptime, Terminal & More).
-//   - 440pt slide-in ServerInspector on desktop (stacked full-screen sheet on compact).
+//   - 440pt slide-in ServerInspector on desktop (draggable sheet on compact).
 func Page(app *state.AppState) ui.Element {
 	searchQuery := ui.NewSignal("")
 	rawGroupFilter := ui.NewSignal("all")
 	refreshingAll := ui.NewSignal(false)
-	inspector := newInspectorState()
+	pull := ui.NewSignal(false)
+	scroll := ui.NewScrollState()
 	hist := newHistoryStore()
 	clock := newTelemetryClock(app)
 
@@ -175,7 +179,7 @@ func Page(app *state.AppState) ui.Element {
 	filtered := ui.NewMemoFunc(func() []domain.Machine {
 		return filterMachinesByGroup(app.Machines.Get(), resolvedGroup.Get(), searchQuery.Get())
 	}, nil)
-	cards := newCardSelection(app, inspector, filtered, isCompact)
+	cards := newCardSelection(app, filtered, isCompact)
 
 	refreshAll := func() {
 		if refreshingAll.Peek() {
@@ -215,6 +219,7 @@ func Page(app *state.AppState) ui.Element {
 			wg.Wait()
 			uiCtx.Post(func() {
 				refreshingAll.Set(false)
+				pull.Set(false)
 				tone := theme.ToneOK
 				if errCnt > 0 && okCnt == 0 {
 					tone = theme.ToneDanger
@@ -232,19 +237,7 @@ func Page(app *state.AppState) ui.Element {
 		}
 		return uuid.Nil
 	}
-	showFleetChrome := ui.NewMemo(func() bool {
-		return !isCompact.Get() || selectedKey() == uuid.Nil
-	})
-
-	rootEl := ui.Column().Style(homeRootStyle, theme.DetailMotion(func() int {
-		if !isCompact.Get() {
-			return -1
-		}
-		if showFleetChrome.Get() {
-			return 0
-		}
-		return 1
-	}))
+	rootEl := ui.Column().Style(homeRootStyle, theme.SurfaceMotion)
 	rootSize := rootEl.Size()
 	rootW := func() float32 {
 		if w := rootSize.Get().Width; w > 0 {
@@ -270,7 +263,7 @@ func Page(app *state.AppState) ui.Element {
 	rootEl.Children(func() {
 		homeConfirmDialog(cards.confirm)
 
-		ui.Show(showFleetChrome, func() {
+		{
 			type toolbarKey struct {
 				loc     i18n.Locale
 				narrow  bool
@@ -327,7 +320,7 @@ func Page(app *state.AppState) ui.Element {
 					Primary:      primary,
 					Search:       searchQuery,
 					SearchPrompt: app.TLoc(loc, i18n.KeyHomeSearchServers),
-					Compact: &theme.CompactBar{
+					Compact: &theme.CompactBar{Scroll: scroll,
 						Title: func() string { return app.T(i18n.KeyNavHome) },
 						Trailing: func() {
 							theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyHomeRefreshAll), theme.ButtonGhost, theme.ButtonRegular, refreshAll)
@@ -335,9 +328,9 @@ func Page(app *state.AppState) ui.Element {
 					},
 				})
 			})
-		})
+		}
 
-		ui.Show(showFleetChrome, cards.actionBar)
+		cards.actionBar()
 
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -347,8 +340,16 @@ func Page(app *state.AppState) ui.Element {
 			s.Align(s.Stretch),
 			s.Gap(0),
 		).Children(func() {
-			ui.Show(showFleetChrome, func() {
-				ui.ScrollView().Style(
+			{
+				feed := ui.ScrollView().TrackScroll(scroll)
+				feed.PullToRefresh(pull, func() {
+					if refreshingAll.Peek() || len(app.Machines.Peek()) == 0 {
+						pull.Set(false)
+						return
+					}
+					refreshAll()
+				})
+				feed.Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(s.Fill),
@@ -440,24 +441,41 @@ func Page(app *state.AppState) ui.Element {
 						})
 					})
 				})
-			})
-
-			ui.DynamicOn(func() struct {
-				id      uuid.UUID
-				compact bool
-			} {
-				return struct {
-					id      uuid.UUID
-					compact bool
-				}{id: selectedKey(), compact: isCompact.Get()}
-			}, func(sel struct {
-				id      uuid.UUID
-				compact bool
-			}) {
-				if sel.id == uuid.Nil {
-					return
-				}
-				renderInspector(app, inspector, hist, clock, sel.id, sel.compact, rootW)
+			}
+			ui.Show(isCompact.Get, func() {
+				ui.Show(func() bool { return !app.Locked.Get() }, func() {
+					opened := ui.NewSignal(false)
+					current := ui.NewSignal(uuid.Nil)
+					ui.Watch(selectedKey, func(id, prev uuid.UUID) {
+						if id != uuid.Nil {
+							current.Set(id)
+						}
+						opened.Set(id != uuid.Nil)
+					})
+					ui.Watch(opened.Get, func(open, was bool) {
+						if was && !open && ui.Untrack(selectedKey) == current.Peek() {
+							app.SelectMachine(nil)
+						}
+					})
+					mobile.Sheet(opened, mobile.SheetOptions{DetentsFunc: func() []float32 {
+						if theme.ShortWindow() {
+							return []float32{.95}
+						}
+						return []float32{.59, .95}
+					}, Background: theme.CSurfaceSolid}, func() {
+						ui.DynamicOn(current.Get, func(id uuid.UUID) {
+							if id != uuid.Nil {
+								renderInspector(app, hist, clock, id, true, rootW)
+							}
+						})
+					})
+				})
+			}, func() {
+				ui.DynamicOn(selectedKey, func(id uuid.UUID) {
+					if id != uuid.Nil {
+						renderInspector(app, hist, clock, id, false, rootW)
+					}
+				})
 			})
 		})
 	})
@@ -489,6 +507,7 @@ func renderDesktopGroupTabs(app *state.AppState, raw *ui.Signal[string], resolve
 					}
 					return s.Regular
 				}),
+				theme.SelectionMotion,
 				s.Background(func() s.Color {
 					if resolved.Get() == val {
 						return theme.CTabSelected
@@ -660,6 +679,7 @@ func refreshOneMachine(app *state.AppState, m domain.Machine) {
 func statusCardSelectionStyle(cards *cardSelection, mid uuid.UUID) s.Attr {
 	isSelected := func() bool { return cards.isSelectedTracked(mid) }
 	return s.Of(
+		theme.SelectionMotion,
 		s.Cursor(s.CursorPointer),
 		s.BorderWidth(func() float32 {
 			if isSelected() {
@@ -706,6 +726,7 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 
 	refreshOne := func() { refreshOneMachine(app, m) }
 
+	hovered := ui.NewSignal(false)
 	card := theme.Card(func() {
 		ui.DynamicOn(app.Locale.Get, func(loc i18n.Locale) {
 			ui.Row().Style(
@@ -771,7 +792,7 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 					})
 				})
 
-				ui.Row().Style(s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
+				ui.Row().Style(theme.PressMotion, s.When(func() bool { return !hovered.Get() && !cards.isSelectedTracked(mid) }, s.Opacity(.74)), s.Align(s.Center), s.Gap(2), s.Shrink(0)).Children(func() {
 					termBtn := theme.IconButton(theme.IconSquareTerminal, app.TLoc(loc, i18n.KeyHomeOpenTerminal), theme.ButtonGhost, theme.ButtonSmall, func() {
 						app.OpenTerminalSnapshot(m, "", true)
 					})
@@ -779,9 +800,9 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 
 					moreBtn := theme.IconButton(theme.IconEllipsis, app.TLoc(loc, "home.more_actions"), theme.ButtonGhost, theme.ButtonSmall, nil)
 					moreBtn.Style(s.Width(22), s.Height(22))
-					moreBtn.Menu(func(menu *ui.Menu) {
+					moreBtn.Menu(theme.MotionMenu(func(menu *ui.Menu) {
 						buildDesktopMoreMenu(app, menu, m, cards, refreshOne, refreshAll)
-					})
+					}))
 				})
 			})
 
@@ -842,12 +863,13 @@ func renderDesktopStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 		s.PaddingBottom(8),
 		s.Gap(12),
 		statusCardSelectionStyle(cards, mid),
+		ui.Animate(&ui.Transition{Match: cardMotionID(mid), Position: true, Size: true, ScaleContent: true, Shadow: true, Colors: true, Animation: theme.DetailAnimation(220 * time.Millisecond)}),
 	)
 
-	card.Label(upperName)
-	card.ContextMenu(func(menu *ui.Menu) {
+	card.Label(upperName).OnHover(hovered.Set)
+	card.ContextMenu(theme.MotionMenu(func(menu *ui.Menu) {
 		buildDesktopContextMenu(app, menu, m, cards, refreshOne)
-	})
+	}))
 	card.OnPointer(func(ev ui.PointerEvent) {
 		if ev.Kind != ui.PointerPress || ev.Button != 0 {
 			return
@@ -949,7 +971,7 @@ func renderCompactStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 					s.Justify(s.Center),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
-					s.Pressed(s.Opacity(0.6)),
+					theme.PressMotion, s.Pressed(s.Opacity(0.6)),
 				).OnClick(func() { app.OpenTerminalForMachine(mid) }).Children(func() {
 					ui.Box().Style(
 						s.Width(theme.TouchSmallHeight),
@@ -1060,9 +1082,10 @@ func renderCompactStatusCard(cards *cardSelection, m domain.Machine, refreshingA
 		s.PaddingBottom(theme.S2),
 		s.Gap(theme.S3),
 		statusCardSelectionStyle(cards, mid),
+		ui.Animate(&ui.Transition{Match: cardMotionID(mid), Position: true, Size: true, ScaleContent: true, Shadow: true, Colors: true, Animation: theme.DetailAnimation(220 * time.Millisecond)}),
 	)
 
-	card.ContextMenu(func(mn *ui.Menu) { mswipeActions.contextMenu(cards, mn) })
+	theme.LiftMenu(card, func(mn *ui.Menu) { mswipeActions.contextMenu(cards, mn) })
 	card.OnClick(func() {
 		if len(cards.batch.Peek()) > 0 {
 			cards.click(mid, true, false)

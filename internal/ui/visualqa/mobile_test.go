@@ -127,7 +127,7 @@ func walkPhone(t *testing.T, p phone, outDir string) {
 		shot(strings.ToLower(title) + "-scrolled")
 		moved, visible := tt.Find("All")
 		fixed, ok := tt.Find(title)
-		if !ok || fixed.Y != header.Y || (visible && moved.Y+moved.H > all.Y) {
+		if !ok || (max(fixed.Center().Y, header.Center().Y)-min(fixed.Center().Y, header.Center().Y)) > 0.6 || fixed.H > header.H+.1 || (visible && moved.Y+moved.H > all.Y) {
 			t.Fatalf("%s after scroll: title %v -> %v, filters %v -> %v", title, header, fixed, all, moved)
 		}
 		if title == "Snippets" {
