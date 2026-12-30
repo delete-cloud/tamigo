@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -48,6 +49,7 @@ var (
 )
 
 type inspectorState struct {
+	target            domain.Machine
 	tab               *ui.Signal[string]
 	virtualExpanded   *ui.Signal[bool]
 	procSort          *ui.Signal[string]
@@ -100,7 +102,7 @@ func (is *inspectorState) startFetchContext(timeout time.Duration) (uint64, cont
 	return seq, ctx, cancel
 }
 
-func (is *inspectorState) resetTransient() {
+func (is *inspectorState) dispose() {
 	is.selectionSeq.Add(1)
 	is.fetchMu.Lock()
 	cancel := is.fetchCancel
@@ -109,17 +111,6 @@ func (is *inspectorState) resetTransient() {
 	if cancel != nil {
 		cancel()
 	}
-	is.virtualExpanded.Set(false)
-	is.processes.Set([]domain.ProcessInfo{})
-	is.processesLoading.Set(false)
-	is.processesErr.Set("")
-	is.confirmKillPID.Set(0)
-	is.containers.Set([]domain.ContainerInfo{})
-	is.containerRuntime.Set("")
-	is.containersLoading.Set(false)
-	is.containersErr.Set("")
-	is.containerLogs.Set("")
-	is.containerLogsName.Set("")
 }
 
 func inspectorDesktopWidth(pageWidth float32) float32 {
@@ -140,7 +131,31 @@ func inspectorDesktopWidth(pageWidth float32) float32 {
 	return avail
 }
 
-func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore, clock *telemetryClock, machineID uuid.UUID, compact bool, pageWidthFn func() float32) {
+func renderInspector(app *state.AppState, hist *historyStore, clock *telemetryClock, machineID uuid.UUID, compact bool, pageWidthFn func() float32) {
+	// The selected UUID can survive a redirect. Rebuild the entire inspector
+	// (including pending native confirmations) for each saved configuration.
+	// Local banner and last-connection updates must not reset the active tab.
+	target := ui.NewMemoFunc(func() *domain.Machine {
+		for _, m := range app.Machines.Get() {
+			if m.ID == machineID {
+				snapshot := m.SyncContent()
+				return &snapshot
+			}
+		}
+		return nil
+	}, func(a, b *domain.Machine) bool { return reflect.DeepEqual(a, b) })
+	ui.DynamicOn(target.Get, func(m *domain.Machine) {
+		if m != nil {
+			renderInspectorTarget(app, hist, clock, *m, compact, pageWidthFn)
+		}
+	})
+}
+
+func renderInspectorTarget(app *state.AppState, hist *historyStore, clock *telemetryClock, target domain.Machine, compact bool, pageWidthFn func() float32) {
+	machineID := target.ID
+	is := newInspectorState()
+	is.target = target
+	ui.OnCleanup(is.dispose)
 	closeInspector := func() {
 		is.confirmKillPID.Set(0)
 		app.SelectMachine(nil)
@@ -176,9 +191,9 @@ func renderInspector(app *state.AppState, is *inspectorState, hist *historyStore
 	ui.Effect(func() {
 		tab := is.tab.Get()
 		if tab == tabProcesses && len(is.processes.Peek()) == 0 && !is.processesLoading.Peek() {
-			refreshProcesses(app, is, machineID)
+			refreshProcesses(app, is)
 		} else if tab == tabContainers && len(is.containers.Peek()) == 0 && !is.containersLoading.Peek() {
-			refreshContainers(app, is, machineID)
+			refreshContainers(app, is)
 		}
 	})
 
@@ -359,7 +374,7 @@ func inspectorMobileHeader(app *state.AppState, machineID uuid.UUID, findMachine
 			s.Background(bg),
 			s.BorderWidth(0),
 			s.TextColor(fg),
-			s.Pressed(s.Opacity(0.7)),
+			theme.PressMotion, s.Pressed(s.Opacity(0.7)),
 			// Sideways, the label goes beside the icon to save height.
 			s.When(theme.ShortWindow, s.Direction(s.Horizontal), s.Height(theme.TouchTarget), s.Gap(6)),
 		).OnClick(onClick).Children(func() {
@@ -386,8 +401,8 @@ func renderProcessRowMobile(proc domain.ProcessInfo, menu func(m *ui.Menu)) {
 		s.Gap(theme.S2),
 		s.Background(s.Transparent),
 		s.BorderWidth(0),
-		s.Pressed(s.Background(theme.CFill7)),
-	).Menu(menu).Children(func() {
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
+	).Menu(theme.MotionMenu(menu)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Start), s.Gap(1)).Children(func() {
 			ui.Text(proc.Command).Style(theme.FCode, s.SingleLine(true), s.MaxWidth(s.Fill))
 			ui.Text(fmt.Sprintf("PID %d", proc.PID)).Style(theme.FHelp, theme.FTabular, s.SingleLine(true))
@@ -1026,7 +1041,7 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 				return app.TfLoc(loc, i18n.KeyInspectorTopProcesses, len(is.processes.Get()))
 			}).Style(theme.FBodyStrong)
 			theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyInspectorRefreshProcesses), theme.ButtonGhost, theme.ButtonSmall, func() {
-				refreshProcesses(app, is, machineID)
+				refreshProcesses(app, is)
 			})
 		})
 
@@ -1133,7 +1148,7 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 								requestKill(proc, "TERM")
 							})
 						})
-						row.ContextMenu(menu)
+						row.ContextMenu(theme.MotionMenu(menu))
 					})
 				})
 			})
@@ -1144,7 +1159,7 @@ func renderProcessesTab(app *state.AppState, is *inspectorState, machineID uuid.
 					app.TLoc(loc, i18n.KeyInspectorNoProcesses),
 					app.TLoc(loc, i18n.KeyInspectorNoProcessesDesc),
 					app.TLoc(loc, i18n.KeyInspectorRefreshProcesses),
-					func() { refreshProcesses(app, is, machineID) },
+					func() { refreshProcesses(app, is) },
 				)
 			})
 		})
@@ -1210,7 +1225,7 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 				})
 			})
 			theme.IconButton(theme.IconRefreshCW, app.TLoc(loc, i18n.KeyInspectorRefreshContainers), theme.ButtonGhost, theme.ButtonSmall, func() {
-				refreshContainers(app, is, machineID)
+				refreshContainers(app, is)
 			})
 		})
 
@@ -1289,7 +1304,9 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 									app.ShowToast(app.TLoc(loc, i18n.KeyInspectorInvalidContainer), theme.ToneDanger)
 									return
 								}
-								app.OpenTerminalWithSnippet(machineID, cmd)
+								if is.canAct(app, machineID) {
+									app.OpenTerminalSnapshot(is.target, cmd, false)
+								}
 							}
 							if ct.Running() {
 								theme.SmallButton(app.TLoc(loc, i18n.KeyInspectorShell), theme.ButtonSecondary, func() {
@@ -1331,7 +1348,7 @@ func renderContainersTab(app *state.AppState, is *inspectorState, machineID uuid
 				app.TLoc(loc, i18n.KeyInspectorNoContainers),
 				app.TLoc(loc, i18n.KeyInspectorNoContainersDesc),
 				app.TLoc(loc, i18n.KeyInspectorRefreshContainers),
-				func() { refreshContainers(app, is, machineID) },
+				func() { refreshContainers(app, is) },
 			)
 		})
 	})
@@ -1430,14 +1447,14 @@ func renderActivityTab(app *state.AppState, machineID uuid.UUID) {
 	})
 }
 
-func refreshProcesses(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
+func refreshProcesses(app *state.AppState, is *inspectorState) {
 	uiCtx := ui.Current()
 	seq, ctx, cancel := is.startFetchContext(15 * time.Second)
 	is.processesLoading.Set(true)
 	is.processesErr.Set("")
 	go func() {
 		defer cancel()
-		procs, err := app.FetchProcesses(ctx, machineID)
+		procs, err := app.FetchProcesses(ctx, is.target)
 		uiCtx.Post(func() {
 			if is.selectionSeq.Load() != seq {
 				return
@@ -1452,7 +1469,18 @@ func refreshProcesses(app *state.AppState, is *inspectorState, machineID uuid.UU
 	}()
 }
 
+// A context menu or native confirmation may outlive the view that opened
+// it. A saved server can also be redirected without changing its UUID.
+func (is *inspectorState) canAct(app *state.AppState, id uuid.UUID) bool {
+	current := app.SelectedMachineID.Peek()
+	return is.selectionSeq.Load() == 0 && !app.Locked.Peek() && current != nil && *current == id &&
+		is.target.ID == id && app.MatchesMachine(is.target)
+}
+
 func executeKillProcess(app *state.AppState, is *inspectorState, machineID uuid.UUID, pid int, sig string) {
+	if !is.canAct(app, machineID) {
+		return
+	}
 	cmd, err := monitor.BuildKillCommand(pid, sig)
 	if err != nil {
 		app.ShowToast("Invalid kill request: "+err.Error(), theme.ToneDanger)
@@ -1463,7 +1491,7 @@ func executeKillProcess(app *state.AppState, is *inspectorState, machineID uuid.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, stderr, code, runErr := app.RunRemoteCommand(ctx, machineID, cmd)
+		_, stderr, code, runErr := app.RunCommandSnapshot(ctx, is.target, cmd)
 		uiCtx.Post(func() {
 			if runErr != nil || code != 0 {
 				msg := strings.TrimSpace(stderr)
@@ -1475,20 +1503,20 @@ func executeKillProcess(app *state.AppState, is *inspectorState, machineID uuid.
 			}
 			app.ShowToast(app.TfPeek(i18n.KeyInspectorSentSignal, sig, pid), theme.ToneOK)
 			if is.selectionSeq.Load() == seq {
-				refreshProcesses(app, is, machineID)
+				refreshProcesses(app, is)
 			}
 		})
 	}()
 }
 
-func refreshContainers(app *state.AppState, is *inspectorState, machineID uuid.UUID) {
+func refreshContainers(app *state.AppState, is *inspectorState) {
 	uiCtx := ui.Current()
 	seq, ctx, cancel := is.startFetchContext(15 * time.Second)
 	is.containersLoading.Set(true)
 	is.containersErr.Set("")
 	go func() {
 		defer cancel()
-		list, rt, err := app.FetchContainers(ctx, machineID)
+		list, rt, err := app.FetchContainers(ctx, is.target)
 		uiCtx.Post(func() {
 			if is.selectionSeq.Load() != seq {
 				return
@@ -1505,6 +1533,9 @@ func refreshContainers(app *state.AppState, is *inspectorState, machineID uuid.U
 }
 
 func runContainerAction(app *state.AppState, is *inspectorState, machineID uuid.UUID, action, containerID, containerName string) {
+	if !is.canAct(app, machineID) {
+		return
+	}
 	rt := is.containerRuntime.Peek()
 	if rt == "" {
 		rt = monitor.RuntimeDocker
@@ -1519,7 +1550,7 @@ func runContainerAction(app *state.AppState, is *inspectorState, machineID uuid.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_, stderr, code, runErr := app.RunRemoteCommand(ctx, machineID, cmd)
+		_, stderr, code, runErr := app.RunCommandSnapshot(ctx, is.target, cmd)
 		uiCtx.Post(func() {
 			if runErr != nil || code != 0 {
 				msg := strings.TrimSpace(stderr)
@@ -1531,13 +1562,16 @@ func runContainerAction(app *state.AppState, is *inspectorState, machineID uuid.
 			}
 			app.ShowToast(fmt.Sprintf("Container %s: %s succeeded", containerName, action), theme.ToneOK)
 			if is.selectionSeq.Load() == seq {
-				refreshContainers(app, is, machineID)
+				refreshContainers(app, is)
 			}
 		})
 	}()
 }
 
 func fetchContainerLogs(app *state.AppState, is *inspectorState, machineID uuid.UUID, containerID, containerName string) {
+	if !is.canAct(app, machineID) {
+		return
+	}
 	rt := is.containerRuntime.Peek()
 	if rt == "" {
 		rt = monitor.RuntimeDocker
@@ -1552,7 +1586,7 @@ func fetchContainerLogs(app *state.AppState, is *inspectorState, machineID uuid.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		stdout, stderr, _, runErr := app.RunRemoteCommand(ctx, machineID, cmd)
+		stdout, stderr, _, runErr := app.RunCommandSnapshot(ctx, is.target, cmd)
 		uiCtx.Post(func() {
 			if is.selectionSeq.Load() != seq {
 				return

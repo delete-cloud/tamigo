@@ -12,7 +12,7 @@ func renderGoToFolderSheet(app *state.AppState, ctrl *Controller) {
 	visible := controlledDialogVisible(ctrl.GoToFolderOpen, ctrl.CloseGoToFolder)
 	ui.DialogBase(visible, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(theme.CScrim), theme.SafeAreaPadding(theme.S2))
-		panel.Style(s.Width(s.Fill), s.MaxWidth(440), s.MaxHeight(s.Fill))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(440), s.MaxHeight(s.Fill))
 		ui.DynamicOn(func() i18n.Locale { return currentLocale(app) }, func(loc i18n.Locale) {
 			theme.Sheet(trLoc(app, loc, i18n.KeyFilesGoToFolderTitle), "", func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {

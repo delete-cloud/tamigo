@@ -147,6 +147,7 @@ func renderOpenTerminalsHost(app *state.AppState) {
 			s.Padding(theme.S4),
 		)
 		panel.Style(
+			theme.DialogMotion(),
 			s.Width(520),
 			s.MaxWidth(s.Fill),
 			s.Height(470),
@@ -281,6 +282,7 @@ func renderOpenTerminalsRow(selected *ui.Signal[map[uuid.UUID]bool], m domain.Ma
 		s.PaddingX(theme.S2),
 		s.Gap(theme.S3),
 		s.Cursor(s.CursorPointer),
+		theme.SelectionMotion,
 		s.Background(func() s.Color {
 			if isSel() {
 				return theme.CRowSelected

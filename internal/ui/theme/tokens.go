@@ -375,6 +375,7 @@ var (
 		s.Gap(S3),
 	)
 	CardStyle = s.Of(
+		SurfaceMotion,
 		s.Width(s.Fill),
 		s.Padding(S4),
 		s.Gap(S3),

@@ -126,7 +126,7 @@ func MSwipeRow(o MSwipeRowOptions) ui.Element {
 		s.Radius(o.Radius),
 	)
 	if o.ContextMenu != nil {
-		outer = outer.ContextMenu(o.ContextMenu)
+		outer = LiftMenu(outer, o.ContextMenu)
 	}
 	return outer.Children(func() {
 		// Stationary strips behind the opaque foreground. Each side's buttons only
@@ -267,7 +267,7 @@ type MSwipeConfirm struct {
 // (Duplicate, Forget Host Key) use ButtonPrimary. Mount once per page/list.
 func MSwipeConfirmDialog(req *ui.Signal[*MSwipeConfirm]) {
 	ui.DialogFor(req, func(c *MSwipeConfirm, panel ui.Element) {
-		panel.Style(s.Width(s.Fill), s.MaxWidth(400), s.Padding(S5), s.Gap(S4), s.Background(CSurfaceSolid), s.Radius(RadiusCard))
+		panel.Style(DialogMotion(), s.Width(s.Fill), s.MaxWidth(400), s.Padding(S5), s.Gap(S4), s.Background(CSurfaceSolid), s.Radius(RadiusCard))
 		ui.Column().Style(s.Width(s.Fill), s.Gap(S2)).Children(func() {
 			ui.Text(c.Title).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.MaxLines(3))
 			if c.Message != "" {

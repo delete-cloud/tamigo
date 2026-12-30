@@ -194,10 +194,7 @@ func (c *identitiesController) identParityFormFields(loc i18n.Locale, opts ident
 									identParityLoadPublicKeyFile(c, refs.pubKey, refs.err)
 								})
 								ui.Show(func() bool { return strings.TrimSpace(refs.pubKey.Get()) != "" }, func() {
-									theme.ButtonWith(c.app.TLoc(loc, "identities.parity.copy"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-										ui.Current().WriteClipboard(refs.pubKey.Peek())
-										c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
-									})
+									theme.CopyAction(c.app.TLoc(loc, "identities.parity.copy"), refs.pubKey.Peek, c.reportPublicCopy)
 								})
 							})
 						})
@@ -575,4 +572,12 @@ func identParityPubKeyFileResult(c *identitiesController, pubSig, errSig *ui.Sig
 		pubSig.Set(txt)
 		errSig.Set("")
 	}
+}
+
+func (c *identitiesController) reportPublicCopy(err error) {
+	if err != nil {
+		c.app.ShowToast(err.Error(), theme.ToneDanger)
+		return
+	}
+	c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
 }

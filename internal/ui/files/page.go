@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/i18n"
@@ -61,7 +62,7 @@ var (
 		s.Background(s.Transparent),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CFill6)),
-		s.Pressed(s.Background(theme.CFill10)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill10)),
 	)
 	sourceTileStyle = s.Of(
 		s.Size(26, 26),
@@ -90,6 +91,7 @@ var (
 		s.Background(s.Transparent),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CAccentFill)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill16)),
 	)
 	columnHeaderStyle = s.Of(
 		s.Width(s.Fill),
@@ -111,6 +113,7 @@ var (
 		s.Gap(theme.S2),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CRowHover)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill12)),
 	)
 	desktopRowStyle = s.Of(
 		s.Width(s.Fill),
@@ -122,7 +125,6 @@ var (
 		s.Align(s.Center),
 		s.Gap(0),
 		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(theme.CRowHover)),
 	)
 	transferBarSummaryStyle = s.Of(
 		s.Width(s.Fill),
@@ -317,6 +319,38 @@ func pageWithController(app *state.AppState, ctrl *Controller, closeOnCleanup bo
 	}
 
 	return ui.ZStack().Style(filesRootStyle).Children(func() {
+		ui.Show(func() bool {
+			return !isCompact() && (app == nil || !app.Locked.Get()) && !ctrl.Editor.Open.Get() && !ctrl.GoToFolderOpen.Get() && ctrl.PendingConflict.Get() == nil
+		}, func() {
+			preview := ui.NewSignal((*theme.Preview)(nil))
+			theme.QuickLook(preview, ui.Untrack(func() i18n.Locale { return currentLocale(app) }) == i18n.LocaleZHCN)
+			ui.Shortcut(0, ui.KeySpace, func() {
+				if uiCtx.FocusTakesText() {
+					return
+				}
+				p := ctrl.ActivePane()
+				if p.Loading.Peek() || len(p.SelectedPaths.Peek()) != 1 {
+					return
+				}
+				entries := filterSelectedEntries(ctrl.VisibleEntriesFor(p), p.SelectedPaths.Peek())
+				if len(entries) != 1 {
+					return
+				}
+				e := entries[0]
+				icon, detail := theme.IconFile, e.Mode.String()
+				if e.IsDir {
+					icon = theme.IconFolder
+				} else {
+					detail = FormatBytes(e.Size) + "  ·  " + detail
+				}
+				if !e.ModTime.IsZero() {
+					detail += "  ·  " + e.ModTime.Format("2006-01-02 15:04")
+				}
+				look := &theme.Preview{Icon: icon, Title: e.Name, Value: e.Path, Detail: detail}
+				look.Body = ctrl.previewBody(p, e, look, preview)
+				preview.Set(look)
+			})
+		})
 		// Native macOS Edit > Paste is routed to a window shortcut. Editable
 		// fields and the remote editor keep their own text paste behavior.
 		ui.Shortcut(ui.Cmd, ui.KeyV, func() {
@@ -413,7 +447,7 @@ func renderConflictSheet(app *state.AppState, ctrl *Controller) {
 			s.Justify(s.Center),
 			s.Padding(theme.S5),
 		).Children(func() {
-			ui.Box().Style(s.Width(s.Fill), s.MaxWidth(520), s.MaxHeight(s.Fill)).Children(func() {
+			ui.Box().Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(520), s.MaxHeight(s.Fill)).Children(func() {
 				theme.Sheet(
 					title,
 					lead,
@@ -542,9 +576,164 @@ func deletePrompt(app *state.AppState, p *PaneState) string {
 	return fmt.Sprintf(fileLabel(app, "Permanently delete %s?", "永久删除%s？"), subject)
 }
 
-func dropFolder(row ui.Element, c *Controller, p *PaneState, dir func() string) {
-	row.OnDrop(func(item paneDragItem, _ ui.Point) { c.report(p, c.drop(item, p, dir())) })
-	row.OnFileDrop(func(paths []string) { c.report(p, c.externalDrop(p, dir(), paths)) })
+// After spring-loading a folder, the row underneath a stationary pointer
+// can be a different child (or ".."). Keep the opened directory as the
+// destination until the user moves again, including on immediate release.
+type springTarget struct {
+	opened paneLocation
+	point  ui.Point
+}
+
+// Native drags belong to the scroll view. A row disappears when it
+// spring-loads a directory, so it cannot receive the subsequent OS leave.
+// A stable target sees that leave and a new drag at the very same pixel.
+type folderHit struct {
+	row  ui.Element
+	dir  func() string
+	move func(ui.Point, *springTarget, paneLocation)
+	stop func()
+}
+type folderHits map[*folderHit]struct{}
+
+func trackFileDrops(view ui.Element, c *Controller, p *PaneState) folderHits {
+	rows := make(folderHits)
+	var active *folderHit
+	var at paneLocation
+	var dir string
+	var spring springTarget
+	stop := func() {
+		if active != nil {
+			active.stop()
+			active = nil
+		}
+	}
+	ui.OnCleanup(stop)
+	// The OS sends no move when the list scrolls beneath a stationary
+	// pointer. Follow each presented layout, without requesting frames.
+	var dragging bool
+	var pos ui.Point
+	update := func() {
+		if !dragging {
+			return
+		}
+		if !at.current() || !view.Bounds().Contains(pos) {
+			stop()
+			return
+		}
+		hit := active
+		if hit == nil || !hit.row.Bounds().Contains(pos) {
+			hit = nil
+			for r := range rows {
+				if r.row.Bounds().Contains(pos) {
+					hit = r
+					break
+				}
+			}
+		}
+		if hit != active {
+			stop()
+			active = hit
+		}
+		dir = ""
+		if active != nil {
+			dir = active.dir()
+			active.move(pos, &spring, paneLocation{})
+		}
+	}
+	ui.AfterFrame(update)
+	view.OnFileDragOver(func(inside bool) {
+		if !inside {
+			// MyGo leaves before drop. Only an intentional spring-load
+			// may change directory without another pointer move.
+			update()
+			if spring.opened.current() {
+				at = spring.opened
+			}
+			dragging = false
+			stop()
+			spring = springTarget{}
+		}
+	}).OnFileDragMove(func(point ui.Point) {
+		dragging, pos, at = true, point, p.location()
+		update()
+	}).OnFileDrop(func(paths []string) {
+		if !at.current() {
+			c.report(p, fmt.Errorf("file list changed, drag again"))
+		} else if dir != "" {
+			c.report(p, c.externalDrop(p, dir, paths))
+		} else {
+			c.report(p, c.HandleFileDrop(p, paths))
+		}
+	})
+	return rows
+}
+
+func dropFolder(rows folderHits, row ui.Element, c *Controller, p *PaneState, dir func() string) {
+	over := ui.NewSignal(false)
+	var cancel func()
+	var point ui.Point
+	var held *springTarget
+	var dropHere bool
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if held != nil {
+			*held = springTarget{}
+			held = nil
+		}
+		over.Set(false)
+	}
+	ui.OnCleanup(stop)
+	ctx := ui.Current()
+	move := func(pos ui.Point, spring *springTarget, source paneLocation) {
+		point = pos
+		if over.Peek() {
+			return
+		}
+		at, target := p.location(), dir()
+		dropHere = spring != nil && spring.opened == at && spring.point == pos
+		if dropHere {
+			held = spring
+			return
+		}
+		if spring != nil {
+			*spring = springTarget{}
+		}
+		held = nil
+		over.Set(true)
+		if spring == nil || source.pane == p || target == parentDirPath(p) || target == at.dir {
+			return
+		}
+		cancel = ctx.After(750*time.Millisecond, func() {
+			cancel = nil
+			if !over.Peek() || !at.current() || target != dir() || source.pane == nil && !row.Bounds().Contains(point) || c.app != nil && c.app.Locked.Peek() || source.pane != nil && !source.current() {
+				return
+			}
+			at.dir = target
+			*spring = springTarget{opened: at, point: point}
+			c.Navigate(p, target)
+		})
+	}
+	// MyGo signals leave before delivering a drop. Retain the resolved
+	// destination through leave, and recompute on the next drag move.
+	destination := func() string {
+		if dropHere {
+			return p.CurrentPath.Peek()
+		}
+		return dir()
+	}
+	row.Style(s.When(over.Get, s.Background(theme.CAccentFill), s.BorderColor(theme.CAccent), s.BorderWidth(1), s.Radius(6)))
+	row.OnDragMove(func(item paneDragItem, pos ui.Point) { move(pos, item.spring, item.source) }).OnDragOver(func(_ paneDragItem, inside bool) {
+		if !inside {
+			stop()
+		}
+	})
+	hit := &folderHit{row, dir, move, stop}
+	rows[hit] = struct{}{}
+	ui.OnCleanup(func() { delete(rows, hit) })
+	row.OnDrop(func(item paneDragItem, _ ui.Point) { stop(); c.report(p, c.drop(item, p, destination())) })
 }
 
 func renderPane(app *state.AppState, ctrl *Controller, pane, other *PaneState, uiCtx *ui.Context, isCompact func() bool) {
@@ -691,7 +880,7 @@ func renderSourceMenu(ctrl *Controller, pane *PaneState, paneTitle string) {
 		Label(paneTitle + " Source").
 		Tooltip("Show this device or another server").
 		Style(sourceMenuBtnStyle).
-		Menu(func(m *ui.Menu) { sourceItems(ctrl, pane, m) }).
+		Menu(theme.MotionMenu(func(m *ui.Menu) { sourceItems(ctrl, pane, m) })).
 		Children(func() {
 			ui.Box().Style(sourceTileStyle).Children(func() {
 				ui.Show(func() bool { return pane.Kind.Get() == PaneLocal }, func() {
@@ -749,9 +938,9 @@ func renderPaneActionsMenu(app *state.AppState, ctrl *Controller, pane, other *P
 			s.Background(s.Transparent),
 			s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(theme.CFill7)),
-			s.Pressed(s.Background(theme.CFill12)),
+			theme.PressMotion, s.Pressed(s.Background(theme.CFill12)),
 		).
-		Menu(func(m *ui.Menu) { desktopPaneActionItems(app, ctrl, pane, other, uiCtx, m) }).
+		Menu(theme.MotionMenu(func(m *ui.Menu) { desktopPaneActionItems(app, ctrl, pane, other, uiCtx, m) })).
 		Children(func() {
 			theme.Icon(theme.IconChevronDown, 11, s.Palette.TextMuted)
 			ui.Text(func() string { return tr(app, i18n.KeyFilesActions) }).Style(
@@ -1076,15 +1265,17 @@ func renderDesktopPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 		s.Overflow(s.Clip),
 	}
 
-	ui.ScrollView().Focusable().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).
-		ContextMenu(func(m *ui.Menu) { blankAreaMenu(app, ctrl, pane, uiCtx, m) }).
+	view := ui.ScrollView().Focusable().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+	rows := trackFileDrops(view, ctrl, pane)
+	view.
+		ContextMenu(theme.MotionMenu(func(m *ui.Menu) { blankAreaMenu(app, ctrl, pane, uiCtx, m) })).
 		Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.PaddingBottom(theme.S6), s.Gap(0)).Children(func() {
 				ui.Show(func() bool {
 					p := pane.CurrentPath.Get()
 					return p != "" && p != "/"
 				}, func() {
-					parentRow := ui.Row().Label("..").Style(desktopRowStyle).Children(func() {
+					parentRow := ui.Row().Label("..").Style(desktopRowStyle, theme.PressMotion, s.Hover(s.Background(theme.CRowHover)), s.Pressed(s.Background(theme.CFill12))).Children(func() {
 						ui.Row().Label("..").Style(nameCellAttrs...).Children(func() {
 							ui.Box().Style(s.Width(18), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 								theme.Icon(theme.IconFolder, 15, theme.CFolder)
@@ -1094,7 +1285,7 @@ func renderDesktopPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 						desktopColSpacer()
 						desktopMetaCells("", "", "")
 					})
-					dropFolder(parentRow, ctrl, pane, func() string { return parentDirPath(pane) })
+					dropFolder(rows, parentRow, ctrl, pane, func() string { return parentDirPath(pane) })
 					parentRow.OnPointer(func(ev ui.PointerEvent) {
 						if ev.Button != 0 || ev.Kind != ui.PointerPress {
 							return
@@ -1132,8 +1323,11 @@ func renderDesktopPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 						}
 						permText := entry.Mode.String()
 
-						row := ui.Row().Style(
-							desktopRowStyle,
+						dragging := ui.NewSignal(false)
+						row := ui.Row().OnDragging(dragging.Set).Style(
+							desktopRowStyle, s.When(dragging.Get, s.Opacity(.58)),
+							theme.SelectionMotion,
+							s.When(func() bool { return !pane.SelectedPaths.Get()[entry.Path] }, s.Hover(s.Background(theme.CRowHover))),
 							s.Background(func() s.Color {
 								if pane.SelectedPaths.Get()[entry.Path] {
 									return theme.CRowSelected
@@ -1145,10 +1339,10 @@ func renderDesktopPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 							if len(entries) == 0 {
 								return nil
 							}
-							return paneDragItem{pane.location(), entries}
-						}).ContextMenu(func(m *ui.Menu) {
+							return paneDragItem{source: pane.location(), entries: entries, spring: new(springTarget)}
+						}).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 							desktopRowMenu(app, ctrl, pane, other, entry, uiCtx, m)
-						}).OnMenuPress(func(_ ui.Point) {
+						})).OnMenuPress(func(_ ui.Point) {
 							ctrl.focusPane(pane)
 							if !pane.SelectedPaths.Peek()[entry.Path] {
 								ctrl.selectEntry(pane, entry, 0)
@@ -1200,7 +1394,7 @@ func renderDesktopPaneEntries(app *state.AppState, ctrl *Controller, pane, other
 							desktopMetaCells(dateText, sizeText, entryKindText(entry))
 						})
 						if entry.IsDir {
-							dropFolder(row, ctrl, pane, func() string { return entry.Path })
+							dropFolder(rows, row, ctrl, pane, func() string { return entry.Path })
 						}
 					})
 				})
@@ -1231,7 +1425,9 @@ func desktopMetaCells(dateText, sizeText, kindText string) {
 }
 
 func renderCompactPaneEntries(app *state.AppState, ctrl *Controller, pane *PaneState) {
-	ui.ScrollView().Focusable().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+	view := ui.ScrollView().Focusable().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+	rows := trackFileDrops(view, ctrl, pane)
+	view.Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.PaddingX(theme.S1), s.PaddingY(theme.S1), s.PaddingBottom(theme.S6), s.Gap(1)).Children(func() {
 			ui.Show(func() bool {
 				p := pane.CurrentPath.Get()
@@ -1242,7 +1438,7 @@ func renderCompactPaneEntries(app *state.AppState, ctrl *Controller, pane *PaneS
 					ui.Text("..").Style(theme.FBody, s.SingleLine(true))
 				})
 				parentRow.Label(ctrl.editorLabel("Parent Folder", "上级目录")).Style(s.MinHeight(48), s.Gap(theme.S3))
-				dropFolder(parentRow, ctrl, pane, func() string { return parentDirPath(pane) })
+				dropFolder(rows, parentRow, ctrl, pane, func() string { return parentDirPath(pane) })
 				parentRow.OnClick(func() {
 					ctrl.focusPane(pane)
 					ctrl.NavigateUp(pane)
@@ -1327,6 +1523,9 @@ func renderTransferBar(ctrl *Controller) {
 												}
 												return string(cur.Direction)
 											}).Style(theme.FBody, s.FontWeight(s.Medium), s.SingleLine(true))
+											ui.Show(func() bool { return lookup().State == sftp.StateDone }, func() {
+												ui.Box().Style(theme.NoticeMotion()).Children(func() { theme.Icon(theme.IconCheck, 14, theme.CSuccess) })
+											})
 											theme.Tag(func() string { return string(lookup().State) }, "", theme.TagNeutral)
 										})
 										ui.Text(func() string {
@@ -1420,7 +1619,7 @@ func renderTransferBar(ctrl *Controller) {
 				}
 
 				ui.Show(func() bool { return runningFn() != nil }, func() {
-					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
+					ui.Row().Style(theme.HUDMotion(), s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
 						ui.Show(func() bool {
 							j := runningFn()
 							return j != nil && j.Direction == sftp.DirectionDownload

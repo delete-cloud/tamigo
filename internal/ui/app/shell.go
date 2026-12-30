@@ -142,6 +142,7 @@ var (
 		s.Height(s.Fill),
 	)
 	sidebarRowBaseStyle = s.Of(
+		theme.SelectionMotion,
 		s.Width(s.Fill),
 		s.Height(theme.DenseRowHeight),
 		s.Radius(8),
@@ -283,32 +284,26 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 		prefs := app.Preferences.Get()
 		return prefs.FrostedGlass && !uiCtx.Preferences().ReduceTransparency && uiCtx.Vibrancy().Get()
 	})
-	ui.Effect(func() {
-		if glassActive.Get() {
-			uiCtx.SetThemes(theme.LightGlass(), theme.DarkGlass())
-		} else {
-			uiCtx.SetThemes(theme.Light(), theme.Dark())
+	// Theme the window itself so MyGo can interpolate palette colors on
+	// the shell and its overlays without snapshotting any terminal content.
+	type appearance struct {
+		mode  domain.AppearanceMode
+		glass bool
+	}
+	ui.Watch(func() appearance { return appearance{app.Preferences.Get().Appearance, glassActive.Get()} }, func(next, _ appearance) {
+		switch next.mode {
+		case domain.AppearanceDark, domain.AppearanceLight:
+			uiCtx.SetTheme(theme.ResolveThemeWith(next.mode, false, next.glass))
+		default:
+			if next.glass {
+				uiCtx.SetThemes(theme.LightGlass(), theme.DarkGlass())
+			} else {
+				uiCtx.SetThemes(theme.Light(), theme.Dark())
+			}
 		}
 	})
-
-	return ui.Themed(func() *ui.Theme {
-		glass := glassActive.Get()
-		switch app.Preferences.Get().Appearance {
-		case domain.AppearanceLight:
-			if glass {
-				return theme.LightGlass()
-			}
-			return theme.Light()
-		case domain.AppearanceDark:
-			if glass {
-				return theme.DarkGlass()
-			}
-			return theme.Dark()
-		default:
-			return nil
-		}
-	}).Style(
-		shellRootStyle,
+	return ui.Box().Style(
+		shellRootStyle, theme.SurfaceMotion,
 		s.Background(func() s.Color {
 			if glassActive.Get() && !isCompact.Get() {
 				return s.Transparent
@@ -332,6 +327,7 @@ func ShellWithAuth(app *state.AppState, pages Pages, authFn LockAuthFunc) ui.Ele
 
 			// Global Open Terminals multi-select picker (⇧⌘T / Open Terminals… menu).
 			renderOpenTerminalsHost(app)
+			ui.Show(func() bool { return !isCompact.Get() }, func() { renderPalette(app) })
 
 			// Global dismissible Toast capsule (suppressed while locked).
 			ui.Show(func() bool { return !app.Locked.Get() && app.Toast.Get() != nil }, func() {
@@ -376,7 +372,7 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 			s.Right(0),
 			s.Bottom(0),
 			s.Left(func() s.Length { return s.Px(theme.SidebarSpan + slideOffset.Get()) }),
-			s.Background(theme.CWindow),
+			theme.SurfaceMotion, s.Background(theme.CWindow),
 			s.Overflow(s.Clip),
 		).Children(func() {
 			// Keep the window background and clipping stationary on glass.
@@ -412,7 +408,7 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 
 		// Floating 216pt rounded-18 glass sidebar card (inset 8pt on top, left, bottom).
 		ui.Show(func() bool { return !app.SidebarCollapsed.Get() || !slideOffset.Settled() }, func() {
-			sidebarAttrs := []s.Attr{
+			sidebarAttrs := []s.Attr{theme.SurfaceMotion,
 				s.Position(s.Absolute),
 				s.Top(theme.SidebarInset),
 				s.Left(func() s.Length { return s.Px(theme.SidebarInset + slideOffset.Get()) }),
@@ -542,6 +538,7 @@ func renderDesktopShell(app *state.AppState, pages Pages, glassActive *ui.Memo[b
 							s.Background(theme.CAccentFill),
 							s.Cursor(s.CursorPointer),
 							s.Hover(s.Background(theme.CFill11)),
+							theme.PressMotion, s.Pressed(s.Background(theme.CFill16)),
 						).OnClick(func() {
 							app.OpenSettingsTab("about")
 						}).Children(func() {
@@ -587,12 +584,7 @@ func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
 	row := ui.ButtonBase().Style(
 		sidebarRowBaseStyle,
 		s.PaddingRight(10),
-		s.Background(func() s.Color {
-			if isSelected() {
-				return theme.CSidebarSelect
-			}
-			return s.Transparent
-		}),
+		s.Background(s.Transparent),
 		s.When(func() bool { return !isSelected() }, s.Hover(s.Background(theme.CFill6))),
 	).OnClick(func() {
 		app.Navigate(item.route)
@@ -601,6 +593,7 @@ func renderSidebarPlaceRow(app *state.AppState, item sidebarItemSpec) {
 		row = row.Tooltip(item.tooltip)
 	}
 	row.Children(func() {
+		theme.Indicator(app.ActiveRoute, isSelected, theme.CSidebarSelect, 8)
 		// 36.5pt icon column matching Tamio SidebarMetrics.medium (icon center 19.25, icon 17*0.92pt).
 		ui.Box().Style(
 			s.Width(36.5),
@@ -708,8 +701,11 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 		duplicateSidebarTerminal(app, mid, t0.IsLocal)
 	}
 
+	// Keep the owner stationary when a child opens or closes. Selection
+	// keys intentionally include membership, motion keys only the host.
+	type ownerMotion struct{ id uuid.UUID }
 	row := ui.ButtonBase().Style(
-		sidebarRowBaseStyle,
+		sidebarRowBaseStyle, theme.ItemMotion(ownerMotion{owner.machineID}),
 		s.PaddingLeft(10.75),
 		s.PaddingRight(0),
 		s.Gap(theme.S2),
@@ -720,7 +716,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 			return s.Transparent
 		}),
 		s.When(func() bool { return !isOwnerSelected() }, s.Hover(s.Background(theme.CFill6))),
-	).OnHover(func(in bool) { hovered.Set(in) }).OnFocus(func(in bool) { rowFocused.Set(in) }).OnClick(activateOwner).ContextMenu(func(m *ui.Menu) {
+	).OnHover(func(in bool) { hovered.Set(in) }).OnFocus(func(in bool) { rowFocused.Set(in) }).OnClick(activateOwner).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 		if sessions.multiMenu(m, key) {
 			return
 		}
@@ -741,7 +737,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 			m.Separator()
 		}
 		m.Item(app.TPeek(i18n.KeyShellCloseAllSessions)).Danger().OnClick(closeOwner)
-	})
+	}))
 
 	row.Children(func() {
 		ui.Text(displayName).TruncateMiddle().Style(
@@ -771,6 +767,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 					s.Cursor(s.CursorPointer),
 					s.Background(s.Transparent),
 					s.Hover(s.Background(s.Palette.Text.Alpha(0.14))),
+					theme.PressMotion, s.Pressed(s.Background(s.Palette.Text.Alpha(0.22))),
 				).OnClick(closeOwner).Children(func() {
 					theme.Icon(theme.IconX, 9.5, s.Palette.TextMuted)
 				})
@@ -778,6 +775,12 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 		}, func() {
 			if hasTools {
 				ui.Row().Style(s.Align(s.Center), s.Gap(3), s.Shrink(0), s.PaddingRight(10)).Children(func() {
+					if len(owner.terminals) == 1 {
+						status := owner.terminals[0].Status
+						theme.Pulse(func() bool { return !app.Locked.Get() && status.Get() == terminal.StatusConnecting }, func() {
+							theme.DynamicStatusDot(func() theme.Tone { return terminal.StatusTone(status.Get()) }, 6)
+						})
+					}
 					if len(owner.terminals) > 0 {
 						sidebarToolIcon(theme.IconSquareTerminal)
 					}
@@ -809,7 +812,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 				duplicateSidebarTerminal(app, subMid, tab.IsLocal)
 			}
 			ui.ButtonBase().Style(
-				sidebarRowBaseStyle,
+				sidebarRowBaseStyle, theme.ItemMotion(tabKey),
 				s.PaddingLeft(22.75),
 				s.PaddingRight(8),
 				s.Gap(6),
@@ -826,7 +829,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 				}
 				termCtrl.SelectTab(tab.ID)
 				app.Navigate(state.RouteTerminal)
-			}).ContextMenu(func(m *ui.Menu) {
+			}).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 				if sessions.multiMenu(m, tabKey) {
 					return
 				}
@@ -836,13 +839,8 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 				})
 				m.Separator()
 				m.Item(app.TPeek(i18n.KeyShellCloseTerminal)).Danger().OnClick(closeTab)
-			}).Children(func() {
-				theme.DynamicStatusDot(func() theme.Tone {
-					if tab.Status.Get() == terminal.StatusConnected {
-						return theme.ToneOK
-					}
-					return theme.ToneNeutral
-				}, 6)
+			})).Children(func() {
+				theme.Pulse(func() bool { return !app.Locked.Get() && tab.Status.Get() == terminal.StatusConnecting }, func() { theme.DynamicStatusDot(func() theme.Tone { return terminal.StatusTone(tab.Status.Get()) }, 6) })
 				ui.Text(func() string {
 					if title := strings.TrimSpace(tab.Title.Get()); title != "" {
 						return title
@@ -874,6 +872,7 @@ func renderSidebarOwnerRows(sessions *sidebarSessions, owner sessionOwner) {
 						s.Cursor(s.CursorPointer),
 						s.Background(s.Transparent),
 						s.Hover(s.Background(s.Palette.Text.Alpha(0.14))),
+						theme.PressMotion, s.Pressed(s.Background(s.Palette.Text.Alpha(0.22))),
 					).OnClick(closeTab).Children(func() {
 						theme.Icon(theme.IconX, 9.5, s.Palette.TextMuted)
 					})
@@ -928,6 +927,7 @@ func renderSidebarFooterBadge(labelFn func() string, icon theme.IconName, bg, fg
 		s.Background(bg),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Opacity(0.85)),
+		theme.PressMotion, s.Pressed(s.Opacity(0.65)),
 	).OnClick(onClick).Children(func() {
 		theme.Icon(icon, 12, fg)
 		ui.Text(labelFn).Style(s.FontSize(theme.FontCaption), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true), s.MinWidth(0))
@@ -1175,7 +1175,7 @@ func renderActivePage(app *state.AppState, pages Pages) {
 
 func renderToastBanner(app *state.AppState) {
 	ui.Row().Style(toastOverlayStyle).Children(func() {
-		ui.Row().Style(toastPillStyle).Children(func() {
+		ui.Row().Style(toastPillStyle, theme.NoticeMotion()).Children(func() {
 			theme.DynamicStatusDot(func() theme.Tone {
 				if t := app.Toast.Get(); t != nil {
 					return t.Tone

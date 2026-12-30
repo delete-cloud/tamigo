@@ -69,7 +69,7 @@ var (
 		s.Background(s.Transparent),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CFill6)),
-		s.Pressed(s.Background(theme.CFill10)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill10)),
 	)
 	sessionSelectorStyle = s.Of(
 		s.Height(theme.ControlHeight),
@@ -81,7 +81,7 @@ var (
 		s.Background(s.Transparent),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CFill7)),
-		s.Pressed(s.Background(theme.CFill12)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill12)),
 	)
 	snippetPanelWrapStyle = s.Of(
 		s.Width(theme.SnippetPanelWidth),
@@ -99,7 +99,7 @@ var (
 		s.Align(s.Center),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(theme.CRowHover)),
-		s.Pressed(s.Background(theme.CFill10)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill10)),
 		s.When(theme.Compact, s.Height(56)),
 	)
 	tofuCardBaseStyle = s.Of(
@@ -421,6 +421,7 @@ func renderQuickConnectPanel(app *state.AppState, ctrl *Controller) {
 								s.Radius(theme.RadiusPill),
 								s.Align(s.Center),
 								s.Gap(6),
+								theme.ItemMotion(nil),
 								s.Background(func() s.Color {
 									if ctrl.ActiveTabID.Get() == tab.ID {
 										return theme.CRowSelected
@@ -435,9 +436,7 @@ func renderQuickConnectPanel(app *state.AppState, ctrl *Controller) {
 									return s.Palette.Border
 								}),
 							).Children(func() {
-								theme.DynamicStatusDot(func() theme.Tone {
-									return StatusTone(tab.Status.Get())
-								}, 7)
+								theme.Pulse(func() bool { return (app == nil || !app.Locked.Get()) && tab.Status.Get() == StatusConnecting }, func() { theme.DynamicStatusDot(func() theme.Tone { return StatusTone(tab.Status.Get()) }, 7) })
 								ui.ButtonBase().Label(tab.HostLabel).Style(
 									s.Background(s.Transparent),
 									s.Cursor(s.CursorPointer),
@@ -615,14 +614,27 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 							}
 							return theme.RadiusLG
 						}),
-					).ContextMenu(func(m *ui.Menu) {
+					).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 						ctrl.buildTerminalContextMenu(m, tab)
-					}).Children(func() {
+					})).Children(func() {
+						reconnecting := ui.NewSignal(tab.hasConnected && tab.Status.Peek() == StatusConnecting)
+						ui.Watch(tab.Status.Get, func(next, prev SessionStatus) {
+							reconnecting.Set(next == StatusConnecting && (tab.hasConnected || prev == StatusDisconnected || prev == StatusError))
+							if next == StatusConnected && (prev == StatusConnecting || prev == StatusHostKeyPrompt) {
+								theme.ConnectedHaptic()
+							}
+						})
+						ui.Show(reconnecting.Get, func() {
+							ui.Row().Style(disconnectedBannerStyle, theme.NoticeMotion()).Children(func() {
+								theme.Pulse(func() bool { return (app == nil || !app.Locked.Get()) && reconnecting.Get() }, func() { theme.StatusDot(theme.ToneAccent, 8) })
+								ui.Text(tab.StatusMessage).Style(s.FontSize(theme.FontBody), s.TextColor(theme.CTerminalFg), s.SingleLine(true))
+							})
+						})
 						// Disconnected banner (Tamio 36pt bar over terminalBg).
 						ui.Show(func() bool {
 							return tab.Status.Get() == StatusDisconnected && tab.HostKeyPrompt.Get() == nil
 						}, func() {
-							ui.Row().Style(disconnectedBannerStyle).Children(func() {
+							ui.Row().Style(disconnectedBannerStyle, theme.NoticeMotion()).Children(func() {
 								ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.MinWidth(0)).Children(func() {
 									theme.Icon(theme.IconPlug, 13, theme.CTerminalMuted)
 									ui.Text(func() string {
@@ -669,9 +681,7 @@ func renderTerminalViewport(app *state.AppState, ctrl *Controller, isCompact fun
 									s.MaxWidth(440),
 								).Children(func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S3)).Children(func() {
-										theme.StatusDotHalo(func() theme.Tone {
-											return StatusTone(tab.Status.Get())
-										})
+										theme.Pulse(func() bool { return (app == nil || !app.Locked.Get()) && tab.Status.Get() == StatusConnecting }, func() { theme.StatusDotHalo(func() theme.Tone { return StatusTone(tab.Status.Get()) }) })
 										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 											ui.Text(tab.HostLabel).Style(theme.FBodyStrong, s.SingleLine(true))
 											ui.Text(func() string { return tab.StatusMessage.Get() }).Style(theme.FHelp)
@@ -1123,9 +1133,9 @@ func renderSnippetCard(app *state.AppState, ctrl *Controller, uiCtx *ui.Context)
 										ctrl.SnippetDrawer.Set(false)
 									}
 								}
-								row := ui.Row().Style(snippetRowStyle).ContextMenu(func(m *ui.Menu) {
+								row := ui.Row().Style(snippetRowStyle).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 									buildSnippetContextMenu(m, app, ctrl, uiCtx, snippet, run, insert)
-								}).Children(func() {
+								})).Children(func() {
 									theme.SymbolTile(snippetSymbolIcon(snippet.Icon()), 24, false)
 									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 										ui.Text(func() string {

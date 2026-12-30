@@ -40,7 +40,7 @@ var (
 		s.Background(s.Transparent),
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
-		s.Pressed(s.Opacity(0.6)),
+		theme.PressMotion, s.Pressed(s.Opacity(0.6)),
 	)
 )
 
@@ -193,6 +193,7 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 		return func(route state.Route) { n.open(from, route) }
 	}
 
+	drag := ui.NewAnimated(0, theme.DetailAnimation(180*time.Millisecond))
 	tryBack := func(dx float32, vx float64, hasSpeed bool) {
 		w := ui.Current().Size().Get().Width
 		minDist := max(float32(64), w*0.25)
@@ -201,7 +202,7 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 		}
 	}
 
-	ui.Column().Style(shellRootStyle, s.Background(theme.CWindow)).Children(func() {
+	ui.Column().Style(shellRootStyle, theme.SurfaceMotion, s.Background(theme.CWindow)).Children(func() {
 		ui.Show(glassOn.Get, func() {
 			ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0),
 				ui.GradientFill(ui.LinearGradient{From: s.LightDark(s.Hex("#E6EEFA"), s.Hex("#191E29")), To: s.LightDark(s.Hex("#ECE9FA"), s.Hex("#242034")), Angle: 135})).IgnoreInput(true)
@@ -224,24 +225,30 @@ func renderMobileShell(app *state.AppState, pages Pages, mMode *ui.Signal[mobile
 		}
 		ui.Box().Style(
 			s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.When(overlay, s.Overflow(s.Clip)),
-			theme.PageMotion(page, n.mobilePageShift),
+			ui.LivePose(ui.AnimatedPose{X: drag}),
 		).Children(func() {
-			ui.DynamicOn(mMode.Get, func(mode mobileMode) {
-				switch mode {
-				case mobileModeSessions:
-					sessions.renderMobileHub(open(mobileModeSessions))
-				case mobileModeMore:
-					renderMobileMoreHub(app, open(mobileModeMore))
-				default:
-					renderActivePage(app, pages)
-				}
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), theme.PageMotion(page, n.mobilePageShift)).Children(func() {
+				ui.DynamicOn(mMode.Get, func(mode mobileMode) {
+					switch mode {
+					case mobileModeSessions:
+						sessions.renderMobileHub(open(mobileModeSessions))
+					case mobileModeMore:
+						renderMobileMoreHub(app, open(mobileModeMore))
+					default:
+						renderActivePage(app, pages)
+					}
+				})
 			})
 		})
 		ui.Show(func() bool { return mobileTabBarShown(app, mMode) }, func() {
 			renderMobileTabBar(app, sessions, mMode, overlay, n)
 		})
 		ui.Show(mnavParityEdgeEnabled(func() bool { return app.Locked.Get() }, n.canShellBack), func() {
-			mnavParityEdgeStrip(app, mMode, tryBack)
+			mnavParityEdgeStrip(app, mMode, drag, tryBack)
+		})
+		ctx := ui.Current()
+		ui.Show(ctx.PopoverMenuOpen, func() {
+			ui.Box().IgnoreInput(true).Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0), s.Background(theme.CScrim.Alpha(.16)), theme.PressMotion, s.Enter(s.Opacity(0)), s.Exit(s.Opacity(0)))
 		})
 	})
 }
@@ -290,13 +297,18 @@ func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *u
 		}
 		// The button fills its slot. Sideways, center the highlight around
 		// the glyph and label together, leaving clearance above and below.
-		ui.ButtonBase().Label(func() string { return app.T(label) }).Checked(active).Style(mobileTabStyle).OnClick(onTap).Children(func() {
+		ui.ButtonBase().Label(func() string { return app.T(label) }).Checked(active).Style(mobileTabStyle).OnClick(func() {
+			if !ui.Untrack(active) {
+				theme.SelectionHaptic()
+			}
+			onTap()
+		}).Children(func() {
 			ui.Column().Style(
 				s.Align(s.Center), s.Justify(s.Center), s.Gap(2), s.MaxWidth(s.Fill),
 				s.When(inline, s.Direction(s.Horizontal), s.Height(36), s.PaddingX(12), s.Gap(8), s.Radius(theme.RadiusPill)),
 				s.When(tight, s.PaddingX(5), s.Gap(5)),
-				s.When(func() bool { return inline() && active() }, s.Background(theme.CAccentFill)),
 			).Children(func() {
+				theme.Indicator(nav, func() bool { return inline() && active() }, theme.CAccentFill, theme.RadiusPill)
 				ui.Row().Style(
 					s.When(stacked, s.Width(52)),
 					s.Height(28),
@@ -304,8 +316,8 @@ func renderMobileTabBar(app *state.AppState, sessions *sidebarSessions, mMode *u
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					s.Radius(theme.RadiusPill),
-					s.When(func() bool { return stacked() && active() }, s.Background(theme.CAccentFill)),
 				).Children(func() {
+					theme.Indicator(nav, func() bool { return stacked() && active() }, theme.CAccentFill, theme.RadiusPill)
 					ui.Icon(theme.IconSVG(icon)).Style(s.Size(22, 22), s.Shrink(0), s.TextColor(tint))
 					if badge != nil {
 						// Include the badge in the horizontal layout so it cannot
@@ -581,7 +593,7 @@ func renderMobileToast(app *state.AppState, mMode *ui.Signal[mobileMode]) {
 			return s.Px(mobileTabBarHeight + theme.S2)
 		}),
 	).Children(func() {
-		ui.Row().Label("Toast").Style(
+		ui.Row().Label("Toast").Style(theme.NoticeMotion(),
 			s.Width(s.Fill),
 			s.MaxWidth(520),
 			s.MinHeight(48),
@@ -616,7 +628,7 @@ func renderMobileToast(app *state.AppState, mMode *ui.Signal[mobileMode]) {
 				s.Justify(s.Center),
 				s.Radius(theme.RadiusPill),
 				s.Background(s.Transparent),
-				s.Pressed(s.Background(theme.CFill7)),
+				theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 			).OnClick(app.DismissToast).Children(func() {
 				theme.Icon(theme.IconX, 18, s.Palette.TextMuted)
 			})

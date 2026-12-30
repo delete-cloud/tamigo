@@ -25,6 +25,7 @@ type controller struct {
 	selectedID    *ui.Signal[uuid.UUID]
 	selectedIDs   *ui.Signal[map[uuid.UUID]bool]
 	pendingDelete *ui.Signal[[]uuid.UUID]
+	preview       *ui.Signal[*theme.Preview]
 	singleDelete  *ui.Signal[uuid.UUID]
 	confirmBox    *ui.Signal[*serverConfirm]
 	anchor        uuid.UUID
@@ -44,10 +45,11 @@ func newController(app *state.AppState) *controller {
 		selectedGroup:    ui.NewSignal(groupAll),
 		selectedID:       ui.NewSignal(uuid.Nil),
 		selectedIDs:      ui.NewSignalFunc(map[uuid.UUID]bool{}, nil),
+		preview:          ui.NewSignal((*theme.Preview)(nil)),
 		singleDelete:     ui.NewSignal(uuid.Nil),
 		confirmBox:       ui.NewSignal[*serverConfirm](nil),
 		pendingDelete:    ui.NewSignalFunc[[]uuid.UUID](nil, slices.Equal[[]uuid.UUID]),
-		redaction:        ui.NewSignal(domain.RedactedNone),
+		redaction:        app.ServerRedaction,
 		importOpen:       ui.NewSignal(false),
 		importText:       ui.NewSignal(""),
 		importErr:        ui.NewSignal(""),
@@ -292,6 +294,12 @@ func Page(app *state.AppState) ui.Element {
 
 		ctrl.importDialog()
 		ctrl.singleDeleteDialog(filteredMemo)
+		ui.Show(func() bool {
+			return !app.Locked.Get() && ctrl.redaction.Get() == domain.RedactedNone && !theme.Compact()
+		}, func() {
+			ui.OnCleanup(func() { ctrl.preview.Set(nil) })
+			theme.QuickLook(ctrl.preview, app.Locale.Peek() == i18n.LocaleZHCN)
+		})
 		ctrl.confirmDialog()
 	})
 }
@@ -343,6 +351,7 @@ func (c *controller) groupTabs(groupsMemo *ui.Memo[[]string], effectiveGroup *ui
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Cursor(s.CursorPointer),
+				theme.SelectionMotion,
 				s.Background(func() s.Color {
 					if effectiveGroup.Get() == groupName {
 						return theme.CTabSelected
@@ -376,6 +385,7 @@ func (c *controller) redactionMenuButton() {
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.Shrink(0),
+		theme.SelectionMotion,
 		s.Background(func() s.Color {
 			if c.redaction.Get() != domain.RedactedNone {
 				return theme.CAccentFill
@@ -389,12 +399,12 @@ func (c *controller) redactionMenuButton() {
 			return s.Palette.TextMuted
 		}),
 		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(theme.CFill7)),
+		s.Hover(s.Background(theme.CFill7)), s.Pressed(s.Background(theme.CFill12)),
 	).Label(func() string {
 		return c.app.T("servers.parity.redactMenuLabel")
 	}).Tooltip(func() string {
 		return c.app.T("servers.parity.redactTooltip")
-	}).Menu(func(m *ui.Menu) {
+	}).Menu(theme.MotionMenu(func(m *ui.Menu) {
 		cur := c.redaction.Peek()
 		for _, opt := range []struct {
 			level domain.RedactedLevel
@@ -407,7 +417,7 @@ func (c *controller) redactionMenuButton() {
 			lv := opt.level
 			m.Item(c.app.TPeek(opt.key)).Checked(cur == lv).OnClick(func() { c.redaction.Set(lv) })
 		}
-	}).Children(func() {
+	})).Children(func() {
 		ui.DynamicOn(c.redaction.Get, func(lv domain.RedactedLevel) {
 			icon := theme.IconEye
 			if lv != domain.RedactedNone {
@@ -476,7 +486,7 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 					}).Style(theme.FBodyStrong, s.TextColor(theme.CAccent))
 					ui.Row().Style(s.Align(s.Center), s.Gap(theme.S2), s.Wrap(true)).Children(func() {
 						theme.ButtonWith(c.app.TPeek(i18n.KeyHomeOpenTerminals), theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonSmall, func() { c.openSelected(filteredMemo.Peek()) })
-						theme.ButtonWith(c.app.TPeek(i18n.KeyHomeCopyAddresses), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() { c.copySelected(filteredMemo.Peek()) })
+						selection.CopyAddressButton(c.app, filteredMemo.Peek, c.selectedIDs.Peek)
 						theme.ButtonWith(c.app.TPeek(i18n.KeyServersDeleteSelected), theme.IconTrash, theme.ButtonDanger, theme.ButtonSmall, func() { c.askDelete(filteredMemo.Peek()) })
 						theme.SmallButton(c.app.TPeek(i18n.KeyServersClearSelection), theme.ButtonGhost, c.clearMultiSelect)
 					})
@@ -543,21 +553,72 @@ func (c *controller) desktopTable(filteredMemo *ui.Memo[[]domain.Machine], winSi
 		theme.Hairline(false)
 
 		selected := ui.NewSelector(c.selectedID)
+		// A selected row and its independent highlight must stay aligned even
+		// when a filter clamps the scroll offset in the same frame.
+		canReflow := ui.NewMemo(func() bool { return c.selectedID.Get() == uuid.Nil && len(c.selectedIDs.Get()) == 0 })
+		reflow := theme.Reflow(canReflow.Get)
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+				c.selectionHighlight(filteredMemo)
 				ui.For(filteredMemo, func(m domain.Machine) uuid.UUID { return m.ID }, func(m domain.Machine) {
-					c.desktopRow(m, filteredMemo, colsMemo, selected)
+					c.desktopRow(m, filteredMemo, colsMemo, selected, reflow)
 				})
 			})
 		})
 	}, s.Padding(theme.S2), s.Grow(1), s.MinHeight(0))
 }
 
+// selectionHighlight shares the rows' scroll coordinates. Only the paint
+// moves: hover, keyboard focus and actions always belong to the real rows.
+func (c *controller) selectionHighlight(visible *ui.Memo[[]domain.Machine]) {
+	type target struct {
+		id    uuid.UUID
+		index int
+	}
+	positions := ui.NewMemoFunc(func() map[uuid.UUID]int {
+		list := visible.Get()
+		indices := make(map[uuid.UUID]int, len(list))
+		for i := range list {
+			indices[list[i].ID] = i
+		}
+		return indices
+	}, nil)
+	y := ui.NewAnimated(0, ui.Animation{Duration: 210 * time.Millisecond, Ease: ui.CubicBezier(0.24, 0.70, 0.26, 1)})
+	alpha := ui.NewAnimated(0, ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.CubicBezier(0.2, 0.75, 0.25, 1)})
+	ui.Watch(func() target {
+		id := c.selectedID.Get()
+		if i, ok := positions.Get()[id]; ok && id != uuid.Nil {
+			return target{id, i}
+		}
+		return target{}
+	}, func(next, prev target) {
+		top := float32(next.index) * theme.TableRowHeight
+		switch {
+		case next.id == uuid.Nil:
+			alpha.Jump(0)
+			y.Jump(0)
+		case prev.id == uuid.Nil:
+			y.Jump(top)
+			alpha.Set(1)
+		case prev.id == next.id:
+			// Filtering and reordering should not look like a new selection.
+			y.Jump(top)
+		default:
+			y.Set(top)
+		}
+	})
+	ui.Box().PassThrough(true).Style(
+		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
+		s.Height(theme.TableRowHeight), s.Radius(theme.RadiusMD),
+		s.Background(theme.CRowSelected), ui.LivePose(ui.AnimatedPose{Y: y}), ui.LiveOpacity(alpha),
+	)
+}
+
 func (c *controller) desktopRow(
 	m domain.Machine,
 	visible *ui.Memo[[]domain.Machine],
 	cols *ui.Memo[serverColumns],
-	selected *ui.Selector[uuid.UUID],
+	selected *ui.Selector[uuid.UUID], reflow s.Attr,
 ) {
 	machine := m
 	title := displayMachineName(machine)
@@ -572,9 +633,12 @@ func (c *controller) desktopRow(
 	}
 
 	row := ui.Row().Focusable().OnKey(func(k ui.KeyEvent) bool { return c.selectionKey(visible.Peek(), k) }).Style(
-		tableBodyRowStyle,
+		tableBodyRowStyle, reflow,
 		s.Dynamic(func() s.Attr {
-			if selected.Is(machine.ID) || c.selectedIDs.Get()[machine.ID] {
+			if selected.Is(machine.ID) {
+				return s.Background(s.Transparent)
+			}
+			if c.selectedIDs.Get()[machine.ID] {
 				return s.Background(theme.CRowSelected)
 			}
 			return s.Hover(s.Background(theme.CRowHover))
@@ -585,7 +649,7 @@ func (c *controller) desktopRow(
 		if ev.Kind == ui.InputPointerDown && ev.Clicks == 2 {
 			c.app.OpenTerminalForMachine(machine.ID)
 		}
-	}).ContextMenu(func(menu *ui.Menu) {
+	}).ContextMenu(theme.MotionMenu(func(menu *ui.Menu) {
 		if sel := c.selectedIDs.Peek(); len(sel) > 1 && sel[machine.ID] {
 			c.selectionMenu(menu, visible)
 			return
@@ -594,7 +658,7 @@ func (c *controller) desktopRow(
 			c.selectRow(visible.Peek(), machine.ID, 0, false)
 		}
 		c.buildContextMenu(menu, machine)
-	})
+	}))
 
 	row.Children(func() {
 		ui.Row().Style(s.Grow(1), s.MinWidth(140), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(theme.S2)).Children(func() {

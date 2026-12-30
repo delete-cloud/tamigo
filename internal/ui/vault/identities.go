@@ -1132,7 +1132,7 @@ func (c *identitiesController) listRow(loc i18n.Locale, red domain.RedactedIdent
 		}
 		c.commitDetailIfValid()
 		c.selectedID.Set(red.ID)
-	}).ContextMenu(func(m *ui.Menu) {
+	}).ContextMenu(theme.MotionMenu(func(m *ui.Menu) {
 		app := c.app
 		m.Item(app.TPeek("identities.parity.duplicate")).Icon(theme.MenuIcon(theme.IconCopyPlus)).OnClick(func() {
 			c.duplicateIdentity(red.ID)
@@ -1144,17 +1144,18 @@ func (c *identitiesController) listRow(loc i18n.Locale, red domain.RedactedIdent
 		m.Item(app.TPeek("identities.parity.delete_menu")).Icon(theme.MenuIcon(theme.IconTrash)).Danger().OnClick(func() {
 			c.askDeleteIdentity(red)
 		})
-	}).Children(func() {
+	})).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill), s.Height(s.Fill), s.Radius(7),
 			s.PaddingLeft(theme.S2), s.PaddingRight(theme.S2), s.Align(s.Center), s.Gap(theme.S2), s.Cursor(s.CursorPointer),
+			theme.SelectionMotion,
 			s.Background(func() s.Color {
 				if selectedMemo.Get() == red.ID {
 					return theme.CRowSelected
 				}
 				return s.Transparent
 			}),
-			s.Hover(s.Background(theme.CRowHover)),
+			s.When(func() bool { return selectedMemo.Get() != red.ID }, s.Hover(s.Background(theme.CRowHover))),
 		).Children(func() {
 			theme.SymbolTile(icon, 26, true)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
@@ -1342,10 +1343,7 @@ func (c *identitiesController) keygenDialog() {
 									theme.Tag(c.app.TLoc(loc, i18n.KeyIdentitiesPrivKeySealed), theme.IconLock, theme.TagSuccess)
 									ui.Row().Style(s.Align(s.Center), s.Gap(theme.S1)).Children(func() {
 										theme.ButtonWith(c.app.TLoc(loc, i18n.KeyIdentitiesRegenerate), theme.IconRefreshCW, theme.ButtonGhost, theme.ButtonSmall, c.runKeygen)
-										theme.ButtonWith(c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-											ui.Current().WriteClipboard(c.keygenPublicKey.Peek())
-											c.app.ShowToast(c.app.TPeek(i18n.KeyIdentitiesCopiedPubKey), theme.ToneOK)
-										})
+										theme.CopyAction(c.app.TLoc(loc, i18n.KeyServersCopyPublicKey), c.keygenPublicKey.Peek, c.reportPublicCopy)
 									})
 								})
 								ui.Text(c.keygenPublicKey).Style(theme.FCode)

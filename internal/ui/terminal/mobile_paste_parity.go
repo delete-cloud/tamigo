@@ -38,7 +38,7 @@ func mtermParityFormatPasteSummary(info mtermParityPasteInfo, tmpl string) strin
 func mtermParityRenderPasteDialog(pc *PasteController) {
 	ui.DialogFor(pc.Pending, func(text string, panel ui.Element) {
 		info := mtermParitySummarizePaste(text)
-		panel.Style(s.Width(s.Fill), s.MaxWidth(480), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
+		panel.Style(theme.DialogMotion(), s.Width(s.Fill), s.MaxWidth(480), s.Background(theme.CSurfaceSolid), s.Radius(theme.RadiusCard))
 		ui.Text(pc.tr(i18n.KeyTerminalPasteConfirmTitle)).Style(theme.FSheetTitle)
 		ui.Text(pc.tr(mtermParityKeyPasteBody)).Style(theme.FBody)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S1)).Children(func() {

@@ -521,6 +521,16 @@ func renderKnownHostRow(app *state.AppState, host domain.KnownHost, loc i18n.Loc
 }
 
 func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n.Locale) {
+	copyWithToast := func(label, text, okEN, okZH string) {
+		theme.CopyAction(label, func() string { return text }, func(err error) {
+			if err != nil {
+				app.ShowToast(trNow(app, "Copy failed: ", "复制失败：")+err.Error(), theme.ToneDanger)
+				return
+			}
+			app.ShowToast(trNow(app, okEN, okZH), theme.ToneOK)
+		})
+	}
+
 	// Group 1: Local MCP Server (tamigo-mcp)
 	ui.Column().Style(s.Width(s.Fill), s.Gap(theme.S2)).Children(func() {
 		theme.SectionTitle(tLoc(app, loc, i18n.KeyMCPTitle), func() {
@@ -596,17 +606,7 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 							trLoc(loc, "Local IPC Endpoint", "本地 IPC 端点"),
 							ep,
 							func() {
-								theme.ButtonWith(trLoc(loc, "Copy Client Config JSON", "复制客户端配置 JSON"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-									if uiCtx := ui.Current(); uiCtx != nil {
-										uiCtx.WriteClipboardThen(cfgJSON, func(err error) {
-											if err != nil {
-												app.ShowToast(trNow(app, "Copy failed: ", "复制失败：")+err.Error(), theme.ToneDanger)
-												return
-											}
-											app.ShowToast(trNow(app, "MCP config copied", "MCP 配置已复制"), theme.ToneOK)
-										})
-									}
-								})
+								copyWithToast(trLoc(loc, "Copy Client Config JSON", "复制客户端配置 JSON"), cfgJSON, "MCP config copied", "MCP 配置已复制")
 							},
 						)
 					},
@@ -614,17 +614,6 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 						mcpCmd := ResolveTamigoMCPCommand()
 						claudeCmd := MCPClaudeCodeCommand(mcpCmd, st.Endpoint, runtime.GOOS)
 						codexTOML := MCPCodexConfigTOML(mcpCmd, st.Endpoint, runtime.GOOS)
-						copyWithToast := func(text, okEN, okZH string) {
-							if uiCtx := ui.Current(); uiCtx != nil {
-								uiCtx.WriteClipboardThen(text, func(err error) {
-									if err != nil {
-										app.ShowToast(trNow(app, "Copy failed: ", "复制失败：")+err.Error(), theme.ToneDanger)
-										return
-									}
-									app.ShowToast(trNow(app, okEN, okZH), theme.ToneOK)
-								})
-							}
-						}
 						theme.FormRow(
 							trLoc(loc, "Quick Agent Setup", "快捷接入 AI 客户端"),
 							trLoc(loc, "Copy ready-to-paste client snippets or install the Tamigo agent skill to ~/.agents/skills/tamigo/SKILL.md.", "一键复制客户端配置或安装 Tamigo Skill 到 ~/.agents/skills/tamigo/SKILL.md。"),
@@ -636,12 +625,8 @@ func renderMCPSection(app *state.AppState, refreshTick *ui.Signal[int], loc i18n
 										claudeBtnLabelEN = "Copy Claude Code (PowerShell)"
 										claudeBtnLabelZH = "复制 Claude Code (PowerShell)"
 									}
-									theme.ButtonWith(trLoc(loc, claudeBtnLabelEN, claudeBtnLabelZH), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-										copyWithToast(claudeCmd, "Claude Code command copied", "Claude Code 命令已复制")
-									})
-									theme.ButtonWith(trLoc(loc, "Copy Codex TOML", "复制 Codex 配置"), theme.IconCopy, theme.ButtonSecondary, theme.ButtonSmall, func() {
-										copyWithToast(codexTOML, "Codex config copied", "Codex 配置已复制")
-									})
+									copyWithToast(trLoc(loc, claudeBtnLabelEN, claudeBtnLabelZH), claudeCmd, "Claude Code command copied", "Claude Code 命令已复制")
+									copyWithToast(trLoc(loc, "Copy Codex TOML", "复制 Codex 配置"), codexTOML, "Codex config copied", "Codex 配置已复制")
 									theme.ButtonWith(trLoc(loc, "Install Skill", "安装 Agent Skill"), theme.IconDownload, theme.ButtonPrimary, theme.ButtonSmall, func() {
 										homeDir, err := os.UserHomeDir()
 										if err != nil {

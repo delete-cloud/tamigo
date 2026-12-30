@@ -79,7 +79,7 @@ func tapArea(label string, onClick func(), children func()) {
 		s.Radius(theme.RadiusLG),
 		s.Background(s.Transparent),
 		s.BorderWidth(0),
-		s.Pressed(s.Background(theme.CFill7)),
+		theme.PressMotion, s.Pressed(s.Background(theme.CFill7)),
 	).OnClick(onClick).Children(children)
 }
 
@@ -144,13 +144,13 @@ func (c *snippetsController) snippetCard(item domain.Snippet) {
 			run := func() string { return c.app.T(i18n.KeySnippetsRunInTerm) }
 			// With several servers, ask which one: the command runs at once.
 			ui.Show(func() bool { return len(c.app.Machines.Get()) > 1 }, func() {
-				theme.ButtonWith(run, theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonRegular, nil).Label(run).Style(runStyle).Menu(func(m *ui.Menu) {
+				theme.ButtonWith(run, theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonRegular, nil).Label(run).Style(runStyle).Menu(theme.MotionMenu(func(m *ui.Menu) {
 					for _, mach := range c.app.Machines.Peek() {
 						m.Item(machineDisplayName(mach)).Icon(theme.MenuIcon(theme.IconServer)).OnClick(func() {
 							c.app.OpenTerminalWithSnippet(mach.ID, item.Code)
 						})
 					}
-				})
+				}))
 			}, func() {
 				theme.ButtonWith(run, theme.IconSquareTerminal, theme.ButtonSecondary, theme.ButtonRegular, func() { c.runInTerminal(item) }).Label(run).Style(runStyle)
 			})
@@ -161,7 +161,7 @@ func (c *snippetsController) snippetCard(item domain.Snippet) {
 				s.FontWeight(s.Medium), s.Pressed(s.Background(theme.CFill6)), narrow)
 		})
 	})
-	card.ContextMenu(func(m *ui.Menu) { mswipeParitySnippetContextMenu(c, m, item) })
+	card.ContextMenu(theme.MotionMenu(func(m *ui.Menu) { mswipeParitySnippetContextMenu(c, m, item) }))
 }
 
 func machineDisplayName(m domain.Machine) string {
@@ -364,7 +364,7 @@ func (c *forwardsController) compactCards(loc i18n.Locale, rules *ui.Memo[[]doma
 					})
 				})
 			})
-			card.ContextMenu(func(m *ui.Menu) { mswipeParityForwardContextMenu(c, m, rule) })
+			card.ContextMenu(theme.MotionMenu(func(m *ui.Menu) { mswipeParityForwardContextMenu(c, m, rule) }))
 		})
 	})
 }
@@ -501,7 +501,7 @@ func (c *identitiesController) compactList(loc i18n.Locale, identities *ui.Memo[
 							user = ""
 						}
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.PaddingLeft(theme.S3), s.PaddingY(theme.S1)).
-							ContextMenu(func(m *ui.Menu) { mswipeParityIdentityContextMenu(c, m, red) }).Children(func() {
+							ContextMenu(theme.MotionMenu(func(m *ui.Menu) { mswipeParityIdentityContextMenu(c, m, red) })).Children(func() {
 							tapArea(title, func() { c.openEdit(red) }, func() {
 								theme.SymbolTile(identityIcon(red), 36, red.AuthKind == domain.IdentityAuthKey)
 								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Align(s.Start)).Children(func() {

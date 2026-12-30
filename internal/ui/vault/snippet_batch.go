@@ -270,6 +270,7 @@ func (c *snippetsController) batchRunningView(run *snippetBatch) {
 								s.Width(s.Fill), s.Height(theme.TableRowHeight), s.Shrink(0),
 								s.PaddingLeft(8), s.PaddingRight(8), s.Radius(theme.RadiusMD),
 								s.Align(s.Center), s.Gap(6), s.Cursor(s.CursorPointer),
+								theme.SelectionMotion,
 								s.Background(func() s.Color {
 									if run.selected.Get() == idx {
 										return theme.CRowSelected

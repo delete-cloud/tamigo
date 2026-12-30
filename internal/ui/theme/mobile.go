@@ -212,6 +212,7 @@ func mobileBodyPadding() float32 {
 // CompactBar customises a ToolbarSpec's phone header. Zero fields fall back
 // to the desktop slots.
 type CompactBar struct {
+	Scroll       *ui.ScrollState
 	Title        func() string
 	Subtitle     func() string
 	SubtitleMono bool             // 15pt title over 11pt mono subtitle, centered without chevron
@@ -253,7 +254,7 @@ var (
 		s.Background(s.Transparent),
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
-		s.Pressed(s.Background(CFill7)),
+		PressMotion, s.Pressed(s.Background(CFill7)),
 	)
 	mobileRowStyle = s.Of(
 		s.Width(s.Fill),
@@ -266,7 +267,7 @@ var (
 		s.Background(s.Transparent),
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
-		s.Pressed(s.Background(CFill7)),
+		PressMotion, s.Pressed(s.Background(CFill7)),
 	)
 )
 
@@ -293,8 +294,9 @@ func mobileHeader(spec ToolbarSpec) {
 	// The parent's name shows next to the chevron only where no action
 	// competes with the title for the width of a small phone.
 	namedBack := trailing == nil && spec.Primary == nil
+	collapsed := func() bool { return bar.Scroll != nil && bar.Scroll.Y() > 12 }
 
-	ui.Column().Style(s.Width(s.Fill), s.Shrink(0)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Shrink(0), SurfaceMotion, s.When(collapsed, s.Background(CSurfaceSolid))).Children(func() {
 		ui.Show(func() bool { return bar.Back != nil }, func() {
 			ui.Box().Style(s.Width(0), s.Height(0)).Children(func() {
 				mnavParityPublishInnerBack(bar.Back)
@@ -385,7 +387,7 @@ func mobileBackButton(nav BackNav, named bool) {
 		s.BorderWidth(0),
 		s.TextColor(CAccent),
 		s.Cursor(s.CursorPointer),
-		s.Pressed(s.Background(CFill7)),
+		PressMotion, s.Pressed(s.Background(CFill7)),
 	).Children(func() {
 		ui.DynamicOn(plain, func(isPlain bool) {
 			if isPlain {
@@ -420,7 +422,7 @@ func mnavParityPlainPrimary(act *ToolbarAction) {
 		s.BorderWidth(0),
 		s.TextColor(CAccent),
 		s.Cursor(s.CursorPointer),
-		s.Pressed(s.Opacity(0.6)),
+		PressMotion, s.Pressed(s.Opacity(0.6)),
 	).Children(func() {
 		Icon(act.Icon, 22, CAccent)
 	})
@@ -458,8 +460,12 @@ func mobileTitle(spec ToolbarSpec, bar CompactBar, pushed func() bool) {
 		}
 		ui.Column().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Start)).Children(func() {
 			ui.Text(bar.Title).Style(
-				s.FontSize(17),
-				s.FontWeight(s.Semibold),
+				s.FontSize(func() float32 {
+					if bar.Scroll == nil || ShortWindow() || bar.Subtitle != nil || pushed() {
+						return 17
+					}
+					return 17 + 4*max(0, 1-bar.Scroll.Y()/44)
+				}), s.FontWeight(s.Semibold),
 				s.TextColor(s.Palette.Text),
 				s.SingleLine(true),
 				s.MaxWidth(s.Fill),
@@ -476,12 +482,12 @@ func mobileTitle(spec ToolbarSpec, bar CompactBar, pushed func() bool) {
 		return
 	}
 	if bar.SubtitleMono {
-		ui.ButtonBase().Label(bar.Title).Style(mobileTitleBtnStyle, s.Justify(s.Center)).Menu(bar.TitleMenu).Children(func() {
+		ui.ButtonBase().Label(bar.Title).Style(mobileTitleBtnStyle, s.Justify(s.Center)).Menu(MotionMenu(bar.TitleMenu)).Children(func() {
 			text()
 		})
 		return
 	}
-	ui.ButtonBase().Label(bar.Title).Style(mobileTitleBtnStyle).Menu(bar.TitleMenu).Children(func() {
+	ui.ButtonBase().Label(bar.Title).Style(mobileTitleBtnStyle).Menu(MotionMenu(bar.TitleMenu)).Children(func() {
 		text()
 		Icon(IconChevronDown, 16, s.Palette.TextMuted)
 	})
@@ -506,7 +512,7 @@ func mobilePrimary(act *ToolbarAction) {
 		s.Background(CAccentSolid),
 		s.TextColor(COnAccent),
 		s.Cursor(s.CursorPointer),
-		s.Pressed(s.Opacity(0.85)),
+		PressMotion, s.Pressed(s.Opacity(0.85)),
 	).MaterialFunc(func() ui.Material {
 		if MobileGlass() {
 			return glass.Glass{Tint: CAccentSolid, Interactive: true}
@@ -533,7 +539,7 @@ func MoreButton[V ui.StringValue](label V, build func(m *ui.Menu)) ui.Element {
 		s.Padding(0),
 		s.Shrink(0),
 		touchIcon,
-	).Menu(build).Children(func() {
+	).Menu(MotionMenu(build)).Children(func() {
 		Icon(IconEllipsis, 14, s.Color{}).Style(touchGlyph)
 	})
 }
@@ -565,6 +571,7 @@ func Chip[V ui.StringValue](label V, icon IconName, selected func() bool, onClic
 		s.Gap(6),
 		s.BorderWidth(0),
 		s.Cursor(s.CursorPointer),
+		SelectionMotion, s.Pressed(s.Opacity(0.80)),
 		s.Background(func() s.Color {
 			if selected() {
 				return CAccentSolid
@@ -615,6 +622,7 @@ func ToolSwitch[T comparable](sel *ui.Signal[T], opts []Option[T]) ui.Element {
 					s.Radius(RadiusLG),
 					s.Align(s.Center),
 					s.Justify(s.Center),
+					SelectionMotion,
 					s.Background(func() s.Color {
 						if isSel() {
 							return CAccentFill

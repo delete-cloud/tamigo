@@ -164,6 +164,7 @@ func renderSnippetEditorDialog(app *state.AppState, ctrl *Controller) {
 
 func renderSnippetEditorPanel(app *state.AppState, ctrl *Controller, d *SnippetEditorDraft, panel ui.Element) {
 	panel.Style(
+		theme.DialogMotion(),
 		s.Width(560),
 		s.MaxWidth(560),
 		s.Height(560),
@@ -349,6 +350,7 @@ func renderBatchRunDialog(app *state.AppState, ctrl *Controller) {
 
 func renderBatchRunPanel(app *state.AppState, ctrl *Controller, d *BatchRunDraft, panel ui.Element) {
 	panel.Style(
+		theme.DialogMotion(),
 		s.Width(640),
 		s.MaxWidth(640),
 		s.Height(620),

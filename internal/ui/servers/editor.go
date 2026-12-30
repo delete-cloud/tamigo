@@ -580,6 +580,7 @@ func EditorHost(app *state.AppState) ui.Element {
 		ui.DialogBase(openSig, func(backdrop, panel ui.Element) {
 			backdrop.Style(theme.SheetBackdrop(isCompact.Get, theme.S6))
 			panel.Style(
+				theme.DialogMotion(),
 				s.Width(theme.SheetSize(isCompact.Get, s.Px(theme.EditorWidth))),
 				s.Height(theme.SheetSize(isCompact.Get, s.Auto)),
 				s.MaxHeight(theme.SheetSize(isCompact.Get, s.Px(740))),
@@ -723,12 +724,13 @@ func (e *editorController) dialogBody() {
 									s.Shrink(0),
 									s.Cursor(s.CursorPointer),
 									s.Hover(s.Background(theme.CFill11)),
-								).Tooltip("Choose an existing group").Label("Existing Groups").Menu(func(m *ui.Menu) {
+									theme.PressMotion, s.Pressed(s.Background(theme.CFill16)),
+								).Tooltip("Choose an existing group").Label("Existing Groups").Menu(theme.MotionMenu(func(m *ui.Menu) {
 									for _, g := range existingGroups.Peek() {
 										grp := g
 										m.Item(grp).OnClick(func() { e.group.Set(grp) })
 									}
-								}).Children(func() {
+								})).Children(func() {
 									theme.Icon(theme.IconChevronDown, 13, s.Palette.TextMuted)
 								})
 							})
