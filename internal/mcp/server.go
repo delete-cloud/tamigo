@@ -45,7 +45,7 @@ func NewServer(backend Backend) (*Server, error) {
 	}
 	version := strings.TrimSpace(backend.ServerVersion)
 	if version == "" {
-		version = "0.1.20"
+		version = "0.1.21"
 	}
 	deviceName := strings.TrimSpace(backend.DeviceName)
 	if deviceName == "" {
