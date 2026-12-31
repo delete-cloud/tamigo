@@ -58,26 +58,10 @@ jobs:
           go vet ./...
           go tool mygo vet
 
-  build-desktop:
-    name: Desktop Build (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x86_64
-            os: ubuntu-latest
-            artifact_name: tamigo-linux-amd64
-            mygo_platform: linux/amd64
-            out_dir: build/linux-amd64
-            rust_targets: x86_64-unknown-linux-gnu
-          - name: Windows x86_64
-            os: windows-latest
-            artifact_name: tamigo-windows-amd64
-            mygo_platform: windows/amd64
-            out_dir: build/windows-amd64
-            rust_targets: x86_64-pc-windows-msvc
+  build-windows:
+    name: Desktop Build (Windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -86,77 +70,42 @@ jobs:
           cache: ${{ runner.environment != 'self-hosted' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_targets }}
-      - uses: mlugg/setup-zig@v2
-        if: runner.os == 'Linux'
-        with:
-          version: 0.14.1
-      - uses: taiki-e/install-action@v2
-        if: runner.os == 'Linux'
-        with:
-          tool: cargo-zigbuild
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         if: runner.environment != 'self-hosted'
         with:
           workspaces: internal/opendalnative/desktopffi/rust
-          key: desktop-${{ matrix.artifact_name }}
-
-      - name: Build MyGo desktop app (Linux)
-        if: runner.os != 'Windows'
-        run: go tool mygo build -platform ${{ matrix.mygo_platform }}
+          key: desktop-tamigo-windows-amd64
 
       - name: Build MyGo desktop app (Windows)
-        if: runner.os == 'Windows'
         shell: bash
-        run: go tool mygo build -platform ${{ matrix.mygo_platform }} -skip-installer
-
-      - name: Verify Linux glibc <= 2.28 and no WebKitGTK dependency
-        if: runner.os == 'Linux'
-        run: |
-          SO_PATH="${{ matrix.out_dir }}/libtamio_opendal.so"
-          test -f "$SO_PATH"
-          MAX_GLIBC="$(readelf --version-info -W "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)"
-          echo "Max GLIBC version required by $SO_PATH: ${MAX_GLIBC:-none}"
-          if [ -n "$MAX_GLIBC" ]; then
-            HIGHER="$(printf '%s\nGLIBC_2.28\n' "$MAX_GLIBC" | sort -V | tail -n1)"
-            if [ "$HIGHER" != "GLIBC_2.28" ]; then
-              echo "ERROR: $SO_PATH requires $MAX_GLIBC (> GLIBC_2.28)" >&2
-              exit 1
-            fi
-          fi
-          DEB_FILE="$(ls "${{ matrix.out_dir }}"/*.deb | head -n1)"
-          DEPS="$(dpkg-deb -f "$DEB_FILE" Depends)"
-          echo "Debian Depends: $DEPS"
-          if grep -qi "webkitgtk" <<< "$DEPS"; then
-            echo "ERROR: Linux .deb unexpectedly depends on WebKitGTK: $DEPS" >&2
-            exit 1
-          fi
+        run: go tool mygo build -platform windows/amd64 -skip-installer
 
       - name: Verify Windows DLL has no non-OS CRT or MinGW dependencies
-        if: runner.os == 'Windows'
         shell: bash
-        run: go run ./scripts/check-pe-imports.go "${{ matrix.out_dir }}/tamio_opendal.dll"
-
-      - name: Build tamigo-mcp stdio relay (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp" ./cmd/tamio-mcp
+        run: go run ./scripts/check-pe-imports.go "build/windows-amd64/tamio_opendal.dll"
 
       - name: Build tamigo-mcp stdio relay (Windows)
-        if: runner.os == 'Windows'
         shell: bash
         run: |
-          mkdir -p "${{ matrix.out_dir }}"
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${{ matrix.out_dir }}/tamigo-mcp.exe" ./cmd/tamio-mcp
+          mkdir -p "build/windows-amd64"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "build/windows-amd64/tamigo-mcp.exe" ./cmd/tamio-mcp
 
-      - name: Upload desktop build artifacts (Linux & Windows)
+      - name: Upload desktop build artifacts (Windows)
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.out_dir }}
+          name: tamigo-windows-amd64
+          path: build/windows-amd64
           compression-level: 0
           if-no-files-found: error
+
+  build-linux:
+    name: Linux x86_64 Build
+    uses: ./.github/workflows/linux.yml
+    with:
+      sha: ${{ github.sha }}
+    secrets:
+      GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
 
   build-macos:
     name: macOS Build

@@ -92,27 +92,11 @@ jobs:
           go vet ./...
           go tool mygo vet
 
-  build-desktop:
-    name: Release Desktop (${{ matrix.name }})
+  build-windows:
+    name: Release Desktop (Windows x86_64)
     needs: [prepare, verify]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x86_64
-            os: ubuntu-latest
-            id: linux-amd64
-            mygo_platform: linux/amd64
-            out_dir: build/linux-amd64
-            rust_targets: x86_64-unknown-linux-gnu
-          - name: Windows x86_64
-            os: windows-latest
-            id: windows-amd64
-            mygo_platform: windows/amd64
-            out_dir: build/windows-amd64
-            rust_targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
         with:
@@ -123,72 +107,28 @@ jobs:
           cache: ${{ runner.environment != 'self-hosted' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_targets }}
-      - uses: mlugg/setup-zig@v2
-        if: runner.os == 'Linux'
-        with:
-          version: 0.14.1
-      - uses: taiki-e/install-action@v2
-        if: runner.os == 'Linux'
-        with:
-          tool: cargo-zigbuild
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         if: runner.environment != 'self-hosted'
         with:
           workspaces: internal/opendalnative/desktopffi/rust
-          key: release-${{ matrix.id }}
+          key: release-windows-amd64
 
       - name: Build desktop application
         shell: bash
         run: |
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ needs.prepare.outputs.version }}" -skip-installer
-          else
-            go tool mygo build -platform "${{ matrix.mygo_platform }}" -version "${{ needs.prepare.outputs.version }}"
-          fi
-
-      - name: Verify & package desktop & tamigo-mcp release assets (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          SO_PATH="${{ matrix.out_dir }}/libtamio_opendal.so"
-          test -f "$SO_PATH"
-          MAX_GLIBC="$(readelf --version-info -W "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)"
-          echo "Max GLIBC version required by $SO_PATH: ${MAX_GLIBC:-none}"
-          if [ -n "$MAX_GLIBC" ]; then
-            HIGHER="$(printf '%s\nGLIBC_2.28\n' "$MAX_GLIBC" | sort -V | tail -n1)"
-            if [ "$HIGHER" != "GLIBC_2.28" ]; then
-              echo "ERROR: $SO_PATH requires $MAX_GLIBC (> GLIBC_2.28)" >&2
-              exit 1
-            fi
-          fi
-          DEB_FILE="$(ls "${{ matrix.out_dir }}"/*.deb | head -n1)"
-          DEPS="$(dpkg-deb -f "$DEB_FILE" Depends)"
-          echo "Debian Depends: $DEPS"
-          if grep -qi "webkitgtk" <<< "$DEPS"; then
-            echo "ERROR: Linux .deb unexpectedly depends on WebKitGTK: $DEPS" >&2
-            exit 1
-          fi
-          mkdir -p release-stage
-          for ext in tar.gz deb rpm; do
-            for f in "${{ matrix.out_dir }}"/*."$ext"; do
-              [ -f "$f" ] && cp "$f" release-stage/
-            done
-          done
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tamigo-mcp" ./cmd/tamio-mcp
-          tar -C "$RUNNER_TEMP" -czf "release-stage/tamigo-mcp-${{ needs.prepare.outputs.version }}-linux-amd64.tar.gz" tamigo-mcp
+          go tool mygo build -platform windows/amd64 -version "${{ needs.prepare.outputs.version }}" -skip-installer
 
       - name: Verify Windows DLL imports (no VC++/MinGW runtime DLLs)
-        if: runner.os == 'Windows'
         shell: bash
-        run: go run ./scripts/check-pe-imports.go "${{ matrix.out_dir }}/tamio_opendal.dll"
+        run: go run ./scripts/check-pe-imports.go "build/windows-amd64/tamio_opendal.dll"
 
       - name: Package desktop & tamigo-mcp release assets (Windows)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-stage | Out-Null
           $ver = "${{ needs.prepare.outputs.version }}"
-          Compress-Archive -Path "${{ matrix.out_dir }}\*" -DestinationPath "release-stage\tamigo-$ver-windows-amd64.zip" -Force
+          Compress-Archive -Path "build/windows-amd64\*" -DestinationPath "release-stage\tamigo-$ver-windows-amd64.zip" -Force
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
@@ -198,10 +138,20 @@ jobs:
       - name: Upload staged desktop assets
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.id }}
+          name: release-windows-amd64
           path: release-stage/*
           compression-level: 0
           if-no-files-found: error
+
+  build-linux:
+    name: Release Linux x86_64
+    needs: [prepare, verify]
+    uses: ./.github/workflows/linux.yml
+    with:
+      sha: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+    secrets:
+      GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
 
   build-macos:
     name: Release macOS
@@ -422,7 +372,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, verify, build-desktop, build-macos, build-ios, build-android]
+    needs: [prepare, verify, build-windows, build-linux, build-macos, build-ios, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

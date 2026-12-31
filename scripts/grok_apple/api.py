@@ -75,6 +75,7 @@ def get_file(agent, item, dest):
         u.scheme == "https"
         and u.netloc
         in {
+            "agent-stores.s3.us-east-1.amazonaws.com",
             "cloud-agent-artifacts.s3.us-east-1.amazonaws.com",
             "cloud-agent-artifacts.s3.amazonaws.com",
         },

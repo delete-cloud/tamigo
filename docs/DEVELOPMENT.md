@@ -116,15 +116,23 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 
 1. `rust-opendal-test` — `cargo test --locked --all-targets` for the OpenDAL FFI crate.
 2. `go-test` — builds `libtamio_opendal.so` and runs `go test -race -count=1 ./...` (including the PE32/PE32+ import directory parser tests in [`scripts/check_pe_imports_test.go`](../scripts/check_pe_imports_test.go)), `go vet ./...`, and `go tool mygo vet`.
-3. `build-macos` and `build-desktop` — package macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64 (verifying `tamio_opendal.dll` imports via [`scripts/check-pe-imports.go`](../scripts/check-pe-imports.go)), and platform-matched `tamigo-mcp` binaries.
+3. `build-macos`, `build-linux` and `build-windows` — package macOS Apple Silicon (`arm64`), macOS Intel (`x64`), Linux x86_64, Windows x86_64 (verifying `tamio_opendal.dll` imports via [`scripts/check-pe-imports.go`](../scripts/check-pe-imports.go)), and platform-matched `tamigo-mcp` binaries.
 4. `build-ios` — builds `TamioOpenDAL.xcframework`, unsigned `.ipa`, and iOS Simulator `.app`.
 5. `build-android` — builds 16 KB ELF-aligned `libtamio_opendal.so` (`arm64-v8a`) and Android `.apk` + `.aab`.
 
-### Apple build runners
+### Cloud build runners
 
-[macOS](../.github/workflows/macos.yml) and [iOS](../.github/workflows/ios.yml) default to Grok Build for
+[macOS](../.github/workflows/macos.yml), [Linux x86_64](../.github/workflows/linux.yml)
+and [iOS](../.github/workflows/ios.yml) default to Grok Build in CI and Release for
 `delete-cloud/tamigo` on trusted pushes and manual runs from `main` or `v*` tags.
-Pull requests and forks use GitHub-hosted macOS and never run the Grok step.
+GitHub Actions still runs tests, orchestrates and verifies builds, and publishes releases.
+
+[Desktop routing](../.github/workflows/desktop-route.yml) also uses Grok for same-repository
+PRs to main from owners, members and collaborators when the base branch has the driver.
+The controller runs that base revision's scripts and builds the PR merge SHA in the VM.
+Forks, bot-triggered PRs, other PRs and all iOS PRs use GitHub-hosted builders.
+No PR runs on the M1. Set `LINUX_RUNNER=github` or `MACOS_RUNNER=github` in Actions
+repository variables to switch that desktop build to GitHub.
 
 Configure the Actions secret `GROK_BUILD_API_KEY` for an account with a macOS
 cloud environment for this repository. A Linux runner submits the pinned source
@@ -140,7 +148,14 @@ CI keeps `tamigo-macos-arm64` and `tamigo-macos-x64` with a DMG and matching
 and `release-macos-x64`, with the universal MCP archive in the arm64 artifact.
 Release builds the resolved tag SHA even when dispatched from main.
 
-The driver waits up to 45 minutes for both macOS targets and 25 minutes for iOS.
+Linux requests a separate VM without attaching the repository, leaving the Apple
+environment unchanged. It requires Linux x86_64 and downloads the same pinned public
+archive. The controller checks the Linux bundle, ELF architecture, OpenDAL glibc
+requirement (at most 2.28) and Debian metadata, including the WebKitGTK exclusion. CI keeps
+`tamigo-linux-amd64`. Release stages the app tarball, DEB, RPM and MCP tarball
+in `release-linux-amd64`. The GitHub fallback uses the same package checks.
+
+The driver waits up to 45 minutes for both macOS targets and 25 minutes each for Linux and iOS.
 A timeout can leave a cloud task running. Check the logged agent ID before
 retrying because each submission creates a new task.
 
