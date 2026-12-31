@@ -48,7 +48,14 @@ jobs:
           USE_M1: ${{ inputs.use_m1 }}
         run: |
           target=github
-          if [[ "$TRUSTED_REF" == true || ( "$INTERNAL_PR" == true && -f "scripts/grok_apple/cloud-$PLATFORM.sh" ) ]]; then
+          # Older macOS drivers try to clone the synthetic PR merge SHA.
+          pr_driver=false
+          if [[ "$INTERNAL_PR" == true && -f "scripts/grok_apple/cloud-$PLATFORM.sh" ]]; then
+            if [[ "$PLATFORM" == linux ]] || grep -q 'GROK_CHECKOUT_SHA' scripts/grok_apple/run.py; then
+              pr_driver=true
+            fi
+          fi
+          if [[ "$TRUSTED_REF" == true || "$pr_driver" == true ]]; then
             if [[ "$PLATFORM" == linux && "$LINUX_RUNNER" != github ]]; then
               target=grok
             elif [[ "$PLATFORM" == macos ]]; then
