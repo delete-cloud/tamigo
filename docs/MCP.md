@@ -34,6 +34,14 @@ The `tamigo-mcp` binary (`./cmd/tamio-mcp`) bridges JSON-RPC over stdin/stdout t
 
 On macOS, when connecting to the default socket and Tamigo is not yet running, `tamigo-mcp` automatically launches `Tamigo.app` in the background (`open -g`) and waits up to 15 seconds for its MCP server to become ready.
 
+### Reconnecting after an update
+
+Once initialized, the relay keeps the client's stdio connection open while Tamigo restarts. It retries the local transport with increasing delays (up to five seconds) for ten minutes, then reconnects on the next request. These retries do not launch Tamigo. The relay repeats only the MCP handshake. Connection-scoped approvals expire with the old session.
+
+A request received while Tamigo is unavailable returns an error. If a request was already sent when the connection dropped, its outcome may be unknown. Check the result before trying it again. The relay never repeats a tool call.
+
+An already running copy of the old relay cannot pick up this change. After installing the updated relay, reconnect once if needed. In Lody's Codex sessions, use `/mcp reconnect`. Reload the client if an update changes the tool list.
+
 ### Agent Skill
 
 An agent skill describing all 23 Tamigo MCP tools and workflow rules is included at [`skills/tamigo/SKILL.md`](../skills/tamigo/SKILL.md).
