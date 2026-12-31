@@ -1,0 +1,62 @@
+name: Desktop runner selection
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      use_m1:
+        type: boolean
+        default: false
+    outputs:
+      target:
+        value: ${{ jobs.route.outputs.target }}
+
+permissions:
+  contents: read
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.select.outputs.target }}
+    env:
+      TRUSTED_REF: >-
+        ${{ github.repository == 'delete-cloud/tamigo' &&
+            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+            (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      INTERNAL_PR: >-
+        ${{ github.event_name == 'pull_request' && github.repository == 'delete-cloud/tamigo' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.base_ref == 'main' && !endsWith(github.actor, '[bot]') &&
+            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) }}
+    steps:
+      # A PR introducing the driver must still build before it lands on main.
+      - uses: actions/checkout@v4
+        if: env.INTERNAL_PR == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/grok_apple
+      - id: select
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          LINUX_RUNNER: ${{ vars.LINUX_RUNNER }}
+          USE_M1: ${{ inputs.use_m1 }}
+        run: |
+          target=github
+          if [[ "$TRUSTED_REF" == true || ( "$INTERNAL_PR" == true && -f "scripts/grok_apple/cloud-$PLATFORM.sh" ) ]]; then
+            if [[ "$PLATFORM" == linux && "$LINUX_RUNNER" != github ]]; then
+              target=grok
+            elif [[ "$PLATFORM" == macos ]]; then
+              if [[ "$TRUSTED_REF" == true && ( "$USE_M1" == true || "$MACOS_RUNNER" == m1 ) ]]; then
+                target=m1
+              elif [[ "$MACOS_RUNNER" != github ]]; then
+                target=grok
+              fi
+            fi
+          fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"

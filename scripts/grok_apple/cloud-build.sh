@@ -1,8 +1,13 @@
 #!/bin/bash
 set -euo pipefail
-test "$(uname -sm)" = "Darwin arm64"
-sw_vers
-xcodebuild -version
+if [ "$PLATFORM" = linux ]; then
+    test "$(uname -sm)" = "Linux x86_64"
+    cat /etc/os-release
+else
+    test "$(uname -sm)" = "Darwin arm64"
+    sw_vers
+    xcodebuild -version
+fi
 stage=$(mktemp -d)
 cd "$stage"
 curl -fsSL --retry 2 "https://codeload.github.com/delete-cloud/tamigo/legacy.tar.gz/$COMMIT" -o source.tar.gz
@@ -19,7 +24,7 @@ cd "$artifacts"
 {
     echo "$COMMIT $SOURCE_SHA"
     uname -sm
-    xcodebuild -version
+    if [ "$PLATFORM" != linux ]; then xcodebuild -version; fi
     go version
     rustc +stable --version
     shasum -a 256 "${files[@]}"

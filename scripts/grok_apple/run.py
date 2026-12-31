@@ -1,4 +1,4 @@
-"""Build a pinned Tamigo revision on a Grok Build macOS VM."""
+"""Build a pinned Tamigo revision on a Grok Build cloud VM."""
 
 import argparse
 import hashlib
@@ -15,6 +15,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+import linux
 import macos
 from api import api, fetch, request
 from verify import check, sha256, verify
@@ -50,13 +51,14 @@ def build_prompt(commit, version, digest, release, platform="ios"):
     script = (
         (root / "cloud-build.sh").read_text().replace("# INSERT_PLATFORM_BUILD", body)
     )
-    return f"""Build Tamigo on the hosted Mac only. Do not modify the checkout, commit,
+    host = "Linux x86_64" if platform == "linux" else "Mac"
+    return f"""Build Tamigo on the hosted {host} only. Do not modify the checkout, commit,
 push, create PRs, sign with credentials, use secrets or upload elsewhere.
 Run this exact script with /bin/bash, wait for completion, attach the native
 artifacts in the response. If it fails report the failure and stop. On success
 end with the actual shasum output for build.txt on its own line.
 ```bash
-export COMMIT={commit} VERSION={version} SOURCE_SHA={digest} RELEASE={int(bool(release))}
+export PLATFORM={platform} COMMIT={commit} VERSION={version} SOURCE_SHA={digest} RELEASE={int(bool(release))}
 {script}
 ```"""
 
@@ -65,6 +67,15 @@ def create(commit, version, digest, release, platform):
     prompt = build_prompt(commit, version, digest, release, platform)
     agent = "bc-" + str(uuid.uuid4())
     print("Submitting", agent, commit, flush=True)
+    # An empty repository list selects a disposable Linux VM. Attaching
+    # Tamigo would select its configured macOS environment instead.
+    repos = []
+    if platform != "linux":
+        checkout = commit
+        if platform == "macos":
+            checkout = os.environ.get("GROK_CHECKOUT_SHA") or commit
+            check(re.fullmatch("[0-9a-f]{40}", checkout), "invalid checkout SHA")
+        repos = [{"url": "https://github.com/" + REPO, "startingRef": checkout}]
     result = api(
         "",
         {
@@ -72,7 +83,7 @@ def create(commit, version, digest, release, platform):
             "model": {"id": "grok-4.7"},
             "prompt": {"text": prompt},
             "autoCreatePR": False,
-            "repos": [{"url": "https://github.com/" + REPO, "startingRef": commit}],
+            "repos": repos,
         },
     )
     check(
@@ -144,18 +155,21 @@ def wait(agent, run, minutes=25):
 def collect(folder, agent, version, commit, digest, reply, release, platform="ios"):
     ipa = f"tamigo-{version}.ipa"
     sim = "Tamigo-simulator.zip"
-    packages = (
-        list(macos.packages(version, release))
-        if platform == "macos"
-        else ([ipa] if release else [ipa, sim])
-    )
+    host = "Darwin arm64"
+    if platform == "macos":
+        packages = list(macos.packages(version, release))
+    elif platform == "linux":
+        host = "Linux x86_64"
+        packages = [linux.BUNDLE]
+    else:
+        packages = [ipa] if release else [ipa, sim]
     fetch(agent, [*packages, "build.txt"], folder)
     manifest = folder / "build.txt"
     check(
         re.search(sha256(manifest) + r"\s+build\.txt\b", reply), "unconfirmed build log"
     )
     lines = manifest.read_text().splitlines()
-    check(lines[:2] == [commit + " " + digest, "Darwin arm64"], "source or OS mismatch")
+    check(lines[:2] == [commit + " " + digest, host], "source or OS mismatch")
     for name in packages:
         check(sha256(folder / name) + "  " + name in lines, "checksum mismatch")
         if platform == "ios":
@@ -188,7 +202,7 @@ def stage(folder, out, version, release):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--platform", choices=("ios", "macos"), default="ios")
+    parser.add_argument("--platform", choices=("ios", "macos", "linux"), default="ios")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--release-version", default="")
     parser.add_argument("--out", type=Path, required=True)
@@ -204,6 +218,8 @@ def main():
         collect(folder, agent, version, args.sha, digest, reply, release, args.platform)
         if args.platform == "macos":
             macos.stage(folder, args.out, version, release)
+        elif args.platform == "linux":
+            linux.stage(folder, args.out, version, release)
         else:
             stage(folder, args.out, version, release)
 
