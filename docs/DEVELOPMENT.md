@@ -127,12 +127,12 @@ and [iOS](../.github/workflows/ios.yml) default to Grok Build in CI and Release 
 `delete-cloud/tamigo` on trusted pushes and manual runs from `main` or `v*` tags.
 GitHub Actions still runs tests, orchestrates and verifies builds, and publishes releases.
 
-[Desktop routing](../.github/workflows/desktop-route.yml) also uses Grok for same-repository
+[Build routing](../.github/workflows/desktop-route.yml) also uses Grok for same-repository
 PRs to main from owners, members and collaborators when the base branch has the driver.
 The controller runs that base revision's scripts and builds the PR merge SHA in the VM.
-Forks, bot-triggered PRs, other PRs and all iOS PRs use GitHub-hosted builders.
-No PR runs on the M1. Set `LINUX_RUNNER=github` or `MACOS_RUNNER=github` in Actions
-repository variables to switch that desktop build to GitHub.
+Forks, bot-triggered PRs, and other PRs use GitHub-hosted builders.
+No PR runs on the M1. Set `LINUX_RUNNER=github`, `IOS_RUNNER=github` or `MACOS_RUNNER=github` in Actions
+repository variables to switch that platform to GitHub.
 
 Configure the Actions secret `GROK_BUILD_API_KEY` for an account with a macOS
 cloud environment for this repository. A Linux runner submits the pinned source

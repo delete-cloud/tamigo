@@ -71,10 +71,8 @@ def create(commit, version, digest, release, platform):
     # Tamigo would select its configured macOS environment instead.
     repos = []
     if platform != "linux":
-        checkout = commit
-        if platform == "macos":
-            checkout = os.environ.get("GROK_CHECKOUT_SHA") or commit
-            check(re.fullmatch("[0-9a-f]{40}", checkout), "invalid checkout SHA")
+        checkout = os.environ.get("GROK_CHECKOUT_SHA") or commit
+        check(re.fullmatch("[0-9a-f]{40}", checkout), "invalid checkout SHA")
         repos = [{"url": "https://github.com/" + REPO, "startingRef": checkout}]
     result = api(
         "",

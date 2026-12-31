@@ -24,14 +24,18 @@ permissions:
   contents: read
 
 jobs:
+  route:
+    uses: ./.github/workflows/desktop-route.yml
+    with:
+      platform: ios
+      use_m1: ${{ inputs.use_m1 || false }}
+
   ios:
-    # Only trusted upstream refs may use the API key or persistent Mac.
+    needs: route
     runs-on: >-
-      ${{ github.repository == 'delete-cloud/tamigo' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
-          ((inputs.use_m1 || vars.IOS_RUNNER == 'm1') && fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') || 'ubuntu-latest')
-          || 'macos-latest' }}
+      ${{ needs.route.outputs.target == 'grok' && 'ubuntu-latest' ||
+          needs.route.outputs.target == 'm1' && fromJSON('["self-hosted","macOS","ARM64","kinadeAir","tamio-ios"]') ||
+          'macos-latest' }}
     timeout-minutes: 45
     env:
       RUST_TOOLCHAIN: stable
@@ -40,7 +44,7 @@ jobs:
       # For manual releases of older tags, use the caller's driver to build the resolved SHA.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ runner.os == 'Linux' && github.sha || inputs.sha || github.sha }}
+          ref: ${{ runner.os == 'Linux' && (github.event.pull_request.base.sha || github.sha) || inputs.sha || github.sha }}
           persist-credentials: false
       - name: Test Grok Build driver
         if: runner.os == 'Linux'
@@ -48,10 +52,22 @@ jobs:
       - name: Build and verify iOS on Grok Build
         if: runner.os == 'Linux'
         env:
+          GROK_CHECKOUT_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           GH_REF_TOKEN: ${{ github.token }}
           GROK_BUILD_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
           SOURCE_SHA: ${{ inputs.sha || github.sha }}
         run: |
+          # First rollout only: the old trusted driver uses the source SHA
+          # for cloning. Use a cloneable head only with an identical tree.
+          if [[ -n "$PR_HEAD" ]] && grep -q 'if platform == "macos":$' <(sed -n '/^def create(/,/^def check_remote(/p' scripts/grok_apple/run.py); then
+            export GH_TOKEN="$GH_REF_TOKEN"
+            tree() { gh api "repos/$GITHUB_REPOSITORY/commits/$1" --jq .commit.tree.sha; }
+            merged=$(tree "$SOURCE_SHA")
+            head=$(tree "$PR_HEAD")
+            [[ -n "$merged" && "$merged" == "$head" ]]
+            SOURCE_SHA=$PR_HEAD
+          fi
           python3 -Bu scripts/grok_apple/run.py --sha "$SOURCE_SHA" --release-version "$VERSION" --out build
 
       - name: Prepare local Xcode build

@@ -45,7 +45,7 @@ class LinuxTests(unittest.TestCase):
             patch.dict(os.environ, GROK_CHECKOUT_SHA=base),
             patch.object(run, "api", side_effect=submit) as create,
         ):
-            for platform, ref in [("linux", None), ("macos", base), ("ios", SHA)]:
+            for platform, ref in [("linux", None), ("macos", base), ("ios", base)]:
                 run.create(SHA, VERSION, DIGEST, "", platform)
                 body = create.call_args.args[1]
                 self.assertEqual(
