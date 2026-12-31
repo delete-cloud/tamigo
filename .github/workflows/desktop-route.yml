@@ -1,4 +1,4 @@
-name: Desktop runner selection
+name: Build runner selection
 
 on:
   workflow_call:
@@ -44,6 +44,7 @@ jobs:
         env:
           PLATFORM: ${{ inputs.platform }}
           MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          IOS_RUNNER: ${{ vars.IOS_RUNNER }}
           LINUX_RUNNER: ${{ vars.LINUX_RUNNER }}
           USE_M1: ${{ inputs.use_m1 }}
         run: |
@@ -58,10 +59,12 @@ jobs:
           if [[ "$TRUSTED_REF" == true || "$pr_driver" == true ]]; then
             if [[ "$PLATFORM" == linux && "$LINUX_RUNNER" != github ]]; then
               target=grok
-            elif [[ "$PLATFORM" == macos ]]; then
-              if [[ "$TRUSTED_REF" == true && ( "$USE_M1" == true || "$MACOS_RUNNER" == m1 ) ]]; then
+            elif [[ "$PLATFORM" == macos || "$PLATFORM" == ios ]]; then
+              apple_runner=$MACOS_RUNNER
+              if [[ "$PLATFORM" == ios ]]; then apple_runner=$IOS_RUNNER; fi
+              if [[ "$TRUSTED_REF" == true && ( "$USE_M1" == true || "$apple_runner" == m1 ) ]]; then
                 target=m1
-              elif [[ "$MACOS_RUNNER" != github ]]; then
+              elif [[ "$apple_runner" != github ]]; then
                 target=grok
               fi
             fi
