@@ -113,7 +113,9 @@ func serverReplies(ctx context.Context, reader *bufio.Reader) <-chan string {
 	return replies
 }
 
-func (r *relay) send(conn net.Conn, line string) error {
+// Register pending requests on the event loop before starting the write.
+// Only the socket write runs asynchronously. Closing conn unblocks it on exit.
+func (r *relay) send(conn net.Conn, line string) <-chan error {
 	var req envelope
 	if json.Unmarshal([]byte(line), &req) == nil {
 		if id := req.key(); id != "" {
@@ -125,8 +127,12 @@ func (r *relay) send(conn net.Conn, line string) error {
 			r.initialized = true
 		}
 	}
-	_, err := io.WriteString(conn, line+"\n")
-	return err
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(conn, line+"\n")
+		done <- err
+	}()
+	return done
 }
 
 func (r *relay) reply(line string) error {
@@ -154,14 +160,26 @@ func (r *relay) serve(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	replies := serverReplies(ctx, reader)
-	if first != "" && r.send(conn, first) != nil {
-		return r.disconnected(ctx)
+	var writing <-chan error
+	if first != "" {
+		writing = r.send(conn, first)
 	}
 	for r.input != nil || len(r.pending) > 0 {
+		// Serialize requests without blocking replies. The server may need to
+		// finish writing a response before it can accept the next request.
+		input := r.input
+		if writing != nil {
+			input = nil
+		}
 		select {
+		case err := <-writing:
+			if err != nil {
+				return r.disconnected(ctx)
+			}
+			writing = nil
 		case <-ctx.Done():
 			return ctx.Err()
-		case f, ok := <-r.input:
+		case f, ok := <-input:
 			if !ok {
 				r.input = nil
 				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
@@ -172,9 +190,7 @@ func (r *relay) serve(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 			if f.err != nil {
 				return f.err
 			}
-			if r.send(conn, f.line) != nil {
-				return r.disconnected(ctx)
-			}
+			writing = r.send(conn, f.line)
 		case line, ok := <-replies:
 			if !ok {
 				return r.disconnected(ctx)
@@ -274,8 +290,10 @@ func (r *relay) handshake(conn net.Conn, reader *bufio.Reader) bool {
 	if _, err := io.WriteString(conn, r.initLine+"\n"); err != nil {
 		return false
 	}
-	ack, err := reader.ReadSlice('\n')
-	if err != nil || r.initVersion(string(ack)) != r.version {
+	// An initialize response echoes the client ID, which may exceed the
+	// reader's 64 KiB buffer. Keep the same framing as the initial reply.
+	ack, err := reader.ReadString('\n')
+	if err != nil || r.initVersion(ack) != r.version {
 		return false
 	}
 	if r.initialized {

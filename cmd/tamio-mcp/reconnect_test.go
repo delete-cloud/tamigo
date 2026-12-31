@@ -4,9 +4,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -144,5 +146,73 @@ func TestRelayRestart(t *testing.T) {
 			tr.Close()
 			r.finish()
 		})
+	}
+}
+
+// A full server can stop reading new calls until its handlers finish writing.
+// net.Pipe makes this backpressure deterministic without relying on socket sizes.
+func TestRelayDrainsRepliesDuringBlockedWrite(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	if err := server.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	input := make(chan frame)
+	var out strings.Builder
+	r := relay{input: input, output: &out, pending: make(map[string]bool)}
+	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() { done <- r.serve(ctx, client, bufio.NewReader(client), "") }()
+	rd := bufio.NewReader(server)
+	const batch = 18
+	for i := 0; i <= batch; i++ {
+		line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call"}`, i)
+		select {
+		case input <- frame{line: line}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if i == batch {
+			// The last write cannot finish until we drain all previous replies.
+			for id := range batch {
+				if _, err := fmt.Fprintf(server, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{}}\n", id); err != nil {
+					t.Fatal("reply blocked:", err)
+				}
+			}
+		}
+		if got, err := rd.ReadString('\n'); err != nil || got != line+"\n" {
+			t.Fatalf("request %d: %q, %v", i, got, err)
+		}
+	}
+	if _, err := fmt.Fprintf(server, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{}}\n", batch); err != nil {
+		t.Fatal(err)
+	}
+	close(input)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), `"result"`) != batch+1 {
+		t.Fatal("missing replies")
+	}
+}
+
+func TestRelayHandshakeLongID(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	id := `"` + strings.Repeat("a", 70000) + `"`
+	r := relay{initLine: strings.Replace(initLine, `"init"`, id, 1), initID: id, version: "2025-06-18"}
+	go func() {
+		defer server.Close()
+		if _, err := bufio.NewReader(server).ReadString('\n'); err == nil {
+			fmt.Fprintf(server, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"tamigo"}}}`+"\n", id)
+		}
+	}()
+	if !r.handshake(client, bufio.NewReaderSize(client, 64<<10)) {
+		t.Fatal("handshake rejected a valid long request ID")
 	}
 }
