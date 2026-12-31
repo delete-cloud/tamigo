@@ -57,9 +57,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Tamigo's MCP server is not running (%v). Open Tamigo and turn on Settings > MCP > MCP server.\n", err)
 		return 1
 	}
-	defer func() { _ = conn.Close() }()
 
-	if err := bridge(ctx, conn, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
+	if err := bridge(ctx, cfg, conn, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "tamigo-mcp relay error: %v\n", err)
 		return 1
 	}
@@ -126,47 +125,6 @@ func dialWithRetry(ctx context.Context, cfg config) (net.Conn, error) {
 		}
 	}
 	return nil, lastErr
-}
-
-type closeWriter interface {
-	CloseWrite() error
-}
-
-// bridge relays bidirectional JSON-RPC traffic between stdin/stdout and conn.
-// When stdin reaches EOF, it half-closes the write side of conn so pending server
-// replies finish flushing to stdout before returning.
-func bridge(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
-	ctxDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-ctxDone:
-		}
-	}()
-	defer close(ctxDone)
-
-	inErrCh := make(chan error, 1)
-	go func() {
-		_, err := io.Copy(conn, stdin)
-		if cw, ok := conn.(closeWriter); ok {
-			_ = cw.CloseWrite()
-		}
-		inErrCh <- err
-	}()
-
-	_, outErr := io.Copy(stdout, conn)
-	// Ensure stdin goroutine completes if conn closed first; if stdin is an os.File
-	// blocking on read, don't hang forever after server closes connection.
-	select {
-	case inErr := <-inErrCh:
-		if outErr != nil {
-			return outErr
-		}
-		return inErr
-	case <-time.After(250 * time.Millisecond):
-		return outErr
-	}
 }
 
 func firstNonEmpty(values ...string) string {
