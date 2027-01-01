@@ -366,7 +366,6 @@ func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) 
 	}
 	sem := make(chan struct{}, conc)
 	results := make([]mcp.RunResult, len(req.Machines))
-	wrapped := mcp.WrapCommand(req.Command, req.Sudo)
 
 	var wg sync.WaitGroup
 	for i, m := range req.Machines {
@@ -383,28 +382,13 @@ func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) 
 				defer cancel()
 			}
 			start := time.Now()
-			stdout, stderr, exitCode, err := a.state.RunRemoteCommand(runCtx, machine.ID, wrapped)
-			elapsed := time.Since(start).Seconds()
-
-			combined := stdout
-			if stderr != "" {
-				if combined != "" && !strings.HasSuffix(combined, "\n") {
-					combined += "\n"
-				}
-				combined += stderr
-			}
-			cleaned, parsedCode := mcp.ParseExitMarker(combined)
+			output, exitCode, err := a.runOne(runCtx, machine.ID, req.Command, req.Sudo)
 			res := mcp.RunResult{
-				Host:    machine.Name,
-				HostID:  machine.ID.String(),
-				Output:  cleaned,
-				Seconds: elapsed,
-			}
-			if parsedCode != nil {
-				res.ExitCode = parsedCode
-			} else if err == nil {
-				c := exitCode
-				res.ExitCode = &c
+				Host:     machine.Name,
+				HostID:   machine.ID.String(),
+				ExitCode: exitCode,
+				Output:   output,
+				Seconds:  time.Since(start).Seconds(),
 			}
 			if err != nil {
 				msg := err.Error()
@@ -415,6 +399,46 @@ func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) 
 	}
 	wg.Wait()
 	return results, nil
+}
+
+var errRouterOSSudo = errors.New("RouterOS has no sudo; the command was not run. Run it again without sudo")
+
+// runOne picks how to send the command from the server it actually connected
+// to, so a machine needs no setting and a retargeted one is never misjudged.
+func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, command string, sudo bool) (string, *int, error) {
+	client, err := a.state.DialMachine(ctx, id)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = client.Close() }()
+
+	routerOS := client.IsRouterOS()
+	if routerOS && sudo {
+		return "", nil, errRouterOSSudo
+	}
+	if !routerOS {
+		command = mcp.WrapCommand(command, sudo)
+	}
+	stdout, stderr, status, err := client.RunCommand(ctx, command)
+
+	output := stdout
+	if stderr != "" {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += stderr
+	}
+	var code *int
+	if routerOS {
+		// Sent as is, so there is no marker: the SSH exit status is the result.
+		output = strings.ReplaceAll(output, "\r\n", "\n")
+	} else {
+		output, code = mcp.ParseExitMarker(output)
+	}
+	if code == nil && err == nil {
+		code = &status
+	}
+	return output, code, err
 }
 
 // --- mcp.MetricsProvider ---
