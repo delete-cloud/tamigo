@@ -17,9 +17,17 @@ import (
 	xssh "golang.org/x/crypto/ssh"
 )
 
+type execReply struct {
+	stdout, stderr string
+	status         uint32
+	noStatus       bool // close the channel without an exit status
+	hang           bool // keep the command running until the client leaves
+}
+
 // execServer answers exec requests and records exactly what was sent.
 type execServer struct {
 	host, port string
+	conns      sync.WaitGroup
 	mu         sync.Mutex
 	commands   []string
 }
@@ -30,7 +38,7 @@ func (s *execServer) received() []string {
 	return append([]string(nil), s.commands...)
 }
 
-func startExecServer(t *testing.T, version string, reply func(command string) (string, uint32)) *execServer {
+func startExecServer(t *testing.T, version string, reply func(command string) execReply) *execServer {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -62,9 +70,15 @@ func startExecServer(t *testing.T, version string, reply func(command string) (s
 			s.commands = append(s.commands, exec.Command)
 			s.mu.Unlock()
 			_ = req.Reply(true, nil)
-			output, status := reply(exec.Command)
-			_, _ = ch.Write([]byte(output))
-			_, _ = ch.SendRequest("exit-status", false, xssh.Marshal(struct{ Status uint32 }{status}))
+			r := reply(exec.Command)
+			_, _ = ch.Write([]byte(r.stdout))
+			_, _ = ch.Stderr().Write([]byte(r.stderr))
+			if r.hang {
+				continue
+			}
+			if !r.noStatus {
+				_, _ = ch.SendRequest("exit-status", false, xssh.Marshal(struct{ Status uint32 }{r.status}))
+			}
 			return
 		}
 	}
@@ -74,7 +88,9 @@ func startExecServer(t *testing.T, version string, reply func(command string) (s
 			if err != nil {
 				return
 			}
+			s.conns.Add(1)
 			go func() {
+				defer s.conns.Done()
 				defer conn.Close()
 				_, chans, reqs, err := xssh.NewServerConn(conn, config)
 				if err != nil {
@@ -93,20 +109,20 @@ func startExecServer(t *testing.T, version string, reply func(command string) (s
 }
 
 func startRouterOS(t *testing.T) *execServer {
-	return startExecServer(t, "SSH-2.0-ROSSSH", func(command string) (string, uint32) {
+	return startExecServer(t, "SSH-2.0-ROSSSH", func(command string) execReply {
 		switch {
 		case strings.Contains(command, "sh -c '"):
-			return "syntax error (line 1 column 7)\r\n", 1
+			return execReply{stdout: "syntax error (line 1 column 7)\r\n", status: 1}
 		case command == "nosuchcommand":
-			return "bad command name nosuchcommand (line 1 column 1)\r\n", 1
+			return execReply{stdout: "bad command name nosuchcommand (line 1 column 1)\r\n", status: 1}
 		}
-		return "line 1\r\nline 2\r\n", 0
+		return execReply{stdout: "line 1\r\nline 2\r\n"}
 	})
 }
 
 func startPOSIX(t *testing.T) *execServer {
-	return startExecServer(t, "SSH-2.0-OpenSSH_9.9", func(string) (string, uint32) {
-		return "hi\n\n" + mcp.ExitMarker + "3\n", 0
+	return startExecServer(t, "SSH-2.0-OpenSSH_9.9", func(string) execReply {
+		return execReply{stdout: "hi\n\n" + mcp.ExitMarker + "3\n"}
 	})
 }
 
@@ -122,8 +138,13 @@ func saveExecMachine(t *testing.T, st *AppState, s *execServer) domain.Machine {
 
 func runMCP(t *testing.T, st *AppState, command string, sudo bool, machines ...domain.Machine) []mcp.RunResult {
 	t.Helper()
+	return runMCPWithin(t, 20*time.Second, st, command, sudo, machines...)
+}
+
+func runMCPWithin(t *testing.T, timeout time.Duration, st *AppState, command string, sudo bool, machines ...domain.Machine) []mcp.RunResult {
+	t.Helper()
 	results, err := (&mcpAdapter{state: st}).RunCommand(context.Background(), mcp.RunCommandRequest{
-		Machines: machines, Command: command, Sudo: sudo, Timeout: 20 * time.Second,
+		Machines: machines, Command: command, Sudo: sudo, Timeout: timeout,
 	})
 	if err != nil || len(results) != len(machines) {
 		t.Fatalf("RunCommand = %+v, %v", results, err)
@@ -198,5 +219,61 @@ func TestMCPRunCommandReportsConnectionFailure(t *testing.T) {
 	got := runMCP(t, st, "true", false, saveExecMachine(t, st, &execServer{host: host, port: port}))[0]
 	if got.ExitCode != nil || got.Error == nil {
 		t.Fatalf("result = %+v, want an error and no exit code", got)
+	}
+}
+
+func TestMCPRunCommandKeepsSudoOnPOSIXInMixedRun(t *testing.T) {
+	st := newTestAppState(t, nil)
+	router, linux := startRouterOS(t), startPOSIX(t)
+
+	got := runMCP(t, st, "id -u", true, saveExecMachine(t, st, router), saveExecMachine(t, st, linux))
+	if got[0].Error == nil || len(router.received()) != 0 {
+		t.Fatalf("RouterOS result = %+v, sent %q", got[0], router.received())
+	}
+	if got[1].Error != nil || got[1].ExitCode == nil || *got[1].ExitCode != 3 {
+		t.Fatalf("POSIX result = %+v", got[1])
+	}
+	if sent := linux.received(); !reflect.DeepEqual(sent, []string{mcp.WrapCommand("id -u", true)}) {
+		t.Fatalf("POSIX was sent %q, want it wrapped with sudo", sent)
+	}
+}
+
+func TestMCPRunCommandResultEdges(t *testing.T) {
+	const posix, routerOS = "SSH-2.0-OpenSSH_9.9", "SSH-2.0-ROSSSH"
+	marker := mcp.ExitMarker + "3\n"
+	zero, three := 0, 3
+	for _, tc := range []struct {
+		name, version string
+		reply         execReply
+		output        string
+		code          *int
+		failed        bool
+	}{
+		{"POSIX stderr", posix, execReply{stdout: "out", stderr: "warning\n\n" + marker}, "out\nwarning\n", &three, false},
+		{"POSIX timeout", posix, execReply{stdout: "partial\n", hang: true}, "partial\n", nil, true},
+		{"RouterOS timeout", routerOS, execReply{stdout: "partial\r\n", hang: true}, "partial\n", nil, true},
+		{"RouterOS without exit status", routerOS, execReply{stdout: "rebooting\r\n", noStatus: true}, "rebooting\n", nil, true},
+		{"RouterOS marker is plain output", routerOS, execReply{stdout: marker}, marker, &zero, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestAppState(t, nil)
+			server := startExecServer(t, tc.version, func(string) execReply { return tc.reply })
+			timeout := 20 * time.Second
+			if tc.reply.hang {
+				timeout = 2 * time.Second
+			}
+			got := runMCPWithin(t, timeout, st, "true", false, saveExecMachine(t, st, server))[0]
+			if got.Output != tc.output || !reflect.DeepEqual(got.ExitCode, tc.code) || (got.Error != nil) != tc.failed {
+				t.Fatalf("result = %+v, want output %q, code %v, failed %v", got, tc.output, tc.code, tc.failed)
+			}
+
+			closed := make(chan struct{})
+			go func() { server.conns.Wait(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the SSH connection is still open after the run")
+			}
+		})
 	}
 }
