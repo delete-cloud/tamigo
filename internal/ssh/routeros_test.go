@@ -18,3 +18,18 @@ func TestIsRouterOSVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestIsWindowsVersion(t *testing.T) {
+	for version, want := range map[string]bool{
+		"SSH-2.0-OpenSSH_for_Windows_9.5":     true,
+		"SSH-2.0-OpenSSH_for_Windows_9.5\r\n": true,
+		"SSH-2.0-OpenSSH_9.9":                 false,
+		"SSH-2.0-OpenSSH_9.9 for_Windows":     false,
+		"SSH-2.0-ROSSSH":                      false,
+		"":                                    false,
+	} {
+		if got := isWindowsVersion(version); got != want {
+			t.Errorf("isWindowsVersion(%q) = %v, want %v", version, got, want)
+		}
+	}
+}

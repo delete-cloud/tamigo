@@ -303,6 +303,17 @@ func (c *Client) IsRouterOS() bool {
 	return isRouterOSVersion(c.ServerVersion())
 }
 
+// IsWindows reports whether the server is Microsoft's OpenSSH for Windows
+// ("SSH-2.0-OpenSSH_for_Windows_9.5"). Its login shell is cmd.exe unless the
+// owner picked another; neither cmd.exe nor PowerShell reads POSIX syntax.
+func (c *Client) IsWindows() bool {
+	return isWindowsVersion(c.ServerVersion())
+}
+
+func isWindowsVersion(version string) bool {
+	return strings.HasPrefix(version, "SSH-2.0-OpenSSH_for_Windows")
+}
+
 func isRouterOSVersion(version string) bool {
 	software, ok := strings.CutPrefix(strings.TrimSpace(version), "SSH-2.0-")
 	software, _, _ = strings.Cut(software, " ") // comments may follow

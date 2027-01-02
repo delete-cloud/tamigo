@@ -59,6 +59,11 @@ On macOS, `tamigo-mcp` automatically launches `Tamigo.app` in the background if 
    (`/ip/address/print`), without `sudo` or shell pipes, and run it separately
    from Linux servers. Read the output too: a bare `get` of a missing item
    prints an error but exits 0.
+9. Windows servers run the command in their login shell, usually `cmd.exe`: use
+   its syntax (`dir`, `&&`, `%VAR%`). For PowerShell set `"shell": "powershell"`
+   (or `"pwsh"`, if installed) and write the script plainly, without wrapping
+   or escaping it; about 5500 bytes fit. No `sudo`. Run these separately from
+   Linux servers.
 
 ## Tools
 

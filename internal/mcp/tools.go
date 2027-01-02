@@ -144,6 +144,9 @@ func ToolDefinitions() []ToolDefinition {
 
 	taskProp := desc(strType(), "Short name of the goal this step serves, e.g. \"Install nginx\". Use the same task for every step toward one goal (adding a repository, apt update, the install, its config): they are kept as one entry in the servers' history, so the next agent sees what was done")
 
+	shellProp := desc(strType(), "Windows servers only: run the command in Windows PowerShell 5 (powershell) or PowerShell 7 (pwsh, if installed). Left out, the login shell runs it, usually cmd.exe")
+	shellProp["enum"] = []string{ShellPowerShell, ShellPwsh}
+
 	tool := func(name, description string, input map[string]any, readOnly bool) ToolDefinition {
 		if !readOnly {
 			if props, ok := input["properties"].(map[string]any); ok {
@@ -170,10 +173,11 @@ func ToolDefinitions() []ToolDefinition {
 			obj(map[string]any{"hosts": strsType()}), true),
 		tool("export_ssh_config", "ssh_config Host blocks for servers (HostName, Port, User, ProxyCommand; no keys).",
 			obj(map[string]any{"hosts": strsType()}), true),
-		tool("run_command", "Run a shell command on servers, signed in with Tamigo's saved credentials. The user approves first. Returns each server's exit code and output. MikroTik RouterOS is detected and gets the command as is: write it in RouterOS syntax, without sudo.",
+		tool("run_command", "Run a shell command on servers, signed in with Tamigo's saved credentials. The user approves first. Returns each server's exit code and output. MikroTik RouterOS is detected and gets the command as is: write it in RouterOS syntax, without sudo. So is Windows: its login shell, usually cmd.exe, gets the command as is, or set shell to use PowerShell.",
 			obj(map[string]any{
 				"targets":     targetsSchema,
 				"command":     strType(),
+				"shell":       shellProp,
 				"sudo":        desc(boolType(), "Run with sudo -n"),
 				"timeout":     desc(intType(), "Seconds per server, 300 by default (1-3600)"),
 				"concurrency": desc(intType(), "Servers at once, 8 by default"),
@@ -182,6 +186,7 @@ func ToolDefinitions() []ToolDefinition {
 			obj(map[string]any{
 				"targets":     targetsSchema,
 				"snippet":     desc(strType(), "Snippet id or name"),
+				"shell":       shellProp,
 				"sudo":        boolType(),
 				"timeout":     desc(intType(), "Seconds per server, 300 by default (1-3600)"),
 				"concurrency": intType(),
@@ -431,6 +436,10 @@ func (s *Server) toolRun(ctx context.Context, name string, args map[string]any, 
 		return nil, NewToolError("The command is empty.")
 	}
 	sudo, _ := argBool(args, "sudo")
+	shell, _ := argString(args, "shell")
+	if shell != "" && shell != ShellPowerShell && shell != ShellPwsh {
+		return nil, NewToolError("shell must be powershell or pwsh, or left out.")
+	}
 	timeoutSec, err := parseRunTimeoutSeconds(args)
 	if err != nil {
 		return nil, err
@@ -451,6 +460,9 @@ func (s *Server) toolRun(ctx context.Context, name string, args map[string]any, 
 	}
 
 	title := formatRunTitle(len(machines), sudo)
+	if shell != "" {
+		title += " in " + shell
+	}
 	if err := s.requireApproval(ctx, state, domain.MCPApprovalRequest{
 		ID:        uuid.New(),
 		Client:    state.client,
@@ -470,6 +482,7 @@ func (s *Server) toolRun(ctx context.Context, name string, args map[string]any, 
 	results, err := s.backend.Runner.RunCommand(ctx, RunCommandRequest{
 		Machines:    machines,
 		Command:     command,
+		Shell:       shell,
 		Sudo:        sudo,
 		Timeout:     time.Duration(timeoutSec) * time.Second,
 		Concurrency: concurrency,

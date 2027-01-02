@@ -143,9 +143,13 @@ func runMCP(t *testing.T, st *AppState, command string, sudo bool, machines ...d
 
 func runMCPWithin(t *testing.T, timeout time.Duration, st *AppState, command string, sudo bool, machines ...domain.Machine) []mcp.RunResult {
 	t.Helper()
-	results, err := (&mcpAdapter{state: st}).RunCommand(context.Background(), mcp.RunCommandRequest{
-		Machines: machines, Command: command, Sudo: sudo, Timeout: timeout,
-	})
+	return runMCPRequest(t, st, mcp.RunCommandRequest{Machines: machines, Command: command, Sudo: sudo, Timeout: timeout})
+}
+
+func runMCPRequest(t *testing.T, st *AppState, req mcp.RunCommandRequest) []mcp.RunResult {
+	t.Helper()
+	machines := req.Machines
+	results, err := (&mcpAdapter{state: st}).RunCommand(context.Background(), req)
 	if err != nil || len(results) != len(machines) {
 		t.Fatalf("RunCommand = %+v, %v", results, err)
 	}
