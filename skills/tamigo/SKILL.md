@@ -55,6 +55,10 @@ On macOS, `tamigo-mcp` automatically launches `Tamigo.app` in the background if 
    and why before calling one; if they decline, ask rather than retry.
 7. Use `sudo: true` for root commands: it runs `sudo -n`, which fails instead of
    waiting for a password; say so if a server needs one.
+8. MikroTik RouterOS has no shell: write its commands in RouterOS syntax
+   (`/ip/address/print`), without `sudo` or shell pipes, and run it separately
+   from Linux servers. Read the output too: a bare `get` of a missing item
+   prints an error but exits 0.
 
 ## Tools
 

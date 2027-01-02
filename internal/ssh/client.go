@@ -296,6 +296,19 @@ func (c *Client) ServerVersion() string {
 	return string(c.raw.ServerVersion())
 }
 
+// IsRouterOS reports whether the server is MikroTik RouterOS, whose SSH server
+// identifies itself as "SSH-2.0-ROSSSH". It runs exec requests in its own
+// scripting language, not in a POSIX shell.
+func (c *Client) IsRouterOS() bool {
+	return isRouterOSVersion(c.ServerVersion())
+}
+
+func isRouterOSVersion(version string) bool {
+	software, ok := strings.CutPrefix(strings.TrimSpace(version), "SSH-2.0-")
+	software, _, _ = strings.Cut(software, " ") // comments may follow
+	return ok && software == "ROSSSH"
+}
+
 // Close closes the SSH connection and all auxiliary resources (such as SSH agent
 // sockets). It is safe to call multiple times.
 func (c *Client) Close() error {

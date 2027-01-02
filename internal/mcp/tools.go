@@ -170,7 +170,7 @@ func ToolDefinitions() []ToolDefinition {
 			obj(map[string]any{"hosts": strsType()}), true),
 		tool("export_ssh_config", "ssh_config Host blocks for servers (HostName, Port, User, ProxyCommand; no keys).",
 			obj(map[string]any{"hosts": strsType()}), true),
-		tool("run_command", "Run a shell command on servers, signed in with Tamigo's saved credentials. The user approves first. Returns each server's exit code and output.",
+		tool("run_command", "Run a shell command on servers, signed in with Tamigo's saved credentials. The user approves first. Returns each server's exit code and output. MikroTik RouterOS is detected and gets the command as is: write it in RouterOS syntax, without sudo.",
 			obj(map[string]any{
 				"targets":     targetsSchema,
 				"command":     strType(),
