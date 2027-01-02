@@ -30,7 +30,7 @@ import (
 	"github.com/google/uuid"
 )
 
-const defaultAppVersion = "0.1.21"
+const defaultAppVersion = "0.1.22"
 
 func resolveAppVersion() string {
 	v := strings.TrimSpace(mygo.App.Version())
