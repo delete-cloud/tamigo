@@ -65,6 +65,7 @@ type PortForwardController interface {
 type RunCommandRequest struct {
 	Machines    []domain.Machine
 	Command     string
+	Shell       string // "", ShellPowerShell or ShellPwsh
 	Sudo        bool
 	Timeout     time.Duration
 	Concurrency int

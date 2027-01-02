@@ -11,6 +11,7 @@ import (
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/mcp"
+	tssh "github.com/delete-cloud/tamigo/internal/ssh"
 	"github.com/delete-cloud/tamigo/internal/store"
 	"github.com/delete-cloud/tamigo/internal/tunnel"
 	"github.com/google/uuid"
@@ -382,7 +383,7 @@ func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) 
 				defer cancel()
 			}
 			start := time.Now()
-			output, exitCode, err := a.runOne(runCtx, machine.ID, req.Command, req.Sudo)
+			output, exitCode, err := a.runOne(runCtx, machine.ID, req)
 			res := mcp.RunResult{
 				Host:     machine.Name,
 				HostID:   machine.ID.String(),
@@ -401,26 +402,50 @@ func (a *mcpAdapter) RunCommand(ctx context.Context, req mcp.RunCommandRequest) 
 	return results, nil
 }
 
-var errRouterOSSudo = errors.New("RouterOS has no sudo; the command was not run. Run it again without sudo")
+var (
+	errRouterOSSudo = errors.New("RouterOS has no sudo; the command was not run. Run it again without sudo")
+	errWindowsSudo  = errors.New("Windows has no sudo; the command was not run. Run it again without sudo")
+	errShellWindows = errors.New("shell works only on Windows servers; the command was not run. Run it again without shell")
+)
 
 // runOne picks how to send the command from the server it actually connected
 // to, so a machine needs no setting and a retargeted one is never misjudged.
-func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, command string, sudo bool) (string, *int, error) {
+func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, req mcp.RunCommandRequest) (string, *int, error) {
 	client, err := a.state.DialMachine(ctx, id)
 	if err != nil {
 		return "", nil, err
 	}
 	defer func() { _ = client.Close() }()
 
-	routerOS := client.IsRouterOS()
-	if routerOS && sudo {
+	routerOS, windows := client.IsRouterOS(), client.IsWindows()
+	command := req.Command
+	switch {
+	case routerOS && req.Sudo:
 		return "", nil, errRouterOSSudo
-	}
-	if !routerOS {
-		command = mcp.WrapCommand(command, sudo)
+	case windows && req.Sudo:
+		return "", nil, errWindowsSudo
+	case req.Shell != "" && !windows:
+		return "", nil, errShellWindows
+	case req.Shell != "":
+		if command, err = mcp.WrapPowerShell(req.Shell, command); err != nil {
+			return "", nil, err
+		}
+	case !routerOS && !windows:
+		command = mcp.WrapCommand(command, req.Sudo)
 	}
 	stdout, stderr, status, err := client.RunCommand(ctx, command)
+	if windows {
+		stdout, stderr = decodeWindowsOutput(ctx, client, stdout, stderr)
+	}
 
+	// Without a marker the SSH exit status is the result. RouterOS and the
+	// Windows login shell get the command as is, so they never print one.
+	// PowerShell keeps stderr apart, so its marker ends stdout alone, and exits 0
+	// whenever it got to print one: otherwise it is the script's own text.
+	var code *int
+	if req.Shell != "" && err == nil && status == 0 {
+		stdout, code = mcp.ParseExitMarker(stdout)
+	}
 	output := stdout
 	if stderr != "" {
 		if output != "" && !strings.HasSuffix(output, "\n") {
@@ -428,9 +453,7 @@ func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, command string, s
 		}
 		output += stderr
 	}
-	var code *int
-	if routerOS {
-		// Sent as is, so there is no marker: the SSH exit status is the result.
+	if routerOS || windows {
 		output = strings.ReplaceAll(output, "\r\n", "\n")
 	} else {
 		output, code = mcp.ParseExitMarker(output)
@@ -439,6 +462,24 @@ func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, command string, s
 		code = &status
 	}
 	return output, code, err
+}
+
+// decodeWindowsOutput converts output in the server's console code page, such
+// as GBK on a Chinese Windows, to UTF-8. It asks for the code page only when
+// there is something to convert, also after a timeout cut the command short,
+// but not once the caller gave up waiting.
+func decodeWindowsOutput(ctx context.Context, client *tssh.Client, stdout, stderr string) (string, string) {
+	if mcp.IsUTF8(stdout) && mcp.IsUTF8(stderr) || errors.Is(ctx.Err(), context.Canceled) {
+		return stdout, stderr
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	reply, _, status, err := client.RunCommand(ctx, "chcp.com")
+	if err != nil || status != 0 {
+		return stdout, stderr
+	}
+	codePage := mcp.ParseCodePage(reply)
+	return mcp.DecodeCodePage(stdout, codePage), mcp.DecodeCodePage(stderr, codePage)
 }
 
 // --- mcp.MetricsProvider ---
