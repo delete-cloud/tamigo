@@ -26,7 +26,7 @@ func TestWrapPowerShellCarriesTheScriptUnchanged(t *testing.T) {
 		t.Fatalf("the login shell would change this: %s", wrapped)
 	}
 	var sent []string
-	for _, m := range regexp.MustCompile(`FromBase64String\('([^']+)'\)`).FindAllStringSubmatch(wrapped, -1) {
+	for _, m := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(wrapped, -1) {
 		text, err := base64.StdEncoding.DecodeString(m[1])
 		if err != nil {
 			t.Fatal(err)
@@ -87,6 +87,25 @@ func TestWrapPowerShellRuns(t *testing.T) {
 				t.Errorf("stderr %q, want %q", got, tc.stderr)
 			}
 		})
+	}
+}
+
+// OpenSSH for Windows 7.7 loses the quotes when the login shell is PowerShell.
+func TestWrapPowerShellRunsNothingWithoutItsQuotes(t *testing.T) {
+	if _, err := exec.LookPath("pwsh"); err != nil {
+		t.Skip("needs pwsh")
+	}
+	wrapped, err := WrapPowerShell(ShellPwsh, "'one'; 'two'\n'three'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("pwsh", "-NoProfile", "-c", strings.ReplaceAll(wrapped, `"`, ""))
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "POWERSHELL_TELEMETRY_OPTOUT=1")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	_ = cmd.Run()
+	if stdout.String() != "" || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(stderr.String(), "was not run") {
+		t.Fatalf("status %d, stdout %q, stderr %q", cmd.ProcessState.ExitCode(), stdout.String(), stderr.String())
 	}
 }
 

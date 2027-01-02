@@ -115,3 +115,16 @@ func TestMCPRunCommandCanceledOnWindowsAsksNothingMore(t *testing.T) {
 		t.Fatalf("sent %q after the caller canceled", got)
 	}
 }
+
+func TestMCPRunCommandIgnoresAFailedCodePageQuery(t *testing.T) {
+	st := newTestAppState(t, nil)
+	server := startExecServer(t, "SSH-2.0-OpenSSH_for_Windows_9.5", func(command string) execReply {
+		if command == "chcp.com" {
+			return execReply{stdout: "error 936\r\n", status: 1}
+		}
+		return execReply{stdout: gbkChinese}
+	})
+	if got := runMCP(t, st, "dir", false, saveExecMachine(t, st, server))[0]; got.Output != gbkChinese || got.ExitCode == nil || *got.ExitCode != 0 {
+		t.Fatalf("result = %+v", got)
+	}
+}

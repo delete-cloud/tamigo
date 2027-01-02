@@ -26,7 +26,7 @@ const (
 // cmd.exe takes at most 8191 characters; leave room for how sshd starts it.
 const maxWindowsCommandLine = 8000
 
-// powerShellRunner runs the script in $__s and prints its exit code after
+// powerShellRunner runs the Base64 script in $__s and prints its exit code after
 // ExitMarker. The script is compiled on its own, so it may start with param or
 // using. It ends with the marker rather than `exit`, which would drop a table
 // PowerShell has not printed yet; a script that throws or exits prints none.
@@ -34,7 +34,9 @@ const maxWindowsCommandLine = 8000
 // PowerShell 7 colors even redirected output unless PSStyle says otherwise.
 // Windows PowerShell 5 reports failure for a native command that succeeded but
 // wrote to a redirected stderr (2>&1); its exit code tells.
-const powerShellRunner = `try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding } catch { $Error.Clear() }
+const powerShellRunner = `if (!$__s) { throw 'The login shell changed the command, so the script was not run. If that shell is PowerShell, leave out the shell argument.' }
+$__s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__s))
+try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding } catch { $Error.Clear() }
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 $ProgressPreference = 'SilentlyContinue'; $LASTEXITCODE = 0; $__ok = $null
 . ([scriptblock]::Create($__s + "` + "`n`n`$__ok = `$?" + `"))
@@ -47,11 +49,14 @@ $__code = if ($__ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
 // whichever shell the login uses. The script travels as Base64, so neither
 // cmd.exe nor an outer PowerShell reinterprets its quotes, % or $.
 // -EncodedCommand would do the same, but turns errors into CLIXML.
+//
+// OpenSSH for Windows 7.7 drops the double quotes when the login shell is
+// PowerShell, which then runs what follows the semicolon itself. So the script
+// stays Base64 until the runner, which finds no $__s there and refuses.
 func WrapPowerShell(shell, command string) (string, error) {
-	decode := func(text string) string {
-		return "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString([]byte(text)) + "')))"
-	}
-	wrapped := shell + ` -NoLogo -NoProfile -NonInteractive -Command "Set-Variable __s ` + decode(command) + `; Invoke-Expression ` + decode(powerShellRunner) + `"`
+	encode := func(text string) string { return "'" + base64.StdEncoding.EncodeToString([]byte(text)) + "'" }
+	wrapped := shell + ` -NoLogo -NoProfile -NonInteractive -Command "Set-Variable __s ` + encode(command) +
+		`; Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(` + encode(powerShellRunner) + `)))"`
 	if len(wrapped) > maxWindowsCommandLine {
 		return "", fmt.Errorf("the PowerShell command is too long for Windows (%d bytes, about 5000 fit); it was not run. Split it, or copy a script file to the server and run that", len(command))
 	}
