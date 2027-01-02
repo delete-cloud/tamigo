@@ -26,28 +26,34 @@ const (
 // cmd.exe takes at most 8191 characters; leave room for how sshd starts it.
 const maxWindowsCommandLine = 8000
 
+// powerShellRunner runs the script in $__s and prints its exit code after
+// ExitMarker. The script is compiled on its own, so it may start with param or
+// using. It ends with the marker rather than `exit`, which would drop a table
+// PowerShell has not printed yet; a script that throws or exits prints none.
+//
+// PowerShell 7 colors even redirected output unless PSStyle says otherwise.
+// Windows PowerShell 5 reports failure for a native command that succeeded but
+// wrote to a redirected stderr (2>&1); its exit code tells.
+const powerShellRunner = `try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding } catch { $Error.Clear() }
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+$ProgressPreference = 'SilentlyContinue'; $LASTEXITCODE = 0; $__ok = $null
+. ([scriptblock]::Create($__s + "` + "`n`n`$__ok = `$?" + `"))
+$__r = $?; if ($null -eq $__ok) { $__ok = $__r }
+if (!$__ok -and !$LASTEXITCODE -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { $__ok = $true }
+$__code = if ($__ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
+"` + "`n" + ExitMarker + `$__code"`
+
 // WrapPowerShell runs command in shell (ShellPowerShell or ShellPwsh),
 // whichever shell the login uses. The script travels as Base64, so neither
 // cmd.exe nor an outer PowerShell reinterprets its quotes, % or $.
 // -EncodedCommand would do the same, but turns errors into CLIXML.
-//
-// PowerShell 7 colors even redirected output, so PSStyle is set to plain text;
-// Windows PowerShell 5 has no PSStyle. This part is read by the login shell, so
-// it must not contain a $, which an outer PowerShell would expand.
-//
-// The script ends with the exit marker rather than `exit`, which would drop a
-// table PowerShell has not printed yet.
 func WrapPowerShell(shell, command string) (string, error) {
-	script := "$ProgressPreference = 'SilentlyContinue'; $LASTEXITCODE = 0\n" + command + "\n" +
-		"$__ok = $?; $__code = if ($__ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }\n" +
-		"\"`n" + ExitMarker + "$__code\""
-	wrapped := shell + ` -NoLogo -NoProfile -NonInteractive -Command "` +
-		`try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding } catch {}; ` +
-		`try { (Get-Variable PSStyle -ValueOnly -ErrorAction Stop).OutputRendering = 'PlainText' } catch {}; ` +
-		`Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('` +
-		base64.StdEncoding.EncodeToString([]byte(script)) + `')))"`
+	decode := func(text string) string {
+		return "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString([]byte(text)) + "')))"
+	}
+	wrapped := shell + ` -NoLogo -NoProfile -NonInteractive -Command "Set-Variable __s ` + decode(command) + `; Invoke-Expression ` + decode(powerShellRunner) + `"`
 	if len(wrapped) > maxWindowsCommandLine {
-		return "", fmt.Errorf("the PowerShell command is too long for Windows (%d bytes, about 5500 fit); it was not run. Split it, or copy a script file to the server and run that", len(command))
+		return "", fmt.Errorf("the PowerShell command is too long for Windows (%d bytes, about 5000 fit); it was not run. Split it, or copy a script file to the server and run that", len(command))
 	}
 	return wrapped, nil
 }
@@ -77,11 +83,27 @@ var codePages = map[int]encoding.Encoding{
 	54936: simplifiedchinese.GB18030,
 }
 
+// IsUTF8 reports whether console output is UTF-8. A timeout or the output limit
+// may have cut its last character short.
+func IsUTF8(text string) bool {
+	if utf8.ValidString(text) {
+		return true
+	}
+	for n := 1; n < utf8.UTFMax && n < len(text); n++ {
+		head, tail := text[:len(text)-n], text[len(text)-n:]
+		if utf8.RuneStart(tail[0]) {
+			// With nothing but ASCII before it, this may as well be one GBK character.
+			return !utf8.FullRuneInString(tail) && utf8.ValidString(head) && utf8.RuneCountInString(head) < len(head)
+		}
+	}
+	return false
+}
+
 // DecodeCodePage converts console output to UTF-8. Text that already is
 // UTF-8, or whose code page is unknown, comes back unchanged.
 func DecodeCodePage(text string, codePage int) string {
 	enc := codePages[codePage]
-	if enc == nil || utf8.ValidString(text) {
+	if enc == nil || IsUTF8(text) {
 		return text
 	}
 	decoded, err := enc.NewDecoder().String(text)

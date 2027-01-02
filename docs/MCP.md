@@ -91,8 +91,8 @@ The 14 operational and mutation tools require interactive user approval in Tamig
 
 | Category | Tool | Description |
 | :--- | :--- | :--- |
-| **Execution** | `run_command` | Run a shell command on target servers (`hosts`, `group`, `tag`, or `all`) using Tamigo's saved credentials (`sudo`, `timeout` default `300s`, `concurrency` default `8`, max `32`). MikroTik RouterOS is detected from its SSH banner and receives the command unchanged, in RouterOS syntax; `sudo` is refused there. OpenSSH for Windows is detected the same way: the login shell (usually `cmd.exe`) receives the command unchanged, or `shell` (`powershell`, `pwsh`) runs it in PowerShell. Output in the console's code page is converted to UTF-8. |
-| **Execution** | `run_snippet` | Run a saved snippet by id or name on target servers. |
+| **Execution** | `run_command` | Run a shell command on target servers (`hosts`, `group`, `tag`, or `all`) using Tamigo's saved credentials (`sudo`, `timeout` default `300s`, `concurrency` default `8`, max `32`). MikroTik RouterOS is detected from its SSH banner and receives the command unchanged, in RouterOS syntax; `sudo` is refused there. OpenSSH for Windows is detected the same way: the login shell (usually `cmd.exe`) receives the command unchanged, or `shell` (`powershell`, `pwsh`; Windows only) runs it in PowerShell; `sudo` is refused there too. Output in common console code pages, such as 437, 850 and 936, is converted to UTF-8. If the login shell itself is PowerShell, a command or script that ends with a code such as `exit 5` may report 1. |
+| **Execution** | `run_snippet` | Run a saved snippet by id or name on target servers, with the same options as `run_command`. |
 | **Servers** | `add_host` | Add a server with an `identity`, write-only `password`, or `auth: "none"` (e.g. Tailscale SSH), plus optional `proxy_command`. |
 | **Servers** | `update_host` | Update specific fields of an existing server. |
 | **Servers** | `remove_host` | Remove a server (stops any active forwards using it and cleans up private password identity). |

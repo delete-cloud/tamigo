@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ func startWindows(t *testing.T, r execReply) *execServer {
 
 func TestMCPRunCommandOnWindows(t *testing.T) {
 	marker := "\n" + mcp.ExitMarker + "7\r\n"
-	zero, one, seven := 0, 1, 7
+	zero, one, three, seven := 0, 1, 3, 7
 	for _, tc := range []struct {
 		name, shell string
 		reply       execReply
@@ -38,6 +39,8 @@ func TestMCPRunCommandOnWindows(t *testing.T) {
 		{"UTF-8 output", "", execReply{stdout: "中文\r\n"}, "中文\n", &zero, false, false},
 		{"GBK output before a timeout", "", execReply{stdout: gbkChinese + "\r\n", hang: true}, "中文\n", nil, true, true},
 		{"PowerShell", mcp.ShellPowerShell, execReply{stdout: "中文\r\n" + marker, stderr: "warning\r\n"}, "中文\nwarning\n", &seven, false, false},
+		{"PowerShell fails after printing a marker", mcp.ShellPwsh, execReply{stdout: mcp.ExitMarker + "0\r\n", status: 3}, mcp.ExitMarker + "0\n", &three, false, false},
+		{"PowerShell times out after printing a marker", mcp.ShellPwsh, execReply{stdout: mcp.ExitMarker + "0\r\n", hang: true}, mcp.ExitMarker + "0\n", nil, true, false},
 		{"PowerShell throws", mcp.ShellPwsh, execReply{stdout: "a\r\n", stderr: "boom\r\n", status: 1}, "a\nboom\n", &one, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,5 +97,21 @@ func TestMCPRunCommandRefusesBeforeSending(t *testing.T) {
 	}
 	if sent := append(append(windows.received(), linux.received()...), router.received()...); len(sent) != 0 {
 		t.Fatalf("sent %q after refusing", sent)
+	}
+}
+
+func TestMCPRunCommandCanceledOnWindowsAsksNothingMore(t *testing.T) {
+	st := newTestAppState(t, nil)
+	server := startWindows(t, execReply{stdout: gbkChinese, hang: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(500*time.Millisecond, cancel)
+	req := mcp.RunCommandRequest{Command: "dir", Timeout: 20 * time.Second}
+	req.Machines = append(req.Machines, saveExecMachine(t, st, server))
+	results, err := (&mcpAdapter{state: st}).RunCommand(ctx, req)
+	if err != nil || len(results) != 1 || results[0].Error == nil {
+		t.Fatalf("results = %+v, %v", results, err)
+	}
+	if got := server.received(); !reflect.DeepEqual(got, []string{"dir"}) {
+		t.Fatalf("sent %q after the caller canceled", got)
 	}
 }

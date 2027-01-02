@@ -62,7 +62,7 @@ On macOS, `tamigo-mcp` automatically launches `Tamigo.app` in the background if 
 9. Windows servers run the command in their login shell, usually `cmd.exe`: use
    its syntax (`dir`, `&&`, `%VAR%`). For PowerShell set `"shell": "powershell"`
    (or `"pwsh"`, if installed) and write the script plainly, without wrapping
-   or escaping it; about 5500 bytes fit. No `sudo`. Run these separately from
+   or escaping it; about 5000 bytes fit. No `sudo`. Run these separately from
    Linux servers.
 
 ## Tools

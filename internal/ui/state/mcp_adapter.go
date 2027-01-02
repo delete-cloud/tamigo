@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/delete-cloud/tamigo/internal/domain"
 	"github.com/delete-cloud/tamigo/internal/mcp"
@@ -441,9 +440,10 @@ func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, req mcp.RunComman
 
 	// Without a marker the SSH exit status is the result. RouterOS and the
 	// Windows login shell get the command as is, so they never print one.
-	// PowerShell keeps stderr apart, so its marker ends stdout alone.
+	// PowerShell keeps stderr apart, so its marker ends stdout alone, and exits 0
+	// whenever it got to print one: otherwise it is the script's own text.
 	var code *int
-	if req.Shell != "" {
+	if req.Shell != "" && err == nil && status == 0 {
 		stdout, code = mcp.ParseExitMarker(stdout)
 	}
 	output := stdout
@@ -466,15 +466,16 @@ func (a *mcpAdapter) runOne(ctx context.Context, id uuid.UUID, req mcp.RunComman
 
 // decodeWindowsOutput converts output in the server's console code page, such
 // as GBK on a Chinese Windows, to UTF-8. It asks for the code page only when
-// there is something to convert, also after a timeout cut the command short.
+// there is something to convert, also after a timeout cut the command short,
+// but not once the caller gave up waiting.
 func decodeWindowsOutput(ctx context.Context, client *tssh.Client, stdout, stderr string) (string, string) {
-	if utf8.ValidString(stdout) && utf8.ValidString(stderr) {
+	if mcp.IsUTF8(stdout) && mcp.IsUTF8(stderr) || errors.Is(ctx.Err(), context.Canceled) {
 		return stdout, stderr
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	reply, _, _, err := client.RunCommand(ctx, "chcp.com")
-	if err != nil {
+	reply, _, status, err := client.RunCommand(ctx, "chcp.com")
+	if err != nil || status != 0 {
 		return stdout, stderr
 	}
 	codePage := mcp.ParseCodePage(reply)
